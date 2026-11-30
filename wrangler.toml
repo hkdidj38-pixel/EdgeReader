@@ -1,0 +1,17 @@
+# Edge Reader — Cloudflare Workers (Paid plan). Locked runtime config per AGENT.md §4.
+name = "edge-reader"
+main = "src/index.ts"
+
+compatibility_date = "2026-11-01"
+# nodejs_compat exists only because node:dns is one SSRF precheck layer (AGENT.md §4).
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+POST_FORMS = "disabled"                # "disabled" | "authorized_only"
+ROBOTS_POLICY = "fail_closed"          # "fail_closed" | "fail_open_on_unreachable"
+EGRESS_MODE = "allowlist"              # "allowlist" | "public"
+ALLOW_SINGLE_LABEL_HOSTS = "false"
+SNAPSHOT_TTL_SECONDS = "900"
+
+# Secrets (API_KEYS_HASHED, SERVER_SECRET) live in .dev.vars locally and
+# Cloudflare secrets in production. Never hardcode, never commit. See .dev.vars.example.
