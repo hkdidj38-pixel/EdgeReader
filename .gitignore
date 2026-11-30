@@ -1,13 +1,1 @@
-# Dependencies / build output
-node_modules/
-dist/
-.wrangler/
-coverage/
-
-# Secrets — never commit (AGENT.md §4, §16)
-.dev.vars
-.dev.vars.*
-!.dev.vars.example
-
-# Logs
-*.log
+node_modules

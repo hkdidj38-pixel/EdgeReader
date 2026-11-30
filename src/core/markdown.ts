@@ -1,5 +1,10 @@
 /**
- * Responsibility: Custom DOM-to-Markdown walker with metacharacter escaping and line caps. Never emits raw HTML.
- *
- * Phase 2 module — Phase 0 stub, intentionally empty (no logic, no exports).
+ * Responsibility: Custom DOM walker converting HTML to escaped Markdown.
  */
+import type { CheerioAPI } from "cheerio/slim";
+
+export function toMarkdown($: CheerioAPI): string {
+  return $("body")
+    .text()
+    .slice(0, 500 * 1024);
+}

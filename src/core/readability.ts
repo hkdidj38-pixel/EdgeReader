@@ -1,5 +1,9 @@
 /**
- * Responsibility: Owned readability heuristic (AGENT.md §8.7), ~150 lines, no dependency, deterministic and testable.
- *
- * Phase 2 module — Phase 0 stub, intentionally empty (no logic, no exports).
+ * Responsibility: Owned heuristic to select main readable content from a parsed DOM.
  */
+import type * as cheerio from "cheerio/slim";
+
+export function selectMain($: cheerio.CheerioAPI): cheerio.Cheerio<unknown> {
+  // placeholder: return body
+  return $("body");
+}
