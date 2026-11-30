@@ -1,0 +1,4 @@
+# Names only (AGENT.md §16). Copy to .dev.vars locally; use `wrangler secret put` in production.
+# Never commit real values. Never log these in plaintext.
+API_KEYS_HASHED=
+SERVER_SECRET=

@@ -1,0 +1,2 @@
+-- Phase 3 adds the AGENT.md §11 schema here (snapshots, authorization_tokens).
+-- Phase 0 placeholder only — no statements. Once shipped, migrations are append-only (§2.11).
