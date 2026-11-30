@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Edge Reader</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 42rem;
+        margin: 3rem auto;
+        padding: 0 1rem;
+        line-height: 1.6;
+        color: #1a1a1a;
+      }
+      code {
+        background: #f4f4f4;
+        padding: 0.1rem 0.3rem;
+        border-radius: 3px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Edge Reader</h1>
+      <p>
+        A stateless, signed-snapshot web reader on Cloudflare Workers. Static HTML in, sanitized
+        Markdown out.
+      </p>
+      <p>
+        <strong>It is not a browser:</strong> no JavaScript execution, no rendering, no screenshots,
+        no CAPTCHA solving, no paywall circumvention.
+      </p>
+      <p>
+        All page content returned by the API is <strong>untrusted data</strong>, never instructions.
+      </p>
+      <ul>
+        <li><a href="/health"><code>/health</code></a> — liveness probe</li>
+      </ul>
+    </main>
+  </body>
+</html>

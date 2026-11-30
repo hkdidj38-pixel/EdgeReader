@@ -1,0 +1,12 @@
+{
+  "$schema": "https://kilo.ai/schema/kilo.jsonc",
+  "instructions": ["AGENTS.md"],
+  "models": { "default": "anthropic/claude-sonnet-4-20250514" },
+  "permission": {
+    "bash": "ask",
+    "read": "allow",
+    "edit": "allow",
+    "glob": "allow",
+    "grep": "allow"
+  }
+}
