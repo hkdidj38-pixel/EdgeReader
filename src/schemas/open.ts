@@ -1,5 +1,5 @@
 /**
- * Responsibility: zod/mini schema for POST /v1/open (AGENT.md §13).
- *
- * Phase 3 module — Phase 0 stub, intentionally empty (no logic, no exports).
+ * Responsibility: Zod schema for open request.
  */
+import * as z from "zod/mini";
+export const OpenRequestSchema = z.object({ url: z.string() });

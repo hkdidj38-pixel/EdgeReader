@@ -1,13 +1,17 @@
 /**
- * Responsibility: construct the Hono app and mount middleware + routes only.
- * No business logic. Phase 0 mounts /health only; request-id, auth, rate-limit,
- * and error middleware are added in their specified phases (AGENT.md §6, §7).
+ * Responsibility: Hono app + middleware.
  */
 import { Hono } from "hono";
-import { healthRoute } from "./routes/health";
+import { actHandler } from "./routes/act";
+import { capabilitiesHandler } from "./routes/capabilities";
+import { extractHandler } from "./routes/extract";
+import { openHandler } from "./routes/open";
 
-export function createApp(): Hono {
-  const app = new Hono();
-  app.route("/health", healthRoute);
-  return app;
-}
+const app = new Hono();
+app.get("/v1/capabilities", (_c) => capabilitiesHandler());
+app.post("/v1/open", (_c) => openHandler());
+app.post("/v1/act", (_c) => actHandler());
+app.post("/v1/extract", (_c) => extractHandler());
+app.get("/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
+
+export { app };
