@@ -5,11 +5,9 @@
  * are configured or the key is missing/invalid. Never logs the raw key.
  */
 
+import type { MiddlewareHandler } from "hono";
 import { createMiddleware } from "hono/factory";
-
-export interface AuthBindings {
-  API_KEYS_HASHED?: string;
-}
+import type { AppEnv } from "../types";
 
 /** SHA-256 hex digest of a UTF-8 string. Exported so test fixtures hash the same way. */
 export async function sha256Hex(value: string): Promise<string> {
@@ -64,7 +62,7 @@ function accessDeniedBody(requestId: string): {
   };
 }
 
-export const auth = createMiddleware<{ Bindings: AuthBindings }>(async (c, next) => {
+export const auth: MiddlewareHandler<AppEnv> = createMiddleware<AppEnv>(async (c, next) => {
   const requestId = `req_${crypto.randomUUID()}`;
   const configured = parseHashedKeys(c.env.API_KEYS_HASHED);
 
@@ -89,5 +87,8 @@ export const auth = createMiddleware<{ Bindings: AuthBindings }>(async (c, next)
     return deny();
   }
 
+  // Success path only: the SHA-256 of the presented key is the principal hash used as the
+  // snapshot owner_hash. Never set on the denial paths (fail closed).
+  c.set("principal_hash", presentedHash);
   await next();
 });

@@ -1,6 +1,25 @@
 /**
- * Responsibility: All shared TypeScript interfaces (AGENT.md §12).
+ * Responsibility: All shared TypeScript interfaces (AGENT.md §12) plus the Hono environment type.
  */
+
+import type { SsrfFn } from "../core/fetcher";
+
+/**
+ * Hono environment: deployment bindings from worker-configuration.d.ts (Env) plus the pieces
+ * Wrangler does not type-generate: the D1 binding, secrets, and the optional offline
+ * test-injection points (`fetchFn`, `ssrfFn`). Production deployments never set the injection
+ * points; when absent the pipeline uses global fetch and the real node:dns SSRF precheck.
+ */
+export type AppEnv = {
+  Bindings: Env & {
+    DB?: D1Database;
+    API_KEYS_HASHED?: string;
+    SERVER_SECRET?: string;
+    fetchFn?: typeof fetch;
+    ssrfFn?: SsrfFn;
+  };
+  Variables: { principal_hash: string };
+};
 
 export type HttpMethod = "GET" | "POST";
 
