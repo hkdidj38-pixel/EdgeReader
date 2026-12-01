@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { app } from "../../src/app";
+import type { AppEnv } from "../../src/types";
 import { envWith, expectAccessDenied, sha256Hex } from "../helpers/auth-fixtures";
 
 const KEY = "unit-test-key-abc123";
@@ -42,14 +43,17 @@ describe("auth middleware", () => {
   });
 
   it("missing API_KEYS_HASHED fails closed (deny all) -> 403", async () => {
-    await expectAccessDenied({ Authorization: `Bearer ${KEY}` }, {});
+    await expectAccessDenied(
+      { Authorization: `Bearer ${KEY}` },
+      {} as unknown as AppEnv["Bindings"],
+    );
   });
 
   it("hashed-key list tolerates surrounding whitespace -> 200", async () => {
     const res = await app.request(
       "/v1/capabilities",
       { headers: { Authorization: `Bearer ${KEY}` } },
-      { API_KEYS_HASHED: `  ${await sha256Hex(KEY)}  ` },
+      { ...(await envWith(`  ${await sha256Hex(KEY)}  `)) },
     );
     expect(res.status).toBe(200);
   });
