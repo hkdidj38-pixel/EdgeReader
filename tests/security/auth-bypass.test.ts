@@ -54,6 +54,22 @@ describe("auth bypass attempts", () => {
     );
   });
 
+  it("Bearer key with spaces -> 403 ACCESS_DENIED", async () => {
+    // A key with embedded whitespace is malformed under the strict /^Bearer\s+(\S+)$/ regex,
+    // never hashed, and denied outright.
+    await expectAccessDenied(
+      { Authorization: `Bearer ${KEY} with spaces` },
+      await envWith(await sha256Hex(KEY)),
+    );
+  });
+
+  it("403 response carries WWW-Authenticate challenge header", async () => {
+    const res = await app.request("/v1/capabilities", {}, await envWith(await sha256Hex(KEY)));
+    expect(res.status).toBe(403);
+    expect((JSON.parse(await res.text()) as ErrorBody).error.code).toBe("ACCESS_DENIED");
+    expect(res.headers.get("WWW-Authenticate")).toBe('Bearer realm="edge-reader"');
+  });
+
   it("case-varied header names still authenticate (HTTP case-insensitive)", async () => {
     const env = await envWith(await sha256Hex(KEY));
     const lower = await app.request(

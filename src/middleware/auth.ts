@@ -35,14 +35,15 @@ function parseHashedKeys(raw: string | undefined): Set<string> {
 
 /**
  * Extract the presented key. `Authorization: Bearer <key>` wins; otherwise `X-Api-Key`.
- * The captured key is NOT trimmed, so a whitespace-padded key hashes differently and is denied.
+ * The Bearer regex is strict (\S+): a key with trailing or embedded whitespace is malformed
+ * and yields no match, so the request is denied rather than hashed.
  */
 function extractPresentedKey(c: {
   req: { header: (name: string) => string | undefined };
 }): string | null {
   const authorization = c.req.header("Authorization");
   if (authorization !== undefined) {
-    const match = /^Bearer\s+(\S.*)$/.exec(authorization);
+    const match = /^Bearer\s+(\S+)$/.exec(authorization);
     if (match?.[1] !== undefined) return match[1];
   }
   const apiKey = c.req.header("X-Api-Key");
@@ -69,7 +70,7 @@ export const auth = createMiddleware<{ Bindings: AuthBindings }>(async (c, next)
 
   // Single denial path: set the WWW-Authenticate challenge, then return ACCESS_DENIED.
   const deny = (): Response => {
-    c.header("WWW-Authenticate", "Bearer");
+    c.header("WWW-Authenticate", 'Bearer realm="edge-reader"');
     return c.json(accessDeniedBody(requestId), 403);
   };
 
