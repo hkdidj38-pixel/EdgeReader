@@ -11,6 +11,8 @@ export interface Config {
   postForms: PostFormsMode;
   robotsPolicy: RobotsPolicy;
   egressMode: EgressMode;
+  /** Hostname allowlist for EGRESS_MODE=allowlist (comma-separated, lowercase). */
+  egressHosts: string[];
   allowSingleLabelHosts: boolean;
   snapshotTtlSeconds: number;
 }
@@ -39,11 +41,19 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
   // Fail closed: a deployment without SERVER_SECRET cannot sign snapshot/authorization tokens.
   // Never default to "" or a placeholder — throw at load.
   const serverSecret = requireVar(env, "SERVER_SECRET");
+  // EGRESS_HOSTS is optional; in allowlist mode an empty list denies every fetch at runtime
+  // (documented fail-closed semantics — see README "Open decisions").
+  const egressHostsRaw = env["EGRESS_HOSTS"] ?? "";
+  const egressHosts = egressHostsRaw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h !== "");
   return {
     serverSecret,
     postForms: postForms as PostFormsMode,
     robotsPolicy: robotsPolicy as RobotsPolicy,
     egressMode: egressMode as EgressMode,
+    egressHosts,
     allowSingleLabelHosts: single === "true",
     snapshotTtlSeconds: ttl,
   };

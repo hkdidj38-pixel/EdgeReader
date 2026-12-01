@@ -9,5 +9,11 @@
     "enabled": true,
     "rules": { "preset": "recommended", "suspicious": { "noExplicitAny": "error" } }
   },
+  "overrides": [
+    {
+      "includes": ["tests/fixtures/*.html"],
+      "linter": { "enabled": false }
+    }
+  ],
   "assist": { "actions": { "source": { "organizeImports": "on" } } }
 }
