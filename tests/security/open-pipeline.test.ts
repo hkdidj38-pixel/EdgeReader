@@ -64,4 +64,31 @@ describe("open pipeline (security)", () => {
     await expectOpenErrorCode(res, "INVALID_INPUT");
     expect(calls).toHaveLength(0);
   });
+
+  it("redirect to a second origin whose robots disallows -> ROBOTS_DISALLOWED, page body never read", async () => {
+    const calls: string[] = [];
+    const { env } = await openPipelineEnv(await sha256Hex(KEY), (url) => {
+      calls.push(String(url));
+      if (String(url).endsWith("/robots.txt")) {
+        const host = new URL(String(url)).hostname;
+        if (host === "evil.example") {
+          return Promise.resolve(
+            new Response("User-agent: EdgeReader\nDisallow: /", { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response("", { status: 404 }));
+      }
+      return Promise.resolve(
+        new Response(null, { status: 302, headers: { location: "https://evil.example/abscond" } }),
+      );
+    });
+    const res = await requestOpen(env, KEY, "https://trusted.example/start");
+    expect(res.status).toBe(403);
+    await expectOpenErrorCode(res, "ROBOTS_DISALLOWED");
+    // Only the first origin's robots, its redirect, and the second origin's robots were fetched;
+    // no page body was ever downloaded from evil.example.
+    expect(calls.every((u) => u.endsWith("/robots.txt") || u.includes("trusted.example"))).toBe(
+      true,
+    );
+  });
 });
