@@ -7,6 +7,7 @@ export type RobotsPolicy = "fail_closed" | "fail_open_on_unreachable";
 export type EgressMode = "allowlist" | "public";
 
 export interface Config {
+  serverSecret: string;
   postForms: PostFormsMode;
   robotsPolicy: RobotsPolicy;
   egressMode: EgressMode;
@@ -35,7 +36,11 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
   const ttl = Number(ttlRaw);
   if (!Number.isFinite(ttl) || !Number.isInteger(ttl) || ttl < 1 || ttl > 3600)
     throw new Error("Invalid SNAPSHOT_TTL_SECONDS");
+  // Fail closed: a deployment without SERVER_SECRET cannot sign snapshot/authorization tokens.
+  // Never default to "" or a placeholder — throw at load.
+  const serverSecret = requireVar(env, "SERVER_SECRET");
   return {
+    serverSecret,
     postForms: postForms as PostFormsMode,
     robotsPolicy: robotsPolicy as RobotsPolicy,
     egressMode: egressMode as EgressMode,
