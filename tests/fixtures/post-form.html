@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Post form fixture</title>
+  <meta name="description" content="A static page with a real POST form for open-pipeline tests.">
+</head>
+<body>
+  <article>
+    <h1>Create an entry</h1>
+    <p>Fill the form below to create a new entry. No JavaScript is required.</p>
+    <form action="/submit" method="POST">
+      <label for="title">Title</label>
+      <input id="title" name="title" type="text" required maxlength="120">
+      <label for="body">Body</label>
+      <textarea id="body" name="body" rows="5"></textarea>
+      <button type="submit">Create entry</button>
+    </form>
+  </article>
+</body>
+</html>
