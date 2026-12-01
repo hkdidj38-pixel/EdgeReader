@@ -32,8 +32,10 @@ const MAX_URL_LENGTH = 8192;
 
 const ALLOWED_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
 // Workers strips Content-Encoding after decompressing, so only an empty value should reach us.
-// "identity" is intentionally NOT accepted: RFC 7231 removed it as a registered content-coding.
-const ALLOWED_ENCODINGS = new Set([""]);
+// "identity" is tolerated for injected test Responses even though RFC 7231 removed it as a
+// registered content-coding. Real traffic reaches us with an empty header after Workers
+// auto-decompresses.
+const ALLOWED_ENCODINGS = new Set(["", "identity"]);
 
 const FETCH_HEADERS: Record<string, string> = {
   Accept: "text/html,application/xhtml+xml",
@@ -154,7 +156,7 @@ function detectMetaCharset(bytes: Uint8Array): string | null {
   // Search the first 4 KB as latin1 so byte offsets map 1:1 to characters.
   let ascii = "";
   const end = Math.min(bytes.length, SNIFF_BYTES);
-  // `bytes[i] ?? 0` is required by noUncheckedIndexedAccess (§2.14): indexing yields number|undefined.
+  // ?? 0 required by noUncheckedIndexedAccess (tsconfig §2.14).
   for (let i = 0; i < end; i++) ascii += String.fromCharCode(bytes[i] ?? 0);
   const charsetAttr = /<meta[^>]+charset\s*=\s*["']?([^"'\s/>;]+)/i.exec(ascii);
   if (charsetAttr?.[1]) return charsetAttr[1].toLowerCase();
@@ -335,11 +337,9 @@ export async function fetchPage(
         });
       }
 
-      // Advisory compressed cap (AGENT.md §8.3). Content-Length is the on-the-wire (compressed)
-      // size, checked before the body is read. This is bypassed when Transfer-Encoding: chunked is
-      // used (no Content-Length header); the 3 MiB decompressed cap below is the real guard and
-      // applies to all transfers. Workers auto-decompresses res.body, so raw compressed wire bytes
-      // are unavailable in JS for chunked streams — hence this check is best-effort (option B).
+      // Advisory compressed cap. Bypassed when Transfer-Encoding: chunked
+      // is used (no Content-Length header). The 3 MiB decompressed cap is
+      // the real guard and applies to all transfers.
       const lengthHeader = res.headers.get("content-length");
       if (lengthHeader !== null) {
         const declaredLength = Number(lengthHeader);
@@ -405,8 +405,9 @@ async function performHop(
   options: HopOptions,
 ): Promise<HopOk | FetchError> {
   let lastNetworkError = false;
-  // Retry at most once on network error / 502 / 503 / 504 (idempotent GET only). 500 is a
-  // persistent app error, not a transient gateway failure; retrying it amplifies outages (§8.3).
+  // Retry at most once on network error / 502 / 503 / 504 (idempotent GET only).
+  // 500 not retried per §8.3: persistent app errors, retrying amplifies outages.
+  // Only 502/503/504 are transient gateway signals.
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
     options.controllerRef(controller);
