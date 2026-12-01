@@ -12,7 +12,8 @@
     "format": "biome check --write src tests vitest.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:security": "vitest run tests/security/"
+    "test:security": "vitest run tests/security/",
+    "test:coverage": "vitest run --config vitest.coverage.config.ts"
   },
   "dependencies": {
     "cheerio": "^1.0.0",
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
     "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@vitest/coverage-v8": "^4.1.12",
     "typescript": "~5.9.3",
     "vitest": "^4.1.12",
     "wrangler": "^4.169.1"

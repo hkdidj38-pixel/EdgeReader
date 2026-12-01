@@ -1,17 +1,29 @@
 /**
  * Responsibility: The ONLY module that calls fetch(). Streaming HTTP(S) fetch engine with a
- * manual redirect loop (max 5 hops), per-hop + total AbortController timeouts, dual byte caps
- * (compressed 2 MiB / decompressed 3 MiB), content-type allowlist, Content-Encoding validation,
- * per-hop url-policy + SSRF re-validation, robots enforcement on every authority change, and
- * encoding sniffing (HTTP charset -> meta charset -> BOM -> utf-8). Never `res.text()`.
+ * manual redirect loop (max 5 hops), per-hop + total AbortController timeouts, a streaming
+ * decompressed-size cap (3 MiB), an advisory Content-Length compressed cap (2 MiB, best-effort),
+ * content-type allowlist, Content-Encoding validation, per-hop url-policy + SSRF re-validation,
+ * robots enforcement on every authority change, and encoding sniffing
+ * (HTTP charset -> meta charset -> BOM -> utf-8). Never `res.text()`.
+ *
+ * Compressed-cap note (AGENT.md §8.3): Cloudflare Workers' fetch() auto-decompresses gzip/br/
+ * deflate and strips Content-Encoding before we ever see the body. The bytes delivered by
+ * `res.body.getReader()` are therefore DECOMPRESSED bytes, so a single stream counter cannot
+ * measure the compressed wire size. We consequently (option B):
+ *   1. enforce the decompressed 3 MiB cap directly on the stream (real, exact);
+ *   2. treat Content-Length as an advisory compressed cap checked before the body is read;
+ *   3. document the compressed 2 MiB cap as best-effort.
+ * A Content-Encoding header that survives to this layer means the runtime did NOT decompress
+ * (e.g. an injected Response in tests); we reject it as UPSTREAM_FAILURE rather than pretend to
+ * count two streams from one.
  */
 
 import { fetchRobots, type RobotsResult } from "../security/robots";
 import { type SsrfDecision, ssrfCheck } from "../security/ssrf";
 import { canonicalize } from "./url-policy";
 
-const COMPRESSED_CAP = 2 * 1024 * 1024; // 2 MiB on the wire
-const DECOMPRESSED_CAP = 3 * 1024 * 1024; // 3 MiB decoded
+const COMPRESSED_ADVISORY_CAP = 2 * 1024 * 1024; // 2 MiB, best-effort via Content-Length
+const DECOMPRESSED_CAP = 3 * 1024 * 1024; // 3 MiB decoded, enforced exactly while streaming
 const MAX_REDIRECTS = 5;
 const PER_HOP_TIMEOUT_MS = 5000;
 const TOTAL_TIMEOUT_MS = 10000;
@@ -19,7 +31,8 @@ const SNIFF_BYTES = 4096;
 const MAX_URL_LENGTH = 8192;
 
 const ALLOWED_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
-const ALLOWED_ENCODINGS = new Set(["", "identity", "gzip", "deflate", "br"]);
+// Workers strips Content-Encoding after decompressing; only identity/empty should reach us.
+const ALLOWED_ENCODINGS = new Set(["", "identity"]);
 
 const FETCH_HEADERS: Record<string, string> = {
   Accept: "text/html,application/xhtml+xml",
@@ -143,24 +156,6 @@ function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
   return out;
 }
 
-/**
- * Count compressed bytes in-band while streaming, erroring the stream if the compressed cap is
- * exceeded. This lets us enforce the wire cap without buffering the whole body.
- */
-function makeCompressedCounter(cap: number): TransformStream<Uint8Array, Uint8Array> {
-  let compressed = 0;
-  return new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      compressed += chunk.byteLength;
-      if (compressed > cap) {
-        controller.error(new LimitError());
-        return;
-      }
-      controller.enqueue(chunk);
-    },
-  });
-}
-
 export async function fetchPage(
   input: string,
   fetchFn: typeof fetch = fetch,
@@ -170,7 +165,7 @@ export async function fetchPage(
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
   const perHopTimeoutMs = options.perHopTimeoutMs ?? PER_HOP_TIMEOUT_MS;
   const totalTimeoutMs = options.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
-  const compressedCap = options.compressedCap ?? COMPRESSED_CAP;
+  const compressedCap = options.compressedCap ?? COMPRESSED_ADVISORY_CAP;
   const decompressedCap = options.decompressedCap ?? DECOMPRESSED_CAP;
   const robotsPolicy = options.robotsPolicy ?? "fail_closed";
   const ssrf: SsrfFn = options.ssrf ?? ((host, hop) => ssrfCheck(host, undefined, hop ?? 0));
@@ -316,17 +311,33 @@ export async function fetchPage(
         };
       }
 
-      // Content-Encoding validation.
+      // Content-Encoding validation. Workers auto-decompresses and strips this header; a value
+      // here means the body is still compressed (e.g. injected Response) and we cannot count it.
       const encodingHeader = (res.headers.get("content-encoding") ?? "").trim().toLowerCase();
       if (!ALLOWED_ENCODINGS.has(encodingHeader)) {
         cancelBody(res);
-        return err("UPSTREAM_FAILURE", "Unknown content encoding", {
+        return err("UPSTREAM_FAILURE", "Unexpected content encoding", {
           hop_index: hop,
           details: { content_encoding: encodingHeader },
         });
       }
 
-      const readResult = await readBody(res, encodingHeader, compressedCap, decompressedCap);
+      // Advisory compressed cap: Content-Length is the on-the-wire (compressed) size. Checked
+      // before the body is read. Best-effort only — Workers does not expose the compressed size
+      // of a live stream, so this is the compressed-cap guard (AGENT.md §8.3, option B).
+      const lengthHeader = res.headers.get("content-length");
+      if (lengthHeader !== null) {
+        const declaredLength = Number(lengthHeader);
+        if (Number.isFinite(declaredLength) && declaredLength > compressedCap) {
+          cancelBody(res);
+          return err("RESOURCE_LIMIT_EXCEEDED", "Upstream Content-Length exceeds compressed cap", {
+            hop_index: hop,
+            details: { content_length: declaredLength, compressed_cap: compressedCap },
+          });
+        }
+      }
+
+      const readResult = await readBody(res, decompressedCap);
       if ("error" in readResult) {
         if (readResult.error.code === "RESOURCE_LIMIT_EXCEEDED") {
           return err("RESOURCE_LIMIT_EXCEEDED", "Response exceeds size limit", {
@@ -338,13 +349,13 @@ export async function fetchPage(
       }
 
       const sniff = resolveEncoding(readResult.bytes, contentType);
-      const html = decodeHtml(readResult.bytes, sniff.used, sniff.bomLength);
+      const decoded = decodeHtml(readResult.bytes, sniff.used, sniff.bomLength);
       return {
-        html,
+        html: decoded.text,
         finalUrl: currentUrl.toString(),
         status: res.status,
         encodingDeclared: sniff.declared,
-        encodingUsed: sniff.used,
+        encodingUsed: decoded.used,
         redirectCount,
         robotsStatus: lastRobotsStatus,
       };
@@ -420,23 +431,15 @@ interface BodyOk {
   decompressed: number;
 }
 
-async function readBody(
-  res: Response,
-  encoding: string,
-  compressedCap: number,
-  decompressedCap: number,
-): Promise<BodyOk | FetchError> {
+/**
+ * Stream the (already-decompressed, per the module note) response body, counting decompressed
+ * bytes and enforcing the 3 MiB cap exactly. Never buffers more than the cap.
+ */
+async function readBody(res: Response, decompressedCap: number): Promise<BodyOk | FetchError> {
   const raw = res.body;
   if (raw === null) return { bytes: new Uint8Array(0), decompressed: 0 };
 
-  const counter = makeCompressedCounter(compressedCap);
-  let stream: ReadableStream<Uint8Array> = raw.pipeThrough(counter);
-  if (encoding === "gzip" || encoding === "deflate" || encoding === "br") {
-    const format = encoding === "br" ? "brotli" : encoding;
-    stream = stream.pipeThrough(new DecompressionStream(format));
-  }
-
-  const reader = stream.getReader();
+  const reader = raw.getReader();
   const chunks: Uint8Array[] = [];
   let decompressed = 0;
   try {
@@ -459,10 +462,10 @@ async function readBody(
     }
     if (cause instanceof LimitError) {
       return err("RESOURCE_LIMIT_EXCEEDED", "Response exceeds size limit", {
-        details: { decompressed_cap: decompressedCap, compressed_cap: compressedCap },
+        details: { decompressed_cap: decompressedCap },
       });
     }
-    return err("UPSTREAM_FAILURE", "Invalid or corrupt compressed body");
+    return err("UPSTREAM_FAILURE", "Failed to read upstream body");
   }
   return { bytes: concatChunks(chunks, decompressed), decompressed };
 }
@@ -489,14 +492,20 @@ function resolveEncoding(bytes: Uint8Array, contentType: string | null): Resolve
   return { declared: null, used: "utf-8", bomLength: 0 };
 }
 
-function decodeHtml(bytes: Uint8Array, charset: string, bomLength: number): string {
+function decodeHtml(
+  bytes: Uint8Array,
+  charset: string,
+  bomLength: number,
+): { text: string; used: string } {
   const body = bomLength > 0 ? bytes.subarray(bomLength) : bytes;
   let decoder: TextDecoder;
+  let used = charset;
   try {
     decoder = new TextDecoder(charset, { fatal: false, ignoreBOM: false });
   } catch {
+    used = "utf-8";
     decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false });
   }
-  const text = decoder.decode(body);
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const text = decoder.decode(body).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return { text, used };
 }
