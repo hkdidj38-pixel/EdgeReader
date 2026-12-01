@@ -1,6 +1,7 @@
 /**
  * Responsibility: Unit tests for core/fetcher.ts — streaming, redirects, timeouts, content-type
  * allowlist, advisory compressed cap, and encoding sniff. All offline; fetch is injected.
+ * Error-code assertions go through the shared expectErrorCode fixture (§6.2/§6.3 limits).
  */
 import { describe, expect, it } from "vitest";
 import { fetchPage } from "../../src/core/fetcher";
@@ -9,6 +10,7 @@ import {
   allowAll,
   asFetch,
   erroringBody,
+  expectErrorCode,
   htmlResponse,
   rawResponse,
   redirectResponse,
@@ -30,34 +32,33 @@ describe("fetcher", () => {
 
   it("redirect chain of 6 exceeds the 5-hop cap with RESOURCE_LIMIT_EXCEEDED", async () => {
     const fetchFn = asFetch(async () => redirectResponse("http://example.com/next"));
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) {
-      expect(r.error.code).toBe("RESOURCE_LIMIT_EXCEEDED");
-      expect(r.error.details?.redirects).toBe(5);
-    }
+    const error = expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, allowAll),
+      "RESOURCE_LIMIT_EXCEEDED",
+    );
+    expect(error.details?.redirects).toBe(5);
   });
 
   it("per-hop timeout yields TIMEOUT with hop_index", async () => {
-    const r = await fetchPage("http://example.com/", abortableFetch(), {
-      ...allowAll,
-      perHopTimeoutMs: 20,
-    });
-    expect("error" in r).toBe(true);
-    if ("error" in r) {
-      expect(r.error.code).toBe("TIMEOUT");
-      expect(r.error.hop_index).toBe(0);
-      expect(typeof r.error.elapsed_ms).toBe("number");
-    }
+    const error = expectErrorCode(
+      await fetchPage("http://example.com/", abortableFetch(), {
+        ...allowAll,
+        perHopTimeoutMs: 20,
+      }),
+      "TIMEOUT",
+    );
+    expect(error.hop_index).toBe(0);
+    expect(typeof error.elapsed_ms).toBe("number");
   });
 
   it("image/png is rejected before any body read", async () => {
     const body = streamBody([new TextEncoder().encode("binary")]);
     const getReader = spyGetReader(body);
     const fetchFn = asFetch(async () => rawResponse(body, 200, { "content-type": "image/png" }));
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("UNSUPPORTED_CONTENT_TYPE");
+    expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, allowAll),
+      "UNSUPPORTED_CONTENT_TYPE",
+    );
     expect(getReader.calls()).toBe(0);
   });
 
@@ -70,12 +71,11 @@ describe("fetcher", () => {
         "content-length": String(3 * 1024 * 1024),
       }),
     );
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) {
-      expect(r.error.code).toBe("RESOURCE_LIMIT_EXCEEDED");
-      expect(r.error.details?.compressed_cap).toBe(2 * 1024 * 1024);
-    }
+    const error = expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, allowAll),
+      "RESOURCE_LIMIT_EXCEEDED",
+    );
+    expect(error.details?.compressed_cap).toBe(2 * 1024 * 1024);
     expect(getReader.calls()).toBe(0);
   });
 
@@ -107,9 +107,7 @@ describe("fetcher", () => {
 
   it("rejects a URL longer than 8 KB with RESOURCE_LIMIT_EXCEEDED", async () => {
     const long = `http://example.com/${"a".repeat(9000)}`;
-    const r = await fetchPage(long, undefined, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expectErrorCode(await fetchPage(long, undefined, allowAll), "RESOURCE_LIMIT_EXCEEDED");
   });
 });
 
@@ -118,9 +116,7 @@ describe("fetcher edge cases", () => {
     const fetchFn = asFetch(async () => {
       throw new Error("boom");
     });
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
+    expectErrorCode(await fetchPage("http://example.com/", fetchFn, allowAll), "UPSTREAM_FAILURE");
   });
 
   it("retries once on 502 then succeeds", async () => {
@@ -140,9 +136,7 @@ describe("fetcher edge cases", () => {
     const fetchFn = asFetch(async () =>
       rawResponse(erroringBody("read fail"), 200, { "content-type": "text/html" }),
     );
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
+    expectErrorCode(await fetchPage("http://example.com/", fetchFn, allowAll), "UPSTREAM_FAILURE");
   });
 
   it("detects a UTF-8 BOM and strips it", async () => {
@@ -181,62 +175,60 @@ describe("fetcher edge cases", () => {
 
   it("fails closed with ROBOTS_UNREACHABLE", async () => {
     const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
-    const r = await fetchPage("http://example.com/", fetchFn, {
-      ...allowAll,
-      robots: async () => ({ status: "unreachable", allowed: false }),
-    });
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("ROBOTS_UNREACHABLE");
+    expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, {
+        ...allowAll,
+        robots: async () => ({ status: "unreachable", allowed: false }),
+      }),
+      "ROBOTS_UNREACHABLE",
+    );
   });
 
   it("returns ROBOTS_DISALLOWED when robots forbids the path", async () => {
     const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
-    const r = await fetchPage("http://example.com/", fetchFn, {
-      ...allowAll,
-      robots: async () => ({ status: "ok", allowed: false }),
-    });
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("ROBOTS_DISALLOWED");
+    expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, {
+        ...allowAll,
+        robots: async () => ({ status: "ok", allowed: false }),
+      }),
+      "ROBOTS_DISALLOWED",
+    );
   });
 
   it("blocks a denied SSRF verdict with INVALID_INPUT", async () => {
     const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
-    const r = await fetchPage("http://example.com/", fetchFn, {
-      ...allowAll,
-      ssrf: async () => ({ decision: "deny", reason: "PRIVATE_ADDRESS", resolved: [] }),
-    });
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("INVALID_INPUT");
+    expectErrorCode(
+      await fetchPage("http://example.com/", fetchFn, {
+        ...allowAll,
+        ssrf: async () => ({ decision: "deny", reason: "PRIVATE_ADDRESS", resolved: [] }),
+      }),
+      "INVALID_INPUT",
+    );
   });
 
   it("rejects a redirect without a Location header", async () => {
     const fetchFn = asFetch(async () => redirectResponse(null, 302));
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
+    expectErrorCode(await fetchPage("http://example.com/", fetchFn, allowAll), "UPSTREAM_FAILURE");
   });
 
   it("rejects an unparseable redirect target", async () => {
     const fetchFn = asFetch(async () => redirectResponse("http://[bad", 302));
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("INVALID_INPUT");
+    expectErrorCode(await fetchPage("http://example.com/", fetchFn, allowAll), "INVALID_INPUT");
   });
 
   it("maps a 5xx upstream to UPSTREAM_FAILURE", async () => {
     const fetchFn = asFetch(async () => rawResponse("nope", 500));
-    const r = await fetchPage("http://example.com/", fetchFn, allowAll);
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
+    expectErrorCode(await fetchPage("http://example.com/", fetchFn, allowAll), "UPSTREAM_FAILURE");
   });
 
   it("enforces the total timeout across hops", async () => {
-    const r = await fetchPage("http://example.com/", abortableFetch(), {
-      ...allowAll,
-      totalTimeoutMs: 10,
-      perHopTimeoutMs: 1000,
-    });
-    expect("error" in r).toBe(true);
-    if ("error" in r) expect(r.error.code).toBe("TIMEOUT");
+    expectErrorCode(
+      await fetchPage("http://example.com/", abortableFetch(), {
+        ...allowAll,
+        totalTimeoutMs: 10,
+        perHopTimeoutMs: 1000,
+      }),
+      "TIMEOUT",
+    );
   });
 });

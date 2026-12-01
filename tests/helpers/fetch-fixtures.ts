@@ -1,8 +1,10 @@
 /**
  * Responsibility: Shared offline fetch fixtures/helpers for the fetcher unit and security tests.
- * Keeps mock Response/ReadableStream builders and the injected-fetch plumbing in one place.
+ * Keeps mock Response/ReadableStream builders, the injected-fetch plumbing, and the shared
+ * error-code assertion in one place so unit and security tests do not copy them.
  */
-import type { FetchOptions } from "../../src/core/fetcher";
+import { expect } from "vitest";
+import type { FetchError, FetchOptions, FetchResult } from "../../src/core/fetcher";
 
 /** Robots/SSRF stubs that allow every hop (tests exercise the fetcher, not the network). */
 export const allowAll: FetchOptions = {
@@ -15,6 +17,22 @@ export function asFetch(
   fn: (input: string, init?: RequestInit) => Promise<Response>,
 ): typeof fetch {
   return fn as unknown as typeof fetch;
+}
+
+/**
+ * Assert a fetchPage result is an error carrying the given §9 code, and return the narrowed
+ * error so tests can keep asserting on details/hop_index without repeating the type-guard dance.
+ */
+export function expectErrorCode(
+  result: FetchResult | FetchError,
+  code: string,
+): FetchError["error"] {
+  expect("error" in result).toBe(true);
+  if (!("error" in result)) {
+    throw new Error(`Expected fetch error "${code}" but the fetch succeeded`);
+  }
+  expect(result.error.code).toBe(code);
+  return result.error;
 }
 
 /** A Response with a text/html content-type (extra headers override). */

@@ -1,33 +1,22 @@
 /**
  * Responsibility: Security tests for the /v1/* auth middleware — bypass attempts and
- * non-leakage of the raw key. Offline.
+ * non-leakage of the raw key. Offline. Denied-request assertions go through the shared
+ * expectAccessDenied fixture to avoid repeating the 403/ACCESS_DENIED block.
  */
 import { describe, expect, it, vi } from "vitest";
 import { app } from "../../src/app";
 import { auth } from "../../src/middleware/auth";
-import { type ErrorBody, envWith, sha256Hex } from "../helpers/auth-fixtures";
+import { type ErrorBody, envWith, expectAccessDenied, sha256Hex } from "../helpers/auth-fixtures";
 
 const KEY = "security-test-key-xyz789";
 
 describe("auth bypass attempts", () => {
   it("empty Authorization header -> 403 ACCESS_DENIED", async () => {
-    const res = await app.request(
-      "/v1/capabilities",
-      { headers: { Authorization: "" } },
-      await envWith(await sha256Hex(KEY)),
-    );
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as ErrorBody).error.code).toBe("ACCESS_DENIED");
+    await expectAccessDenied({ Authorization: "" }, await envWith(await sha256Hex(KEY)));
   });
 
   it("'Bearer ' with no key -> 403 ACCESS_DENIED", async () => {
-    const res = await app.request(
-      "/v1/capabilities",
-      { headers: { Authorization: "Bearer " } },
-      await envWith(await sha256Hex(KEY)),
-    );
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as ErrorBody).error.code).toBe("ACCESS_DENIED");
+    await expectAccessDenied({ Authorization: "Bearer " }, await envWith(await sha256Hex(KEY)));
   });
 
   it("whitespace-padded key does not match (middleware-level, exact compare)", async () => {
@@ -59,13 +48,10 @@ describe("auth bypass attempts", () => {
   });
 
   it("a key with embedded whitespace does not match -> 403 ACCESS_DENIED", async () => {
-    const res = await app.request(
-      "/v1/capabilities",
-      { headers: { Authorization: `Bearer ${KEY} x` } },
+    await expectAccessDenied(
+      { Authorization: `Bearer ${KEY} x` },
       await envWith(await sha256Hex(KEY)),
     );
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as ErrorBody).error.code).toBe("ACCESS_DENIED");
   });
 
   it("case-varied header names still authenticate (HTTP case-insensitive)", async () => {
@@ -89,7 +75,9 @@ describe("auth bypass attempts", () => {
     );
     expect(await ok.text()).not.toContain(KEY);
     const denied = await app.request("/v1/capabilities", {}, env);
-    expect(await denied.text()).not.toContain(KEY);
+    const deniedText = await denied.text();
+    expect((JSON.parse(deniedText) as ErrorBody).error.code).toBe("ACCESS_DENIED");
+    expect(deniedText).not.toContain(KEY);
   });
 
   it("raw key never appears in captured console/log output", async () => {

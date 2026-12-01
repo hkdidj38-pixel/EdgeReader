@@ -11,8 +11,8 @@ export interface AuthBindings {
   API_KEYS_HASHED?: string;
 }
 
-/** SHA-256 hex digest of a UTF-8 string. */
-async function sha256Hex(value: string): Promise<string> {
+/** SHA-256 hex digest of a UTF-8 string. Exported so test fixtures hash the same way. */
+export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
