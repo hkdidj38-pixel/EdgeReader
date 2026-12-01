@@ -3,12 +3,15 @@
  */
 
 import type { SsrfFn } from "../core/fetcher";
+import type { RateLimiter } from "../security/rate-limit";
+import type { RobotsCache } from "../security/robots";
 
 /**
  * Hono environment: deployment bindings from worker-configuration.d.ts (Env) plus the pieces
  * Wrangler does not type-generate: the D1 binding, secrets, and the optional offline
- * test-injection points (`fetchFn`, `ssrfFn`). Production deployments never set the injection
- * points; when absent the pipeline uses global fetch and the real node:dns SSRF precheck.
+ * test-injection points (`fetchFn`, `ssrfFn`, `robotsCache`). Production deployments never set
+ * the injection points; when absent the pipeline uses global fetch, the real node:dns SSRF
+ * precheck, and the module-level robots cache.
  */
 export type AppEnv = {
   Bindings: Env & {
@@ -17,6 +20,8 @@ export type AppEnv = {
     SERVER_SECRET?: string;
     fetchFn?: typeof fetch;
     ssrfFn?: SsrfFn;
+    robotsCache?: RobotsCache;
+    rateLimiter?: RateLimiter;
   };
   Variables: { principal_hash: string };
 };
