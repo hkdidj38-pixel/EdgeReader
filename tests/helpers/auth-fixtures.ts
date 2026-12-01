@@ -7,6 +7,7 @@
 import { expect } from "vitest";
 import { app } from "../../src/app";
 import { sha256Hex } from "../../src/middleware/auth";
+import type { AppEnv } from "../../src/types";
 
 export { sha256Hex };
 
@@ -14,11 +15,19 @@ export interface ErrorBody {
   error: { code: string; message: string; request_id: string; retryable: boolean };
 }
 
-export type AppEnv = Record<string, string>;
-
 /** Build the worker env with a single hashed key. */
-export async function envWith(hash: string): Promise<{ API_KEYS_HASHED: string }> {
-  return { API_KEYS_HASHED: hash };
+export async function envWith(hash: string): Promise<AppEnv["Bindings"]> {
+  // Full deployment env: /v1/capabilities (the auth probe route) parses deployment config, so
+  // the env must carry the required vars. Auth assertions are unaffected (same key + middleware).
+  return {
+    API_KEYS_HASHED: hash,
+    POST_FORMS: "disabled",
+    ROBOTS_POLICY: "fail_closed",
+    EGRESS_MODE: "public",
+    ALLOW_SINGLE_LABEL_HOSTS: "false",
+    SNAPSHOT_TTL_SECONDS: "900",
+    SERVER_SECRET: "test-server-secret",
+  } as unknown as AppEnv["Bindings"];
 }
 
 /** `Authorization: Bearer <key>` header map. */
@@ -37,7 +46,7 @@ export function xApiKey(key: string): Record<string, string> {
  */
 export async function expectAccessDenied(
   headers: Record<string, string> = {},
-  env: AppEnv = {},
+  env: AppEnv["Bindings"] = {} as AppEnv["Bindings"],
 ): Promise<ErrorBody> {
   const res = await app.request("/v1/capabilities", { headers }, env);
   expect(res.status).toBe(403);
