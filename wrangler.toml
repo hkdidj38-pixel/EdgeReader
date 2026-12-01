@@ -10,8 +10,20 @@ compatibility_flags = ["nodejs_compat"]
 POST_FORMS = "disabled"                # "disabled" | "authorized_only"
 ROBOTS_POLICY = "fail_closed"          # "fail_closed" | "fail_open_on_unreachable"
 EGRESS_MODE = "allowlist"              # "allowlist" | "public"
+# Hostname allowlist for EGRESS_MODE=allowlist (comma-separated). Empty list + allowlist mode
+# denies every fetch at runtime (documented fail-closed behavior).
+EGRESS_HOSTS = ""
 ALLOW_SINGLE_LABEL_HOSTS = "false"
 SNAPSHOT_TTL_SECONDS = "900"
+# Rate limits (per-isolate approximate; see README "Open decisions"). All deployment-level.
+RATE_LIMIT_PER_PRINCIPAL_PER_MINUTE = "120"
+RATE_LIMIT_PER_IP_PER_MINUTE = "120"
+RATE_LIMIT_PER_TARGET_HOST_PER_MINUTE = "60"
+RATE_LIMIT_GLOBAL_CONCURRENCY = "50"
+
+# Scheduled sweeper: deletes expired snapshot rows (hygiene; lazy expiry is the security check).
+[triggers]
+crons = ["*/15 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
