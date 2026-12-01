@@ -32,6 +32,10 @@ Edge Reader does not execute client-side code or emulate a browser. The followin
 - **Untrusted Content:** All extracted Markdown, metadata, and action labels originate from external webpages and are treated strictly as untrusted data, never as instructions.
 - **Robots.txt:** Respecting `robots.txt` is a crawler politeness control under RFC 9309, not legal permission or access authorization.
 
+## Authentication
+
+Every `/v1/*` route requires an API key; `/health` stays public. Present the key in either form: `Authorization: Bearer <key>` or `X-Api-Key: <key>`. The server SHA-256 hashes the presented key and compares it against the deployment's `API_KEYS_HASHED` set (comma-separated hex hashes). A missing or invalid key — including when no keys are configured — fails closed with `403` and error code `ACCESS_DENIED` (never the raw key). Header names are matched case-insensitively per HTTP; the key value is matched exactly (whitespace-padded keys are rejected).
+
 ## Local Development & Verification
 
 ```bash
