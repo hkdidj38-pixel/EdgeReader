@@ -3,23 +3,9 @@
  */
 import { describe, expect, it } from "vitest";
 import { app } from "../../src/app";
+import { type ErrorBody, envWith, sha256Hex } from "../helpers/auth-fixtures";
 
 const KEY = "unit-test-key-abc123";
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-async function envWith(hash: string): Promise<{ API_KEYS_HASHED: string }> {
-  return { API_KEYS_HASHED: hash };
-}
-
-interface ErrorBody {
-  error: { code: string; message: string; request_id: string; retryable: boolean };
-}
 
 describe("auth middleware", () => {
   it("no header -> 403 ACCESS_DENIED with §9 error shape", async () => {

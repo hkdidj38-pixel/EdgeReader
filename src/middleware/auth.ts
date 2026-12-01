@@ -67,19 +67,25 @@ export const auth = createMiddleware<{ Bindings: AuthBindings }>(async (c, next)
   const requestId = `req_${crypto.randomUUID()}`;
   const configured = parseHashedKeys(c.env.API_KEYS_HASHED);
 
+  // Single denial path: set the WWW-Authenticate challenge, then return ACCESS_DENIED.
+  const deny = (): Response => {
+    c.header("WWW-Authenticate", "Bearer");
+    return c.json(accessDeniedBody(requestId), 403);
+  };
+
   // Fail closed: no configured keys means every request is denied.
   if (configured.size === 0) {
-    return c.json(accessDeniedBody(requestId), 403);
+    return deny();
   }
 
   const presented = extractPresentedKey(c);
   if (presented === null) {
-    return c.json(accessDeniedBody(requestId), 403);
+    return deny();
   }
 
   const presentedHash = await sha256Hex(presented);
   if (!configured.has(presentedHash)) {
-    return c.json(accessDeniedBody(requestId), 403);
+    return deny();
   }
 
   await next();

@@ -31,8 +31,9 @@ const SNIFF_BYTES = 4096;
 const MAX_URL_LENGTH = 8192;
 
 const ALLOWED_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
-// Workers strips Content-Encoding after decompressing; only identity/empty should reach us.
-const ALLOWED_ENCODINGS = new Set(["", "identity"]);
+// Workers strips Content-Encoding after decompressing, so only an empty value should reach us.
+// "identity" is intentionally NOT accepted: RFC 7231 removed it as a registered content-coding.
+const ALLOWED_ENCODINGS = new Set([""]);
 
 const FETCH_HEADERS: Record<string, string> = {
   Accept: "text/html,application/xhtml+xml",
@@ -109,6 +110,21 @@ function cancelBody(res: Response): void {
   }
 }
 
+/** Early-exit helper: cancel the body (when present) and build the error envelope. */
+function fail(
+  res: Response | null,
+  code: string,
+  message: string,
+  extra?: {
+    hop_index?: number;
+    elapsed_ms?: number;
+    details?: Record<string, unknown> | undefined;
+  },
+): FetchError {
+  if (res !== null) cancelBody(res);
+  return err(code, message, extra);
+}
+
 function baseContentType(header: string | null): string {
   if (!header) return "";
   const semi = header.indexOf(";");
@@ -138,6 +154,7 @@ function detectMetaCharset(bytes: Uint8Array): string | null {
   // Search the first 4 KB as latin1 so byte offsets map 1:1 to characters.
   let ascii = "";
   const end = Math.min(bytes.length, SNIFF_BYTES);
+  // `bytes[i] ?? 0` is required by noUncheckedIndexedAccess (§2.14): indexing yields number|undefined.
   for (let i = 0; i < end; i++) ascii += String.fromCharCode(bytes[i] ?? 0);
   const charsetAttr = /<meta[^>]+charset\s*=\s*["']?([^"'\s/>;]+)/i.exec(ascii);
   if (charsetAttr?.[1]) return charsetAttr[1].toLowerCase();
@@ -257,12 +274,12 @@ export async function fetchPage(
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get("location");
         if (!location) {
-          cancelBody(res);
-          return err("UPSTREAM_FAILURE", "Redirect without Location header", { hop_index: hop });
+          return fail(res, "UPSTREAM_FAILURE", "Redirect without Location header", {
+            hop_index: hop,
+          });
         }
         if (redirectCount >= maxRedirects) {
-          cancelBody(res);
-          return err("RESOURCE_LIMIT_EXCEEDED", "Too many redirects", {
+          return fail(res, "RESOURCE_LIMIT_EXCEEDED", "Too many redirects", {
             hop_index: hop,
             details: { redirects: redirectCount },
           });
@@ -271,8 +288,7 @@ export async function fetchPage(
         try {
           next = new URL(location, currentUrl);
         } catch {
-          cancelBody(res);
-          return err("INVALID_INPUT", "Invalid redirect target", { hop_index: hop });
+          return fail(res, "INVALID_INPUT", "Invalid redirect target", { hop_index: hop });
         }
         cancelBody(res);
         redirectCount++;
@@ -281,8 +297,7 @@ export async function fetchPage(
       }
 
       if (res.status >= 500) {
-        cancelBody(res);
-        return err("UPSTREAM_FAILURE", "Upstream server error", {
+        return fail(res, "UPSTREAM_FAILURE", "Upstream server error", {
           hop_index: hop,
           details: { status: res.status },
         });
@@ -291,8 +306,7 @@ export async function fetchPage(
       // Content-type allowlist: checked after headers, before any body read.
       const contentType = res.headers.get("content-type");
       if (res.body !== null && !ALLOWED_CONTENT_TYPES.has(baseContentType(contentType))) {
-        cancelBody(res);
-        return err("UNSUPPORTED_CONTENT_TYPE", "Unsupported content type", {
+        return fail(res, "UNSUPPORTED_CONTENT_TYPE", "Unsupported content type", {
           hop_index: hop,
           details: { content_type: baseContentType(contentType) },
         });
@@ -315,25 +329,30 @@ export async function fetchPage(
       // here means the body is still compressed (e.g. injected Response) and we cannot count it.
       const encodingHeader = (res.headers.get("content-encoding") ?? "").trim().toLowerCase();
       if (!ALLOWED_ENCODINGS.has(encodingHeader)) {
-        cancelBody(res);
-        return err("UPSTREAM_FAILURE", "Unexpected content encoding", {
+        return fail(res, "UPSTREAM_FAILURE", "Unexpected content encoding", {
           hop_index: hop,
           details: { content_encoding: encodingHeader },
         });
       }
 
-      // Advisory compressed cap: Content-Length is the on-the-wire (compressed) size. Checked
-      // before the body is read. Best-effort only — Workers does not expose the compressed size
-      // of a live stream, so this is the compressed-cap guard (AGENT.md §8.3, option B).
+      // Advisory compressed cap (AGENT.md §8.3). Content-Length is the on-the-wire (compressed)
+      // size, checked before the body is read. This is bypassed when Transfer-Encoding: chunked is
+      // used (no Content-Length header); the 3 MiB decompressed cap below is the real guard and
+      // applies to all transfers. Workers auto-decompresses res.body, so raw compressed wire bytes
+      // are unavailable in JS for chunked streams — hence this check is best-effort (option B).
       const lengthHeader = res.headers.get("content-length");
       if (lengthHeader !== null) {
         const declaredLength = Number(lengthHeader);
         if (Number.isFinite(declaredLength) && declaredLength > compressedCap) {
-          cancelBody(res);
-          return err("RESOURCE_LIMIT_EXCEEDED", "Upstream Content-Length exceeds compressed cap", {
-            hop_index: hop,
-            details: { content_length: declaredLength, compressed_cap: compressedCap },
-          });
+          return fail(
+            res,
+            "RESOURCE_LIMIT_EXCEEDED",
+            "Upstream Content-Length exceeds compressed cap",
+            {
+              hop_index: hop,
+              details: { content_length: declaredLength, compressed_cap: compressedCap },
+            },
+          );
         }
       }
 
@@ -386,7 +405,8 @@ async function performHop(
   options: HopOptions,
 ): Promise<HopOk | FetchError> {
   let lastNetworkError = false;
-  // Retry at most once on network error / 502 / 503 / 504 (idempotent GET only).
+  // Retry at most once on network error / 502 / 503 / 504 (idempotent GET only). 500 is a
+  // persistent app error, not a transient gateway failure; retrying it amplifies outages (§8.3).
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
     options.controllerRef(controller);

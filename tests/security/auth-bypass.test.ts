@@ -5,23 +5,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { app } from "../../src/app";
 import { auth } from "../../src/middleware/auth";
+import { type ErrorBody, envWith, sha256Hex } from "../helpers/auth-fixtures";
 
 const KEY = "security-test-key-xyz789";
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-async function envWith(hash: string): Promise<{ API_KEYS_HASHED: string }> {
-  return { API_KEYS_HASHED: hash };
-}
-
-interface ErrorBody {
-  error: { code: string; message: string; request_id: string; retryable: boolean };
-}
 
 describe("auth bypass attempts", () => {
   it("empty Authorization header -> 403 ACCESS_DENIED", async () => {
@@ -53,6 +39,7 @@ describe("auth bypass attempts", () => {
         header: (name: string) => (name.toLowerCase() === "authorization" ? padded : undefined),
       },
       env: { API_KEYS_HASHED: hash },
+      header: () => undefined,
       json: (body: unknown, status: number) =>
         new Response(JSON.stringify(body), {
           status,

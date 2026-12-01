@@ -3,23 +3,22 @@
  * allowlist, advisory compressed cap, and encoding sniff. All offline; fetch is injected.
  */
 import { describe, expect, it } from "vitest";
-import { type FetchOptions, fetchPage } from "../../src/core/fetcher";
-
-const allowAll: FetchOptions = {
-  robots: async () => ({ status: "ok", allowed: true }),
-  ssrf: async () => ({ decision: "allow", reason: "OK", resolved: [] }),
-};
-
-function asFetch(fn: (input: string, init?: RequestInit) => Promise<Response>): typeof fetch {
-  return fn as unknown as typeof fetch;
-}
+import { fetchPage } from "../../src/core/fetcher";
+import {
+  abortableFetch,
+  allowAll,
+  asFetch,
+  erroringBody,
+  htmlResponse,
+  rawResponse,
+  redirectResponse,
+  spyGetReader,
+  streamBody,
+} from "../helpers/fetch-fixtures";
 
 describe("fetcher", () => {
   it("happy path returns html", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
     if ("html" in r) {
@@ -30,10 +29,7 @@ describe("fetcher", () => {
   });
 
   it("redirect chain of 6 exceeds the 5-hop cap with RESOURCE_LIMIT_EXCEEDED", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response(null, { status: 302, headers: { location: "http://example.com/next" } }),
-    );
+    const fetchFn = asFetch(async () => redirectResponse("http://example.com/next"));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
     if ("error" in r) {
@@ -43,15 +39,10 @@ describe("fetcher", () => {
   });
 
   it("per-hop timeout yields TIMEOUT with hop_index", async () => {
-    const fetchFn = asFetch(
-      (_input, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () =>
-            reject(new DOMException("aborted", "AbortError")),
-          );
-        }),
-    );
-    const r = await fetchPage("http://example.com/", fetchFn, { ...allowAll, perHopTimeoutMs: 20 });
+    const r = await fetchPage("http://example.com/", abortableFetch(), {
+      ...allowAll,
+      perHopTimeoutMs: 20,
+    });
     expect("error" in r).toBe(true);
     if ("error" in r) {
       expect(r.error.code).toBe("TIMEOUT");
@@ -61,46 +52,23 @@ describe("fetcher", () => {
   });
 
   it("image/png is rejected before any body read", async () => {
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode("binary"));
-        controller.close();
-      },
-    });
-    const originalGetReader = body.getReader.bind(body);
-    let getReaderCalls = 0;
-    body.getReader = ((...args: Parameters<typeof originalGetReader>) => {
-      getReaderCalls++;
-      return originalGetReader(...args);
-    }) as typeof originalGetReader;
-    const fetchFn = asFetch(
-      async () => new Response(body, { status: 200, headers: { "content-type": "image/png" } }),
-    );
+    const body = streamBody([new TextEncoder().encode("binary")]);
+    const getReader = spyGetReader(body);
+    const fetchFn = asFetch(async () => rawResponse(body, 200, { "content-type": "image/png" }));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error.code).toBe("UNSUPPORTED_CONTENT_TYPE");
-    expect(getReaderCalls).toBe(0);
+    expect(getReader.calls()).toBe(0);
   });
 
   it("Content-Length above the advisory compressed cap is rejected before body read", async () => {
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode("x"));
-        controller.close();
-      },
-    });
-    const originalGetReader = body.getReader.bind(body);
-    let getReaderCalls = 0;
-    body.getReader = ((...args: Parameters<typeof originalGetReader>) => {
-      getReaderCalls++;
-      return originalGetReader(...args);
-    }) as typeof originalGetReader;
-    const fetchFn = asFetch(
-      async () =>
-        new Response(body, {
-          status: 200,
-          headers: { "content-type": "text/html", "content-length": String(3 * 1024 * 1024) },
-        }),
+    const body = streamBody([new TextEncoder().encode("x")]);
+    const getReader = spyGetReader(body);
+    const fetchFn = asFetch(async () =>
+      rawResponse(body, 200, {
+        "content-type": "text/html",
+        "content-length": String(3 * 1024 * 1024),
+      }),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
@@ -108,16 +76,12 @@ describe("fetcher", () => {
       expect(r.error.code).toBe("RESOURCE_LIMIT_EXCEEDED");
       expect(r.error.details?.compressed_cap).toBe(2 * 1024 * 1024);
     }
-    expect(getReaderCalls).toBe(0);
+    expect(getReader.calls()).toBe(0);
   });
 
   it("sniffs meta charset and reports declared vs used", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response('<html><head><meta charset="iso-8859-1"></head><body>x</body></html>', {
-          status: 200,
-          headers: { "content-type": "text/html" },
-        }),
+    const fetchFn = asFetch(async () =>
+      htmlResponse('<html><head><meta charset="iso-8859-1"></head><body>x</body></html>'),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
@@ -128,12 +92,10 @@ describe("fetcher", () => {
   });
 
   it("HTTP charset wins over meta charset", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response('<html><head><meta charset="iso-8859-1"></head><body>x</body></html>', {
-          status: 200,
-          headers: { "content-type": "text/html; charset=windows-1252" },
-        }),
+    const fetchFn = asFetch(async () =>
+      htmlResponse('<html><head><meta charset="iso-8859-1"></head><body>x</body></html>', 200, {
+        "content-type": "text/html; charset=windows-1252",
+      }),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
@@ -165,11 +127,8 @@ describe("fetcher edge cases", () => {
     let calls = 0;
     const fetchFn = asFetch(async () => {
       calls++;
-      if (calls === 1) return new Response(null, { status: 502 });
-      return new Response("<html>ok</html>", {
-        status: 200,
-        headers: { "content-type": "text/html" },
-      });
+      if (calls === 1) return rawResponse(null, 502);
+      return htmlResponse("<html>ok</html>");
     });
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
@@ -178,13 +137,8 @@ describe("fetcher edge cases", () => {
   });
 
   it("maps a body read failure to UPSTREAM_FAILURE", async () => {
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.error(new Error("read fail"));
-      },
-    });
-    const fetchFn = asFetch(
-      async () => new Response(body, { status: 200, headers: { "content-type": "text/html" } }),
+    const fetchFn = asFetch(async () =>
+      rawResponse(erroringBody("read fail"), 200, { "content-type": "text/html" }),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
@@ -193,9 +147,7 @@ describe("fetcher edge cases", () => {
 
   it("detects a UTF-8 BOM and strips it", async () => {
     const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("<html>x</html>")]);
-    const fetchFn = asFetch(
-      async () => new Response(bytes, { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    const fetchFn = asFetch(async () => rawResponse(bytes, 200, { "content-type": "text/html" }));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
     if ("html" in r) {
@@ -205,12 +157,10 @@ describe("fetcher edge cases", () => {
   });
 
   it("reads charset from a meta content attribute", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response(
-          '<html><head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"></head></html>',
-          { status: 200, headers: { "content-type": "text/html" } },
-        ),
+    const fetchFn = asFetch(async () =>
+      htmlResponse(
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"></head></html>',
+      ),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
@@ -218,12 +168,8 @@ describe("fetcher edge cases", () => {
   });
 
   it("falls back to utf-8 for an unknown declared charset", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response("<html>x</html>", {
-          status: 200,
-          headers: { "content-type": "text/html; charset=x-bogus" },
-        }),
+    const fetchFn = asFetch(async () =>
+      htmlResponse("<html>x</html>", 200, { "content-type": "text/html; charset=x-bogus" }),
     );
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("html" in r).toBe(true);
@@ -234,10 +180,7 @@ describe("fetcher edge cases", () => {
   });
 
   it("fails closed with ROBOTS_UNREACHABLE", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
     const r = await fetchPage("http://example.com/", fetchFn, {
       ...allowAll,
       robots: async () => ({ status: "unreachable", allowed: false }),
@@ -247,10 +190,7 @@ describe("fetcher edge cases", () => {
   });
 
   it("returns ROBOTS_DISALLOWED when robots forbids the path", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
     const r = await fetchPage("http://example.com/", fetchFn, {
       ...allowAll,
       robots: async () => ({ status: "ok", allowed: false }),
@@ -260,10 +200,7 @@ describe("fetcher edge cases", () => {
   });
 
   it("blocks a denied SSRF verdict with INVALID_INPUT", async () => {
-    const fetchFn = asFetch(
-      async () =>
-        new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
-    );
+    const fetchFn = asFetch(async () => htmlResponse("<html></html>"));
     const r = await fetchPage("http://example.com/", fetchFn, {
       ...allowAll,
       ssrf: async () => ({ decision: "deny", reason: "PRIVATE_ADDRESS", resolved: [] }),
@@ -273,38 +210,28 @@ describe("fetcher edge cases", () => {
   });
 
   it("rejects a redirect without a Location header", async () => {
-    const fetchFn = asFetch(async () => new Response(null, { status: 302 }));
+    const fetchFn = asFetch(async () => redirectResponse(null, 302));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
   });
 
   it("rejects an unparseable redirect target", async () => {
-    const fetchFn = asFetch(
-      async () => new Response(null, { status: 302, headers: { location: "http://[bad" } }),
-    );
+    const fetchFn = asFetch(async () => redirectResponse("http://[bad", 302));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error.code).toBe("INVALID_INPUT");
   });
 
   it("maps a 5xx upstream to UPSTREAM_FAILURE", async () => {
-    const fetchFn = asFetch(async () => new Response("nope", { status: 500 }));
+    const fetchFn = asFetch(async () => rawResponse("nope", 500));
     const r = await fetchPage("http://example.com/", fetchFn, allowAll);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error.code).toBe("UPSTREAM_FAILURE");
   });
 
   it("enforces the total timeout across hops", async () => {
-    const fetchFn = asFetch(
-      (_input, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () =>
-            reject(new DOMException("aborted", "AbortError")),
-          );
-        }),
-    );
-    const r = await fetchPage("http://example.com/", fetchFn, {
+    const r = await fetchPage("http://example.com/", abortableFetch(), {
       ...allowAll,
       totalTimeoutMs: 10,
       perHopTimeoutMs: 1000,
