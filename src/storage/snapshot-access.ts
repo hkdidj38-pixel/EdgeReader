@@ -5,7 +5,7 @@
  */
 
 import { verifySnapshotAccess } from "../security/authorization";
-import { type SnapshotRow, getSnapshotRow } from "./snapshots";
+import { getSnapshotRow, type SnapshotRow } from "./snapshots";
 
 export async function resolveSnapshotRow(
   db: D1Database,

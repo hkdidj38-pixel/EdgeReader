@@ -83,7 +83,9 @@ export async function sha256Hex(input: string): Promise<string> {
 /** Canonical, order-independent hash of a field map. */
 export async function hashFields(fields: Record<string, string>): Promise<string> {
   const canonical: Record<string, string> = {};
-  for (const key of Object.keys(fields).sort()) canonical[key] = fields[key] ?? "";
+  const keys = Object.keys(fields);
+  keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const key of keys) canonical[key] = fields[key] ?? "";
   return sha256Hex(JSON.stringify(canonical));
 }
 
