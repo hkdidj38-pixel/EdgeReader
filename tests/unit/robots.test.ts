@@ -34,15 +34,36 @@ describe("robots parser", () => {
 
 describe("robots matching", () => {
   it.each<[string, string, Array<[string, boolean]>]>([
-    ["disallow blocks a path", "Disallow: /private\n", [["/private/x", false], ["/public", true]]],
+    [
+      "disallow blocks a path",
+      "Disallow: /private\n",
+      [
+        ["/private/x", false],
+        ["/public", true],
+      ],
+    ],
     [
       "longest match wins",
       "Disallow: /private\nAllow: /private/public\n",
       [["/private/public/x", true]],
     ],
     ["allow wins an equal-specificity tie", "Disallow: /x\nAllow: /x\n", [["/x", true]]],
-    ["wildcards match", "Disallow: /*.php$\n", [["/a/b.php", false], ["/a/b.php/x", true]]],
-    ["end anchor is respected", "Disallow: /x$\n", [["/x", false], ["/xy", true]]],
+    [
+      "wildcards match",
+      "Disallow: /*.php$\n",
+      [
+        ["/a/b.php", false],
+        ["/a/b.php/x", true],
+      ],
+    ],
+    [
+      "end anchor is respected",
+      "Disallow: /x$\n",
+      [
+        ["/x", false],
+        ["/xy", true],
+      ],
+    ],
     ["empty disallow allows all", "Disallow:\n", [["/anything", true]]],
   ])("%s", (_name, rules, checks) => {
     const g = parseRobots(`User-agent: *\n${rules}`);

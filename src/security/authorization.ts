@@ -194,12 +194,9 @@ export async function verifySnapshotAccess(
     secret,
     (raw) => JSON.parse(raw) as SnapshotTokenPayload,
   );
-  return (
-    result.valid &&
-    result.payload !== undefined &&
-    result.payload.id === snapshotId &&
-    result.payload.owner === ownerHash
-  );
+  if (!result.valid || !result.payload) return false;
+  if (new Date(result.payload.exp).getTime() <= Date.now()) return false;
+  return result.payload.id === snapshotId && result.payload.owner === ownerHash;
 }
 
 export interface SnapshotVerifyResult {

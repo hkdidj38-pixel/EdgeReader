@@ -5,7 +5,7 @@
 
 import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
 
-export const MAX_CONTENT_HTML_BYTES = 1024 * 1024;
+export const MAX_CONTENT_HTML_BYTES = 500 * 1024;
 
 export interface SnapshotRow {
   id: string;

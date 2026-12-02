@@ -39,6 +39,150 @@ function inCidr4(ip: string, cidr: string): boolean {
   return (ipN & mask) === (baseN & mask);
 }
 
+function ipv6ToBytes(ip: string): Uint8Array | null {
+  // Parse IPv6 address to 16 bytes. Handles compressed :: notation and embedded IPv4.
+  const bytes = new Uint8Array(16);
+
+  // Check for embedded IPv4 (last 32 bits)
+  let ipv6Part = ip;
+  let embeddedIPv4: number[] | null = null;
+  const lastColon = ip.lastIndexOf(":");
+  if (lastColon > 0) {
+    const possibleIPv4 = ip.slice(lastColon + 1);
+    if (possibleIPv4.includes(".")) {
+      const ipv4Parts = possibleIPv4.split(".");
+      if (ipv4Parts.length === 4) {
+        let valid = true;
+        const octets: number[] = [];
+        for (const p of ipv4Parts) {
+          const n = Number.parseInt(p, 10);
+          if (Number.isNaN(n) || n < 0 || n > 255) {
+            valid = false;
+            break;
+          }
+          octets.push(n);
+        }
+        if (valid) {
+          embeddedIPv4 = octets;
+          ipv6Part = ip.slice(0, lastColon + 1); // keep trailing colon
+        }
+      }
+    }
+  }
+
+  // Parse IPv6 part (without embedded IPv4)
+  // Handle :: by finding the double colon in the original string
+  const doubleColonPos = ipv6Part.indexOf("::");
+  let leftPart = "";
+  let rightPart = "";
+  if (doubleColonPos !== -1) {
+    leftPart = ipv6Part.slice(0, doubleColonPos);
+    rightPart = ipv6Part.slice(doubleColonPos + 2);
+  } else {
+    leftPart = ipv6Part;
+    rightPart = "";
+  }
+
+  const leftHextets = leftPart === "" ? [] : leftPart.split(":").filter((p) => p !== "");
+  const rightHextets = rightPart === "" ? [] : rightPart.split(":").filter((p) => p !== "");
+
+  const hextets: number[] = [];
+  // Parse left hextets
+  for (const part of leftHextets) {
+    const val = Number.parseInt(part, 16);
+    if (Number.isNaN(val) || val > 0xffff) return null;
+    hextets.push(val);
+  }
+  const leftCount = hextets.length;
+  // Parse right hextets
+  for (const part of rightHextets) {
+    const val = Number.parseInt(part, 16);
+    if (Number.isNaN(val) || val > 0xffff) return null;
+    hextets.push(val);
+  }
+
+  const embeddedHextets = embeddedIPv4 ? 2 : 0;
+  const totalHextets = hextets.length + embeddedHextets;
+
+  // Expand ::
+  let expanded: number[] = [];
+  if (doubleColonPos !== -1) {
+    const zerosNeeded = 8 - totalHextets;
+    if (zerosNeeded < 0) return null;
+    // Before ::
+    for (let i = 0; i < leftCount; i++) {
+      const h = hextets[i];
+      if (h === undefined) return null;
+      expanded.push(h);
+    }
+    // Zeros
+    for (let i = 0; i < zerosNeeded; i++) expanded.push(0);
+    // After ::
+    for (let i = leftCount; i < hextets.length; i++) {
+      const h = hextets[i];
+      if (h === undefined) return null;
+      expanded.push(h);
+    }
+  } else {
+    // No :: - must have exactly 8 hextets total
+    if (totalHextets !== 8) return null;
+    expanded = [...hextets];
+  }
+
+  // Append embedded IPv4 as two hextets
+  if (embeddedIPv4) {
+    const e0 = embeddedIPv4[0];
+    const e1 = embeddedIPv4[1];
+    const e2 = embeddedIPv4[2];
+    const e3 = embeddedIPv4[3];
+    if (e0 === undefined || e1 === undefined || e2 === undefined || e3 === undefined) return null;
+    expanded.push((e0 << 8) | e1);
+    expanded.push((e2 << 8) | e3);
+  }
+
+  if (expanded.length !== 8) return null;
+
+  // Convert to bytes
+  for (let i = 0; i < 8; i++) {
+    const val = expanded[i];
+    if (val === undefined) return null;
+    bytes[i * 2] = (val >> 8) & 0xff;
+    bytes[i * 2 + 1] = val & 0xff;
+  }
+
+  return bytes;
+}
+
+function inCidr6(ip: string, cidr: string): boolean {
+  const cidrParts = cidr.split("/");
+  const base = cidrParts[0];
+  const bitsStr = cidrParts[1];
+  if (base === undefined || bitsStr === undefined) return false;
+  const bits = Number(bitsStr);
+  if (bits < 0 || bits > 128) return false;
+  const ipBytes = ipv6ToBytes(ip);
+  const baseBytes = ipv6ToBytes(base);
+  if (!ipBytes || !baseBytes) return false;
+  const fullBytes = Math.floor(bits / 8);
+  const partialBits = bits % 8;
+  if (fullBytes > 16) return false;
+  for (let i = 0; i < fullBytes; i++) {
+    const ipByte = ipBytes[i];
+    const baseByte = baseBytes[i];
+    if (ipByte === undefined || baseByte === undefined) return false;
+    if (ipByte !== baseByte) return false;
+  }
+  if (partialBits > 0) {
+    if (fullBytes >= 16) return false;
+    const ipByte = ipBytes[fullBytes];
+    const baseByte = baseBytes[fullBytes];
+    if (ipByte === undefined || baseByte === undefined) return false;
+    const mask = 0xff << (8 - partialBits);
+    if ((ipByte & mask) !== (baseByte & mask)) return false;
+  }
+  return true;
+}
+
 const IPV4_BLOCKED = [
   "0.0.0.0/8",
   "10.0.0.0/8",
@@ -55,6 +199,22 @@ const IPV4_BLOCKED = [
   "224.0.0.0/4",
   "240.0.0.0/4",
   "255.255.255.255/32",
+];
+
+const IPV6_BLOCKED = [
+  "::1/128",
+  "::/128",
+  "::ffff:0:0/96",
+  "100::/64",
+  "2001::/32",
+  "2001:2::/48",
+  "2001:db8::/32",
+  "2002::/16",
+  "fc00::/7",
+  "fe80::/10",
+  "ff00::/8",
+  "64:ff9b::/96",
+  "64:ff9b:1::/48",
 ];
 
 function hasControlOrBackslash(s: string): boolean {
@@ -75,31 +235,8 @@ export function classifyAddress(ip: string): "public" | "blocked" {
     for (const c of IPV4_BLOCKED) if (inCidr4(host, c)) return "blocked";
     return "public";
   }
-  // IPv4-mapped / embedded handling for IPv6
-  const lower = host.toLowerCase();
-  // reject IPv4-mapped
-  if (lower.startsWith("::ffff:")) return "blocked";
-  // 6to4
-  if (lower.startsWith("2002:")) return "blocked";
-  // Teredo
-  if (lower.startsWith("2001:0:") || lower.startsWith("2001::")) return "blocked";
-  // IPv6 special ranges (prefix checks)
-  // simple prefix
-  if (lower === "::1" || lower === "::") return "blocked";
-  if (
-    lower.startsWith("fe80") ||
-    lower.startsWith("fe9") ||
-    lower.startsWith("fea") ||
-    lower.startsWith("feb")
-  )
-    return "blocked";
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return "blocked";
-  if (lower.startsWith("ff")) return "blocked";
-  if (lower.startsWith("100:")) return "blocked";
-  if (lower.startsWith("2001:db8")) return "blocked";
-  if (lower.startsWith("2001:2:")) return "blocked";
-  if (lower.startsWith("64:ff9b:")) return "blocked";
-  // NAT64 embedded ipv4 classification: 64:ff9b::/96
+  // IPv6 - use proper CIDR matching for all special-use ranges
+  for (const c of IPV6_BLOCKED) if (inCidr6(host, c)) return "blocked";
   return "public";
 }
 

@@ -220,7 +220,17 @@ export async function fetchRobots(
   }
 
   const robotsUrl = new URL("/robots.txt", origin).toString();
-  const opts: FetchOptions = { mode: "robots" };
+  const initialAuthority = new URL(origin).origin;
+  const opts: FetchOptions = {
+    mode: "robots",
+    onRedirect: (currentUrl: string, location: string) => {
+      try {
+        return new URL(location, currentUrl).origin === initialAuthority;
+      } catch {
+        return false;
+      }
+    },
+  };
   if (options.fetchFn) opts.fetchFn = options.fetchFn;
   if (options.fetchOptions) Object.assign(opts, options.fetchOptions);
   const outcome = await fetchPage(robotsUrl, opts);

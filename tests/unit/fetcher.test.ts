@@ -12,11 +12,12 @@ async function fetchOf(
 
 describe("fetcher", () => {
   it("fetches a public IP-literal page", async () => {
-    const r = await fetchOf(() =>
-      new Response("<html><body>ok</body></html>", {
-        status: 200,
-        headers: { "content-type": "text/html" },
-      }),
+    const r = await fetchOf(
+      () =>
+        new Response("<html><body>ok</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
     );
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.body).toContain("ok");
@@ -31,16 +32,17 @@ describe("fetcher", () => {
   });
 
   it("rejects an invalid content type", async () => {
-    const r = await fetchOf(() =>
-      new Response("%PDF-1.4", { status: 200, headers: { "content-type": "application/pdf" } }),
+    const r = await fetchOf(
+      () =>
+        new Response("%PDF-1.4", { status: 200, headers: { "content-type": "application/pdf" } }),
     );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("UNSUPPORTED_CONTENT_TYPE");
   });
 
   it("blocks a redirect to a private destination", async () => {
-    const r = await fetchOf(() =>
-      new Response("", { status: 302, headers: { location: "http://127.0.0.1/secret" } }),
+    const r = await fetchOf(
+      () => new Response("", { status: 302, headers: { location: "http://127.0.0.1/secret" } }),
     );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("INVALID_INPUT");
@@ -71,8 +73,8 @@ describe("fetcher", () => {
 
   it("enforces the decompressed size cap", async () => {
     const big = "a".repeat(4 * 1024 * 1024);
-    const r = await fetchOf(() =>
-      new Response(big, { status: 200, headers: { "content-type": "text/html" } }),
+    const r = await fetchOf(
+      () => new Response(big, { status: 200, headers: { "content-type": "text/html" } }),
     );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("RESOURCE_LIMIT_EXCEEDED");
