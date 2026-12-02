@@ -53,7 +53,7 @@ Edge Reader does not execute client-side code or emulate a browser. The followin
 
 ## REST API
 
-All `/v1/*` routes except `GET /v1/capabilities` and `GET /health` require `Authorization: Bearer <api-key>`. Errors use a consistent envelope:
+Every `/v1/*` route requires an API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`); only `GET /health` stays public. Errors use a consistent envelope:
 
 ```json
 { "error": { "code": "ROBOTS_DISALLOWED", "message": "…", "request_id": "req_…", "retryable": false } }
@@ -101,6 +101,10 @@ Migrations are append-only. Apply with `wrangler d1 migrations apply edge-reader
 - `0001_initial.sql` — `snapshots` + indexes
 - `0002_authorization_tokens.sql` — single-use POST token store
 - `0003_snapshot_content_html.sql` — sanitized content for CSS extraction
+
+## Authentication
+
+Every `/v1/*` route requires an API key; `/health` stays public. Present the key in either form: `Authorization: Bearer <key>` or `X-Api-Key: <key>`. The server SHA-256 hashes the presented key and compares it against the deployment's `API_KEYS_HASHED` set (comma-separated hex hashes). A missing or invalid key — including when no keys are configured — fails closed with `403` and error code `ACCESS_DENIED` (never the raw key). Header names are matched case-insensitively per HTTP; the key value is matched exactly (whitespace-padded keys are rejected).
 
 ## Local Development & Verification
 

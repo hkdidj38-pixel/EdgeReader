@@ -185,7 +185,7 @@ describe("REST lifecycle", () => {
   });
 
   it("advertises capabilities", async () => {
-    const res = await SELF.fetch(`https://edge-reader.test/v1/capabilities`);
+    const res = await SELF.fetch(`https://edge-reader.test/v1/capabilities`, { headers: AUTH });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { capabilities: { javascript_execution: boolean } };
     expect(body.capabilities.javascript_execution).toBe(false);
