@@ -13,6 +13,7 @@ import { extractRoute } from "./routes/extract";
 import { openRoute } from "./routes/open";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
 
 export function createApp(env: Env): Hono {
   const app = new Hono();
@@ -23,9 +24,17 @@ export function createApp(env: Env): Hono {
   });
 
   app.use("*", async (c, next) => {
-    const len = Number(c.req.header("content-length") ?? "0");
-    if (Number.isFinite(len) && len > MAX_BODY_BYTES) {
-      throw new ApiError("RESOURCE_LIMIT_EXCEEDED", "Request body too large.");
+    // Body-carrying methods must declare a valid numeric content-length; otherwise the
+    // size limit can be bypassed by omitting or corrupting the header.
+    if (BODY_METHODS.has(c.req.method.toUpperCase())) {
+      const rawLen = c.req.header("content-length");
+      if (rawLen === undefined || !/^\d+$/.test(rawLen)) {
+        throw new ApiError("INVALID_INPUT", "Missing or invalid content-length header.");
+      }
+      const len = Number(rawLen);
+      if (len > MAX_BODY_BYTES) {
+        throw new ApiError("RESOURCE_LIMIT_EXCEEDED", "Request body too large.");
+      }
     }
     await next();
   });
