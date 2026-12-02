@@ -64,7 +64,7 @@ export function parseRobots(text: string): RobotsGroup[] {
   };
 
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
+    const line = rawLine.replace(/#.*/, "").trim();
     if (line === "") continue;
     const colon = line.indexOf(":");
     if (colon < 0) continue;
@@ -115,7 +115,7 @@ export function parseRobots(text: string): RobotsGroup[] {
 
 export function extractCrawlDelay(text: string): number | null {
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
+    const line = rawLine.replace(/#.*/, "").trim();
     const colon = line.indexOf(":");
     if (colon < 0) continue;
     if (line.slice(0, colon).trim().toLowerCase() === "crawl-delay") {

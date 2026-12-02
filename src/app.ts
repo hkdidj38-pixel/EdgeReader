@@ -5,7 +5,7 @@
  */
 import { Hono } from "hono";
 import { type Env, loadConfig } from "./config";
-import { ApiError, toApiErrorBody } from "./core/errors";
+import { ApiError, errorResponse } from "./core/errors";
 import { authMiddleware } from "./middleware/auth";
 import { actRoute } from "./routes/act";
 import { authorizeRoute } from "./routes/authorize";
@@ -40,26 +40,7 @@ export function createApp(env: Env): Hono {
     await next();
   });
 
-  app.onError((err, c) => {
-    const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
-    if (err instanceof ApiError) {
-      return c.json(toApiErrorBody(err, requestId), err.status as never);
-    }
-    console.error(
-      JSON.stringify({ request_id: requestId, code: "INTERNAL", message: "internal error" }),
-    );
-    return c.json(
-      {
-        error: {
-          code: "UPSTREAM_FAILURE",
-          message: "Internal error",
-          request_id: requestId,
-          retryable: false,
-        },
-      },
-      500 as never,
-    );
-  });
+  app.onError((err, c) => errorResponse(err, c));
 
   // Auth guards every /v1/* route; registered before the routes so it runs first.
   app.use("/v1/*", authMiddleware(env));

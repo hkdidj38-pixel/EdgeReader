@@ -283,9 +283,19 @@ function renderChildrenBlocks(node: DomNode, base: string): string {
   return blocks.join("\n\n");
 }
 
-function normalize(markdown: string): string {
+function stripTrailingWhitespace(markdown: string): string {
   return markdown
-    .replace(/[ \t]+$/gm, "")
+    .split("\n")
+    .map((line) => {
+      let end = line.length;
+      while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+      return line.slice(0, end);
+    })
+    .join("\n");
+}
+
+function normalize(markdown: string): string {
+  return stripTrailingWhitespace(markdown)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }

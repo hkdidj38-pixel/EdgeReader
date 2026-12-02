@@ -110,6 +110,28 @@ export async function readJson(c: Context): Promise<unknown> {
   }
 }
 
+/** Map any thrown error to the standard error envelope. Never leaks internals. */
+export function errorResponse(err: unknown, c: Context): Response {
+  const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
+  if (err instanceof ApiError) {
+    return c.json(toApiErrorBody(err, requestId), err.status as never);
+  }
+  console.error(
+    JSON.stringify({ request_id: requestId, code: "INTERNAL", message: "internal error" }),
+  );
+  return c.json(
+    {
+      error: {
+        code: "UPSTREAM_FAILURE",
+        message: "Internal error",
+        request_id: requestId,
+        retryable: false,
+      },
+    },
+    500 as never,
+  );
+}
+
 export function errorMiddleware(): (
   c: Context,
   next: () => Promise<void>,
@@ -119,25 +141,7 @@ export function errorMiddleware(): (
       await next();
       return;
     } catch (err) {
-      const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
-      if (err instanceof ApiError) {
-        return c.json(toApiErrorBody(err, requestId), err.status as never);
-      }
-      // Never leak internals.
-      console.error(
-        JSON.stringify({ request_id: requestId, code: "INTERNAL", message: "internal error" }),
-      );
-      return c.json(
-        {
-          error: {
-            code: "UPSTREAM_FAILURE",
-            message: "Internal error",
-            request_id: requestId,
-            retryable: false,
-          },
-        },
-        500 as never,
-      );
+      return errorResponse(err, c);
     }
   };
 }

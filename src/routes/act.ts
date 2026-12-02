@@ -7,19 +7,18 @@ import type { Context } from "hono";
 import { type Env, loadConfig } from "../config";
 import { ApiError, readJson, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
-import { processDocument } from "../core/pipeline";
+import { persistSignedSnapshot, processDocument } from "../core/pipeline";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 import {
   hashFields,
-  mintSnapshotToken,
   sha256Hex,
   verifyAuthorization,
-  verifySnapshotToken,
+  verifySnapshotAccess,
 } from "../security/authorization";
 import { fetchRobots } from "../security/robots";
-import { getSnapshotRow, insertSnapshot, rowToSnapshot } from "../storage/snapshots";
-import type { ActionRef, Snapshot } from "../types/index";
+import { getSnapshotRow, rowToSnapshot } from "../storage/snapshots";
+import type { ActionRef } from "../types/index";
 
 function buildGetTarget(action: ActionRef, fields: Record<string, string>): string {
   const url = new URL(action.target_url);
@@ -46,15 +45,13 @@ export function actRoute(env: Env) {
     const ownerHash = c.get("ownerHash" as never) as string;
     const fields = body.fields ?? {};
 
-    const token = await verifySnapshotToken(body.snapshot_token, env.SERVER_SECRET);
-    if (
-      !token.valid ||
-      !token.payload ||
-      token.payload.id !== body.snapshot_id ||
-      token.payload.owner !== ownerHash
-    ) {
-      throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
-    }
+    const access = await verifySnapshotAccess(
+      body.snapshot_token,
+      env.SERVER_SECRET,
+      body.snapshot_id,
+      ownerHash,
+    );
+    if (!access) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
 
     const row = await getSnapshotRow(env.DB, body.snapshot_id, ownerHash);
     if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
@@ -151,29 +148,12 @@ export function actRoute(env: Env) {
     }
 
     const outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared);
-    const now = Date.now();
-    const expiresAt = new Date(now + config.snapshotTtlSeconds * 1000).toISOString();
-    const newSnapshot: Snapshot = {
-      id: crypto.randomUUID(),
-      owner_hash: ownerHash,
-      source_url: fetched.finalUrl,
-      fetched_at: new Date(now).toISOString(),
-      expires_at: expiresAt,
-      markdown: outputs.markdown,
-      metadata: outputs.metadata,
-      actions: outputs.actions,
-      limitations: outputs.limitations,
-      truncated: outputs.truncated,
-    };
-    await insertSnapshot(env.DB, {
-      snapshot: newSnapshot,
-      contentHtml: outputs.contentHtml,
-      ttlSeconds: config.snapshotTtlSeconds,
-    });
-    const snapshotToken = await mintSnapshotToken(env.SERVER_SECRET, {
-      id: newSnapshot.id,
-      owner: ownerHash,
-      exp: expiresAt,
+    const { snapshot: newSnapshot, snapshotToken } = await persistSignedSnapshot({
+      env,
+      config,
+      outputs,
+      finalUrl: fetched.finalUrl,
+      ownerHash,
     });
 
     return c.json({ snapshot: newSnapshot, snapshot_token: snapshotToken });

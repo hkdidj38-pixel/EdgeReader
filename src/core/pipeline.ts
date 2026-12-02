@@ -48,6 +48,42 @@ const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
   RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
 };
 
+/** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
+export async function persistSignedSnapshot(input: {
+  env: Env;
+  config: Config;
+  outputs: DocumentOutputs;
+  finalUrl: string;
+  ownerHash: string;
+  now?: number;
+}): Promise<OpenPipelineResult> {
+  const now = input.now ?? Date.now();
+  const expiresAt = new Date(now + input.config.snapshotTtlSeconds * 1000).toISOString();
+  const snapshot: Snapshot = {
+    id: crypto.randomUUID(),
+    owner_hash: input.ownerHash,
+    source_url: input.finalUrl,
+    fetched_at: new Date(now).toISOString(),
+    expires_at: expiresAt,
+    markdown: input.outputs.markdown,
+    metadata: input.outputs.metadata,
+    actions: input.outputs.actions,
+    limitations: input.outputs.limitations,
+    truncated: input.outputs.truncated,
+  };
+  await insertSnapshot(input.env.DB, {
+    snapshot,
+    contentHtml: input.outputs.contentHtml,
+    ttlSeconds: input.config.snapshotTtlSeconds,
+  });
+  const snapshotToken = await mintSnapshotToken(input.env.SERVER_SECRET, {
+    id: snapshot.id,
+    owner: input.ownerHash,
+    exp: expiresAt,
+  });
+  return { snapshot, snapshotToken };
+}
+
 /** Parse and derive all outputs from one DOM parse. */
 export function processDocument(
   html: string,
@@ -131,32 +167,12 @@ export async function openUrl(
   }
 
   const outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared);
-  const now = deps.now ? deps.now() : Date.now();
-  const expiresAt = new Date(now + config.snapshotTtlSeconds * 1000).toISOString();
-  const snapshot: Snapshot = {
-    id: crypto.randomUUID(),
-    owner_hash: ownerHash,
-    source_url: fetched.finalUrl,
-    fetched_at: new Date(now).toISOString(),
-    expires_at: expiresAt,
-    markdown: outputs.markdown,
-    metadata: outputs.metadata,
-    actions: outputs.actions,
-    limitations: outputs.limitations,
-    truncated: outputs.truncated,
-  };
-
-  await insertSnapshot(env.DB, {
-    snapshot,
-    contentHtml: outputs.contentHtml,
-    ttlSeconds: config.snapshotTtlSeconds,
+  return persistSignedSnapshot({
+    env,
+    config,
+    outputs,
+    finalUrl: fetched.finalUrl,
+    ownerHash,
+    ...(deps.now ? { now: deps.now() } : {}),
   });
-
-  const snapshotToken = await mintSnapshotToken(env.SERVER_SECRET, {
-    id: snapshot.id,
-    owner: ownerHash,
-    exp: expiresAt,
-  });
-
-  return { snapshot, snapshotToken };
 }
