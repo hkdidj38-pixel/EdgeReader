@@ -33,37 +33,22 @@ describe("robots parser", () => {
 });
 
 describe("robots matching", () => {
-  it("disallow blocks a path", () => {
-    const g = parseRobots("User-agent: *\nDisallow: /private\n");
-    expect(isPathAllowed(g, "EdgeReader", "/private/x").allowed).toBe(false);
-    expect(isPathAllowed(g, "EdgeReader", "/public").allowed).toBe(true);
-  });
-
-  it("longest match wins", () => {
-    const g = parseRobots("User-agent: *\nDisallow: /private\nAllow: /private/public\n");
-    expect(isPathAllowed(g, "EdgeReader", "/private/public/x").allowed).toBe(true);
-  });
-
-  it("allow wins an equal-specificity tie", () => {
-    const g = parseRobots("User-agent: *\nDisallow: /x\nAllow: /x\n");
-    expect(isPathAllowed(g, "EdgeReader", "/x").allowed).toBe(true);
-  });
-
-  it("wildcards match", () => {
-    const g = parseRobots("User-agent: *\nDisallow: /*.php$\n");
-    expect(isPathAllowed(g, "EdgeReader", "/a/b.php").allowed).toBe(false);
-    expect(isPathAllowed(g, "EdgeReader", "/a/b.php/x").allowed).toBe(true);
-  });
-
-  it("end anchor is respected", () => {
-    const g = parseRobots("User-agent: *\nDisallow: /x$\n");
-    expect(isPathAllowed(g, "EdgeReader", "/x").allowed).toBe(false);
-    expect(isPathAllowed(g, "EdgeReader", "/xy").allowed).toBe(true);
-  });
-
-  it("empty disallow allows all", () => {
-    const g = parseRobots("User-agent: *\nDisallow:\n");
-    expect(isPathAllowed(g, "EdgeReader", "/anything").allowed).toBe(true);
+  it.each<[string, string, Array<[string, boolean]>]>([
+    ["disallow blocks a path", "Disallow: /private\n", [["/private/x", false], ["/public", true]]],
+    [
+      "longest match wins",
+      "Disallow: /private\nAllow: /private/public\n",
+      [["/private/public/x", true]],
+    ],
+    ["allow wins an equal-specificity tie", "Disallow: /x\nAllow: /x\n", [["/x", true]]],
+    ["wildcards match", "Disallow: /*.php$\n", [["/a/b.php", false], ["/a/b.php/x", true]]],
+    ["end anchor is respected", "Disallow: /x$\n", [["/x", false], ["/xy", true]]],
+    ["empty disallow allows all", "Disallow:\n", [["/anything", true]]],
+  ])("%s", (_name, rules, checks) => {
+    const g = parseRobots(`User-agent: *\n${rules}`);
+    for (const [path, expected] of checks) {
+      expect(isPathAllowed(g, "EdgeReader", path).allowed).toBe(expected);
+    }
   });
 
   it("selects the most specific user-agent group", () => {

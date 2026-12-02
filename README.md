@@ -421,7 +421,7 @@ Layered defenses:
 
 Mandatory disclosures:
 
-1. **No browser / static HTML only — permanent non-goals.** EdgeReader does not execute JavaScript, hydrate SPAs, render screenshots, or solve CAPTCHAs, and never will in v1. A JS-dependent page is fetched and parsed as its static markup (e.g. an unhydrated SPA shell — see `tests/fixtures/spa-shell.html`); the text the client-side app would render is simply not there. The `REQUIRES_JAVASCRIPT` limitation code exists in the taxonomy but is not currently emitted by the pipeline. There is no browser fallback, no WebSockets/SSE, no OAuth popups, no file upload, no password or payment forms.
+1. **No browser / static HTML only — permanent non-goals.** EdgeReader does not execute JavaScript, hydrate SPAs, render screenshots, or solve CAPTCHAs, and never will in v1. A JS-dependent page is fetched and parsed as its static markup (e.g. an unhydrated SPA shell, whose body is just a script tag and an empty mount node); the text the client-side app would render is simply not there. The `REQUIRES_JAVASCRIPT` limitation code exists in the taxonomy but is not currently emitted by the pipeline. There is no browser fallback, no WebSockets/SSE, no OAuth popups, no file upload, no password or payment forms.
 2. **Residual SSRF / DNS rebinding (TOCTOU) risk.** Cloudflare Workers `fetch()` cannot pin the socket to the IP addresses validated by the DNS precheck, so a hostile authoritative DNS server can return different answers between the precheck and the actual connection. `AGENT.md` is explicit that the SSRF guarantee is **none**; protection is defense-in-depth, and the capability contract advertises `guarantee: "none"`. Treat the deployment as Medium residual risk in `EGRESS_MODE=public`; an allowlist posture is the recommended operating mode.
 3. **Chunked transfer advisory cap.** Cloudflare Workers transparently decompresses `Content-Encoding` responses before the application stream reads them, and `fetch()` does not expose the on-wire `Content-Length` of chunked bodies to the Worker. Consequence: the 2 MiB compressed cap is enforced on the bytes the runtime delivers (which are already-decompressed for content-encoded bodies) and is **advisory** for chunked responses that arrive without a usable `Content-Length`; the 3 MiB decompressed stream cap is the strictly enforced bound. A response can therefore deliver more on-the-wire bytes than the compressed cap suggests; the decompressed cap always holds.
 
@@ -472,7 +472,7 @@ EdgeReader/
 │   ├── 0002_authorization_tokens.sql # single-use POST token store
 │   └── 0003_snapshot_content_html.sql# sanitized content DOM for extraction
 ├── tests/
-│   ├── fixtures/             # Local HTML/robots fixtures; no network in tests
+│   ├── fixtures/             # Local robots/gzip test fixtures; no network in tests
 │   ├── helpers/              # Shared auth/test fixtures
 │   ├── unit/                 # One test file per module
 │   ├── integration/          # Full open → extract → act lifecycle
@@ -506,6 +506,8 @@ npm run deploy         # wrangler deploy
 - The test pool pins `miniflare.compatibilityDate = "2026-08-22"` in `vitest.config.ts` **only**, because `@cloudflare/vitest-pool-workers@0.23.0` bundles a workerd whose newest supported compatibility date predates the repo's `2026-11-01`. `wrangler.toml` itself is unchanged; deploys use wrangler's own newer workerd.
 - Test bindings in `vitest.config.ts` (`sha256("test-api-key")`, `test-server-secret`) are test-runtime-only values, never production credentials.
 - `src/storage/snapshot-access.ts` was added as a shared resolver combining the snapshot-token binding check with the owner-scoped row read, so `/v1/act` and `/v1/extract` cannot drift apart on access checks (AGENT.md §7: new file flagged here per the one-job-per-file rule).
+- The nine unused HTML files in `tests/fixtures/` were deleted: the fixture-loading helper was superseded by the Phase 2 fetcher (commit `f59fb3d`), no test referenced them, and SonarCloud's Web analyzer raised ~10,000 accessibility findings on their generated markup. `AGENT.md` §14 remains the guide for recreating fixtures when the tests that consume them return.
+- SonarCloud's automatic analysis reads `.sonarcloud.properties` from the default branch (it ignores `sonar-project.properties`, which is kept for a future CI-based scan). Until this PR merges, exclusions cannot rely on either file, so the repo passes the default analysis scope as-is.
 
 ## 9. Roadmap & Specification
 

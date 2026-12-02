@@ -32,11 +32,16 @@ describe("fetch guards (security)", () => {
     if (!r.ok) expect(r.code).toBe("INVALID_INPUT");
   });
 
-  it("enforces the compressed cap via the decompressed cap (gzip bomb)", async () => {
-    // 4 MiB of 'a' exceeds the 3 MiB decompressed cap.
-    const big = "a".repeat(4 * 1024 * 1024);
+  it("enforces the cap on a streamed oversized body", async () => {
+    const chunk = new TextEncoder().encode("a".repeat(1024 * 1024));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 4; i++) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
     const fetchFn = async () =>
-      new Response(big, { status: 200, headers: { "content-type": "text/html" } });
+      new Response(stream, { status: 200, headers: { "content-type": "text/html" } });
     const r = await fetchPage("https://93.184.216.34/", { fetchFn });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("RESOURCE_LIMIT_EXCEEDED");

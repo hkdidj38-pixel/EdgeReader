@@ -71,12 +71,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function open() {
-  return SELF.fetch(`https://edge-reader.test/v1/open`, {
+async function post(path: string, payload: unknown): Promise<Response> {
+  return SELF.fetch(`https://edge-reader.test${path}`, {
     method: "POST",
     headers: { ...AUTH, "content-type": "application/json" },
-    body: JSON.stringify({ url: `${ORIGIN}/page` }),
+    body: JSON.stringify(payload),
   });
+}
+
+function open() {
+  return post("/v1/open", { url: `${ORIGIN}/page` });
 }
 
 describe("REST lifecycle", () => {
@@ -94,14 +98,10 @@ describe("REST lifecycle", () => {
     expect(openBody.snapshot.markdown).toContain("# Integration Heading");
     expect(openBody.snapshot.actions.length).toBeGreaterThan(0);
 
-    const extractRes = await SELF.fetch(`https://edge-reader.test/v1/extract`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        snapshot_token: openBody.snapshot_token,
-        selectors: ["h1"],
-      }),
+    const extractRes = await post("/v1/extract", {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: openBody.snapshot_token,
+      selectors: ["h1"],
     });
     expect(extractRes.status).toBe(200);
     const extractBody = (await extractRes.json()) as {
@@ -111,14 +111,10 @@ describe("REST lifecycle", () => {
 
     const link =
       openBody.snapshot.actions.find((a) => a.ref && a.target_url.endsWith("/next"))?.ref ?? "";
-    const actRes = await SELF.fetch(`https://edge-reader.test/v1/act`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        snapshot_token: openBody.snapshot_token,
-        action_ref: link,
-      }),
+    const actRes = await post("/v1/act", {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: openBody.snapshot_token,
+      action_ref: link,
     });
     expect(actRes.status).toBe(200);
     const actBody = (await actRes.json()) as { snapshot: { id: string; markdown: string } };
@@ -138,11 +134,7 @@ describe("REST lifecycle", () => {
   });
 
   it("rejects an invalid payload", async () => {
-    const res = await SELF.fetch(`https://edge-reader.test/v1/open`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({ noturl: true }),
-    });
+    const res = await post("/v1/open", { noturl: true });
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: { code: string } };
     expect(body.error.code).toBe("INVALID_INPUT");
@@ -153,14 +145,10 @@ describe("REST lifecycle", () => {
       snapshot: { id: string };
       snapshot_token: string;
     };
-    const res = await SELF.fetch(`https://edge-reader.test/v1/act`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        snapshot_token: openBody.snapshot_token,
-        action_ref: "act_does_not_exist",
-      }),
+    const res = await post("/v1/act", {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: openBody.snapshot_token,
+      action_ref: "act_does_not_exist",
     });
     expect(res.status).toBe(404);
     const body = (await res.json()) as { error: { code: string } };
@@ -172,14 +160,10 @@ describe("REST lifecycle", () => {
       snapshot: { id: string };
       snapshot_token: string;
     };
-    const res = await SELF.fetch(`https://edge-reader.test/v1/extract`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        snapshot_token: `${openBody.snapshot_token}x`,
-        selectors: ["h1"],
-      }),
+    const res = await post("/v1/extract", {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: `${openBody.snapshot_token}x`,
+      selectors: ["h1"],
     });
     expect(res.status).toBe(404);
   });
@@ -197,11 +181,7 @@ describe("REST lifecycle", () => {
   });
 
   it("disables POST by default (AUTHORIZATION_REQUIRED) and 404s /v1/authorize", async () => {
-    const openRes = await SELF.fetch(`https://edge-reader.test/v1/open`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({ url: `${ORIGIN}/formpage` }),
-    });
+    const openRes = await post("/v1/open", { url: `${ORIGIN}/formpage` });
     const openBody = (await openRes.json()) as {
       snapshot: { id: string; actions: Array<{ ref: string; kind: string }> };
       snapshot_token: string;
@@ -209,28 +189,20 @@ describe("REST lifecycle", () => {
     const postAction = openBody.snapshot.actions.find((a) => a.kind === "post_form");
     expect(postAction).toBeDefined();
 
-    const actRes = await SELF.fetch(`https://edge-reader.test/v1/act`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        snapshot_token: openBody.snapshot_token,
-        action_ref: postAction?.ref,
-        fields: { q: "x" },
-      }),
+    const actRes = await post("/v1/act", {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: openBody.snapshot_token,
+      action_ref: postAction?.ref,
+      fields: { q: "x" },
     });
     expect(actRes.status).toBe(403);
     const actBody = (await actRes.json()) as { error: { code: string } };
     expect(actBody.error.code).toBe("AUTHORIZATION_REQUIRED");
 
-    const authRes = await SELF.fetch(`https://edge-reader.test/v1/authorize`, {
-      method: "POST",
-      headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({
-        snapshot_id: openBody.snapshot.id,
-        action_ref: postAction?.ref,
-        fields: {},
-      }),
+    const authRes = await post("/v1/authorize", {
+      snapshot_id: openBody.snapshot.id,
+      action_ref: postAction?.ref,
+      fields: {},
     });
     expect(authRes.status).toBe(404);
   });

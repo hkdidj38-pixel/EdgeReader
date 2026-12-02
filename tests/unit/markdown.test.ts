@@ -11,54 +11,34 @@ function md(html: string): string {
 }
 
 describe("markdown conversion", () => {
-  it("converts headings and paragraphs", () => {
-    const out = md("<html><body><h1>Title</h1><p>Hello world</p></body></html>");
-    expect(out).toContain("# Title");
-    expect(out).toContain("Hello world");
-  });
-
-  it("converts bold and italic", () => {
-    const out = md("<p>a <strong>b</strong> and <em>c</em></p>");
-    expect(out).toContain("**b**");
-    expect(out).toContain("*c*");
-  });
-
-  it("converts nested lists", () => {
-    const out = md("<ul><li>One<ul><li>Nested</li></ul></li><li>Two</li></ul>");
-    expect(out).toContain("- One");
-    expect(out).toContain("  - Nested");
-    expect(out).toContain("- Two");
-  });
-
-  it("converts ordered lists", () => {
-    const out = md("<ol><li>first</li><li>second</li></ol>");
-    expect(out).toContain("1. first");
-    expect(out).toContain("2. second");
-  });
-
-  it("converts tables", () => {
-    const out = md("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>");
-    expect(out).toContain("| A | B |");
-    expect(out).toContain("| --- | --- |");
-    expect(out).toContain("| 1 | 2 |");
-  });
-
-  it("converts code blocks without escaping", () => {
-    const out = md("<pre><code>a < b && c</code></pre>");
-    expect(out).toContain("```");
-    expect(out).toContain("a < b && c");
-  });
-
-  it("converts inline code", () => {
-    const out = md("<p>use <code>x=1</code> here</p>");
-    expect(out).toContain("`x=1`");
-  });
-
-  it("escapes markdown-sensitive text", () => {
-    const out = md("<p>star * and bracket [ and underscore _</p>");
-    expect(out).toContain("\\*");
-    expect(out).toContain("\\[");
-    expect(out).toContain("\\_");
+  it.each<[string, string, string[]]>([
+    [
+      "headings and paragraphs",
+      "<html><body><h1>Title</h1><p>Hello world</p></body></html>",
+      ["# Title", "Hello world"],
+    ],
+    ["bold and italic", "<p>a <strong>b</strong> and <em>c</em></p>", ["**b**", "*c*"]],
+    [
+      "nested lists",
+      "<ul><li>One<ul><li>Nested</li></ul></li><li>Two</li></ul>",
+      ["- One", "  - Nested", "- Two"],
+    ],
+    ["ordered lists", "<ol><li>first</li><li>second</li></ol>", ["1. first", "2. second"]],
+    [
+      "tables",
+      "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+      ["| A | B |", "| --- | --- |", "| 1 | 2 |"],
+    ],
+    ["code blocks without escaping", "<pre><code>a < b && c</code></pre>", ["```", "a < b && c"]],
+    ["inline code", "<p>use <code>x=1</code> here</p>", ["`x=1`"]],
+    [
+      "escapes markdown-sensitive text",
+      "<p>star * and bracket [ and underscore _</p>",
+      ["\\*", "\\[", "\\_"],
+    ],
+  ])("converts %s", (_name, html, expected) => {
+    const out = md(html);
+    for (const fragment of expected) expect(out).toContain(fragment);
   });
 
   it("keeps safe links and drops unsafe schemes", () => {

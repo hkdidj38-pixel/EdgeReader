@@ -3,14 +3,21 @@ import { fetchPage } from "../../src/core/fetcher";
 
 const allowSsrf = async () => ({ decision: "allow" as const, reason: "test", resolved: [] });
 
+async function fetchOf(
+  make: () => Response | Promise<Response>,
+  opts: Omit<Parameters<typeof fetchPage>[1], "fetchFn"> = {},
+) {
+  return fetchPage("https://93.184.216.34/", { ...opts, fetchFn: async () => make() });
+}
+
 describe("fetcher", () => {
   it("fetches a public IP-literal page", async () => {
-    const fetchFn = async () =>
+    const r = await fetchOf(() =>
       new Response("<html><body>ok</body></html>", {
         status: 200,
         headers: { "content-type": "text/html" },
-      });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn });
+      }),
+    );
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.body).toContain("ok");
   });
@@ -24,25 +31,25 @@ describe("fetcher", () => {
   });
 
   it("rejects an invalid content type", async () => {
-    const fetchFn = async () =>
-      new Response("%PDF-1.4", { status: 200, headers: { "content-type": "application/pdf" } });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn });
+    const r = await fetchOf(() =>
+      new Response("%PDF-1.4", { status: 200, headers: { "content-type": "application/pdf" } }),
+    );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("UNSUPPORTED_CONTENT_TYPE");
   });
 
   it("blocks a redirect to a private destination", async () => {
-    const fetchFn = async () =>
-      new Response("", { status: 302, headers: { location: "http://127.0.0.1/secret" } });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn });
+    const r = await fetchOf(() =>
+      new Response("", { status: 302, headers: { location: "http://127.0.0.1/secret" } }),
+    );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("INVALID_INPUT");
   });
 
   it("stops a redirect loop at the cap", async () => {
-    const fetchFn = async () =>
-      new Response("", { status: 302, headers: { location: "https://93.184.216.34/loop" } });
-    const r = await fetchPage("https://93.184.216.34/loop", { fetchFn });
+    const r = await fetchOf(
+      () => new Response("", { status: 302, headers: { location: "https://93.184.216.34/loop" } }),
+    );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("RESOURCE_LIMIT_EXCEEDED");
   });
@@ -64,9 +71,9 @@ describe("fetcher", () => {
 
   it("enforces the decompressed size cap", async () => {
     const big = "a".repeat(4 * 1024 * 1024);
-    const fetchFn = async () =>
-      new Response(big, { status: 200, headers: { "content-type": "text/html" } });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn });
+    const r = await fetchOf(() =>
+      new Response(big, { status: 200, headers: { "content-type": "text/html" } }),
+    );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("RESOURCE_LIMIT_EXCEEDED");
   });
@@ -80,16 +87,16 @@ describe("fetcher", () => {
         controller.close();
       },
     });
-    const fetchFn = async () =>
-      new Response(stream, { status: 200, headers: { "content-type": "text/html" } });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn, ssrfCheckFn: allowSsrf });
+    const r = await fetchOf(
+      () => new Response(stream, { status: 200, headers: { "content-type": "text/html" } }),
+      { ssrfCheckFn: allowSsrf },
+    );
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.body).toContain("chunked");
   });
 
   it("classifies a 5xx as upstream failure", async () => {
-    const fetchFn = async () => new Response("err", { status: 503 });
-    const r = await fetchPage("https://93.184.216.34/", { fetchFn });
+    const r = await fetchOf(() => new Response("err", { status: 503 }));
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("UPSTREAM_FAILURE");
   });
