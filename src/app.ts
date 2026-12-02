@@ -1,6 +1,7 @@
 /**
- * Responsibility: Hono app construction + middleware only (request-id → size-limit → error
- * handler → routes). No business logic. Auth is applied per protected route.
+ * Responsibility: Hono app construction + middleware only (request-id → size-limit →
+ * error handler → auth → routes). No business logic. Auth guards every /v1/* route;
+ * /health stays public.
  */
 import { Hono } from "hono";
 import { type Env, loadConfig } from "./config";
@@ -19,7 +20,7 @@ export function createApp(env: Env): Hono {
   const app = new Hono();
 
   app.use("*", async (c, next) => {
-    c.set("requestId" as never, crypto.randomUUID() as never);
+    c.set("requestId" as never, `req_${crypto.randomUUID()}` as never);
     await next();
   });
 
@@ -60,16 +61,18 @@ export function createApp(env: Env): Hono {
     );
   });
 
+  // Auth guards every /v1/* route; registered before the routes so it runs first.
+  app.use("/v1/*", authMiddleware(env));
+
   app.get("/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
   app.get("/v1/capabilities", capabilitiesRoute(env));
 
-  const auth = authMiddleware(env);
-  app.post("/v1/open", auth, openRoute(env));
-  app.post("/v1/act", auth, actRoute(env));
-  app.post("/v1/extract", auth, extractRoute(env));
+  app.post("/v1/open", openRoute(env));
+  app.post("/v1/act", actRoute(env));
+  app.post("/v1/extract", extractRoute(env));
 
   if (loadConfig(env).postForms === "authorized_only") {
-    app.post("/v1/authorize", auth, authorizeRoute(env));
+    app.post("/v1/authorize", authorizeRoute(env));
   }
 
   return app;
