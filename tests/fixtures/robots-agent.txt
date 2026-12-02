@@ -1,0 +1,5 @@
+User-agent: EdgeReader
+Disallow: /edge
+
+User-agent: *
+Allow: /
