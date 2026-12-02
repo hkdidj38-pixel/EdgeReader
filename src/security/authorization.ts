@@ -113,7 +113,13 @@ export async function verifyAuthorization(token: string, secret: string): Promis
   const signingInput = `${version}.${encoded}`;
   const expected = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
   const expectedHex = bytesToHex(new Uint8Array(expected));
-  const providedHex = bytesToHex(base64urlDecode(providedSig));
+  let providedSigBytes: Uint8Array;
+  try {
+    providedSigBytes = base64urlDecode(providedSig);
+  } catch {
+    return { valid: false, reason: "BAD_SIGNATURE" };
+  }
+  const providedHex = bytesToHex(providedSigBytes);
   if (!constantTimeEqual(expectedHex, providedHex)) {
     return { valid: false, reason: "BAD_SIGNATURE" };
   }
