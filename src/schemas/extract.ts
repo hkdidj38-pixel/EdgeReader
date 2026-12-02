@@ -1,5 +1,11 @@
 /**
  * Responsibility: zod/mini schema for POST /v1/extract (AGENT.md §13).
- *
- * Phase 3 module — Phase 0 stub, intentionally empty (no logic, no exports).
  */
+import * as z from "zod/mini";
+
+export const ExtractRequestSchema = z.object({
+  snapshot_id: z.string().check(z.maxLength(200)),
+  snapshot_token: z.string().check(z.maxLength(4096)),
+  selectors: z.array(z.string().check(z.maxLength(1000))).check(z.minLength(1), z.maxLength(20)),
+  max_results: z.optional(z.number().check(z.int(), z.minimum(1), z.maximum(100))),
+});

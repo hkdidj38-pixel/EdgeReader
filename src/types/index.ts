@@ -51,6 +51,7 @@ export interface ActionRef {
   target_origin: string;
   cross_origin: boolean;
   risk: "low" | "potentially_destructive" | "sensitive_denied";
+  label?: string;
   fields?: FormField[];
   hash: string;
 }
@@ -69,7 +70,13 @@ export interface FormField {
 }
 
 export interface Limitation {
-  code: "REQUIRES_JAVASCRIPT" | "REQUIRES_AUTH" | "TRUNCATED" | "CONTENT_TYPE" | "ROBOTS_PARTIAL";
+  code:
+    | "REQUIRES_JAVASCRIPT"
+    | "REQUIRES_AUTH"
+    | "TRUNCATED"
+    | "CONTENT_TYPE"
+    | "ROBOTS_PARTIAL"
+    | "LOW_CONFIDENCE";
   message: string;
   browser_fallback_available?: boolean;
 }

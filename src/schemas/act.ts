@@ -1,5 +1,12 @@
 /**
  * Responsibility: zod/mini schema for POST /v1/act (AGENT.md §13).
- *
- * Phase 3 module — Phase 0 stub, intentionally empty (no logic, no exports).
  */
+import * as z from "zod/mini";
+
+export const ActRequestSchema = z.object({
+  snapshot_id: z.string().check(z.maxLength(200)),
+  snapshot_token: z.string().check(z.maxLength(4096)),
+  action_ref: z.string().check(z.maxLength(200)),
+  fields: z.optional(z.record(z.string(), z.string())),
+  authorization_token: z.optional(z.string().check(z.maxLength(8192))),
+});

@@ -14,7 +14,16 @@ export default defineConfig({
       // supported compatibility date is 2026-08-22, while AGENT.md §4 pins
       // wrangler.toml to 2026-11-01. wrangler.toml itself is NOT modified;
       // deploy/dry-run use wrangler's own newer workerd (>= 2026-11-27).
-      miniflare: { compatibilityDate: "2026-08-22" },
+      miniflare: {
+        compatibilityDate: "2026-08-22",
+        // TEST-ONLY bindings (never real secrets): the integration tests call the
+        // worker via SELF with `Bearer test-api-key`, and the token flow needs a
+        // HMAC key. Neither value is a production credential.
+        bindings: {
+          API_KEYS_HASHED: "4c806362b613f7496abf284146efd31da90e4b16169fe001841ca17290f427c4", // sha256("test-api-key")
+          SERVER_SECRET: "test-server-secret",
+        },
+      },
     }),
   ],
 });

@@ -1,27 +1,23 @@
 /**
- * Responsibility: Hono auth middleware for /v1/*. Accepts `Authorization: Bearer <key>` or
- * `X-Api-Key: <key>`, SHA-256 hashes the presented key, and compares it (case-insensitive hex)
- * against the deployment's `API_KEYS_HASHED` set. Fails closed (ACCESS_DENIED 403) when no keys
- * are configured or the key is missing/invalid. Never logs the raw key.
+ * Responsibility: API-key auth middleware guarding every /v1/* route. Accepts
+ * `Authorization: Bearer <key>` or `X-Api-Key: <key>`, SHA-256 hashes the presented
+ * key, and compares it (case-insensitive hex) against the deployment's
+ * `API_KEYS_HASHED` set (comma-separated hashes). Fails closed (ACCESS_DENIED 403)
+ * when no keys are configured or the key is missing/invalid, and answers every denial
+ * with a `WWW-Authenticate` challenge. Binds owner/principal hashes to the request
+ * context. Never logs the raw key.
  */
 
-import { createMiddleware } from "hono/factory";
+import type { MiddlewareHandler } from "hono";
+import type { Env } from "../config";
+import { ApiError } from "../core/errors";
+import { sha256Hex } from "../security/authorization";
 
-export interface AuthBindings {
-  API_KEYS_HASHED?: string;
-}
-
-/** SHA-256 hex digest of a UTF-8 string. Exported so test fixtures hash the same way. */
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+const DENY_CHALLENGE = 'Bearer realm="edge-reader"';
 
 /**
- * Parse the configured hashed keys. Format (Open decision): comma-separated hex hashes.
- * Whitespace around each entry is ignored; empty entries are dropped.
+ * Parse the configured hashed keys: comma-separated hex hashes. Whitespace around each
+ * entry is ignored; empty entries are dropped.
  */
 function parseHashedKeys(raw: string | undefined): Set<string> {
   const keys = new Set<string>();
@@ -35,59 +31,40 @@ function parseHashedKeys(raw: string | undefined): Set<string> {
 
 /**
  * Extract the presented key. `Authorization: Bearer <key>` wins; otherwise `X-Api-Key`.
- * The Bearer regex is strict (\S+): a key with trailing or embedded whitespace is malformed
- * and yields no match, so the request is denied rather than hashed.
+ * The Bearer regex is strict (\S+): a key with trailing or embedded whitespace is
+ * malformed and yields no match, so the request is denied rather than hashed.
  */
-function extractPresentedKey(c: {
-  req: { header: (name: string) => string | undefined };
-}): string | null {
-  const authorization = c.req.header("Authorization");
+function extractPresentedKey(header: (name: string) => string | undefined): string | null {
+  const authorization = header("Authorization");
   if (authorization !== undefined) {
     const match = /^Bearer\s+(\S+)$/.exec(authorization);
     if (match?.[1] !== undefined) return match[1];
   }
-  const apiKey = c.req.header("X-Api-Key");
+  const apiKey = header("X-Api-Key");
   if (apiKey !== undefined && apiKey !== "") return apiKey;
   return null;
 }
 
-function accessDeniedBody(requestId: string): {
-  error: { code: string; message: string; request_id: string; retryable: boolean };
-} {
-  return {
-    error: {
-      code: "ACCESS_DENIED",
-      message: "A valid API key is required (Authorization: Bearer <key> or X-Api-Key).",
-      request_id: requestId,
-      retryable: false,
-    },
+export function authMiddleware(env: Env): MiddlewareHandler {
+  const configured = parseHashedKeys(env.API_KEYS_HASHED);
+  return async (c, next) => {
+    // Fail closed: no configured keys means every request is denied.
+    if (configured.size === 0) {
+      c.header("WWW-Authenticate", DENY_CHALLENGE);
+      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
+    }
+    const presented = extractPresentedKey((name) => c.req.header(name));
+    if (presented === null) {
+      c.header("WWW-Authenticate", DENY_CHALLENGE);
+      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
+    }
+    const hash = await sha256Hex(presented);
+    if (!configured.has(hash)) {
+      c.header("WWW-Authenticate", DENY_CHALLENGE);
+      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
+    }
+    c.set("ownerHash" as never, hash as never);
+    c.set("principalHash" as never, hash as never);
+    await next();
   };
 }
-
-export const auth = createMiddleware<{ Bindings: AuthBindings }>(async (c, next) => {
-  const requestId = `req_${crypto.randomUUID()}`;
-  const configured = parseHashedKeys(c.env.API_KEYS_HASHED);
-
-  // Single denial path: set the WWW-Authenticate challenge, then return ACCESS_DENIED.
-  const deny = (): Response => {
-    c.header("WWW-Authenticate", 'Bearer realm="edge-reader"');
-    return c.json(accessDeniedBody(requestId), 403);
-  };
-
-  // Fail closed: no configured keys means every request is denied.
-  if (configured.size === 0) {
-    return deny();
-  }
-
-  const presented = extractPresentedKey(c);
-  if (presented === null) {
-    return deny();
-  }
-
-  const presentedHash = await sha256Hex(presented);
-  if (!configured.has(presentedHash)) {
-    return deny();
-  }
-
-  await next();
-});

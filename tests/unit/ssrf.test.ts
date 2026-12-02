@@ -1,52 +1,54 @@
 import { describe, expect, it } from "vitest";
-import { ssrfCheck } from "../../src/security/ssrf";
+import { type Resolver, ssrfCheck } from "../../src/security/ssrf";
 
-describe("ssrf", () => {
-  it("public only allows", async () => {
-    const resolver = {
-      resolve4: (_h: string, cb: (err: Error | null, addrs: string[]) => void) =>
-        cb(null, ["93.184.216.34"]),
-      resolve6: (_h: string, cb: (err: Error | null, addrs: string[]) => void) => cb(null, []),
-    };
-    const r = await ssrfCheck("example.com", resolver);
+function resolver(a4: string[], a6: string[], e4 = false, e6 = false): Resolver {
+  return {
+    resolve4: (_h, cb) => cb(e4 ? new Error("fail") : null, a4),
+    resolve6: (_h, cb) => cb(e6 ? new Error("fail") : null, a6),
+  };
+}
+
+describe("ssrf precheck", () => {
+  it("allows public-only answers", async () => {
+    const r = await ssrfCheck("example.com", resolver(["93.184.216.34"], []));
     expect(r.decision).toBe("allow");
   });
-  it("private only denies", async () => {
-    const resolver = {
-      resolve4: (_h: string, cb: (err: Error | null, addrs: string[]) => void) =>
-        cb(null, ["127.0.0.1"]),
-      resolve6: (_h: string, cb: (err: Error | null, addrs: string[]) => void) => cb(null, []),
-    };
-    const r = await ssrfCheck("example.com", resolver);
+
+  it("denies private-only answers", async () => {
+    const r = await ssrfCheck("example.com", resolver(["127.0.0.1"], []));
     expect(r.decision).toBe("deny");
+    expect(r.reason).toBe("PRIVATE_ADDRESS");
   });
-  it("mixed denies", async () => {
-    const resolver = {
-      resolve4: (_h: string, cb: (err: Error | null, addrs: string[]) => void) =>
-        cb(null, ["93.184.216.34", "127.0.0.1"]),
-      resolve6: (_h: string, cb: (err: Error | null, addrs: string[]) => void) => cb(null, []),
-    };
-    const r = await ssrfCheck("example.com", resolver);
+
+  it("denies mixed answers", async () => {
+    const r = await ssrfCheck("example.com", resolver(["93.184.216.34", "10.0.0.1"], []));
     expect(r.decision).toBe("deny");
     expect(r.reason).toBe("MIXED_ANSWERS");
   });
-  it("empty denies", async () => {
-    const resolver = {
-      resolve4: (_h: string, cb: (err: Error | null, addrs: string[]) => void) => cb(null, []),
-      resolve6: (_h: string, cb: (err: Error | null, addrs: string[]) => void) => cb(null, []),
-    };
-    const r = await ssrfCheck("example.com", resolver);
-    expect(r.decision).toBe("deny");
+
+  it("denies empty answers", async () => {
+    const r = await ssrfCheck("example.com", resolver([], []));
     expect(r.reason).toBe("EMPTY_ANSWERS");
   });
-  it("dns error denies", async () => {
-    const resolver = {
-      resolve4: (_h: string, cb: (err: Error | null, addrs: string[]) => void) =>
-        cb(new Error("fail"), []),
-      resolve6: (_h: string, cb: (err: Error | null, addrs: string[]) => void) =>
-        cb(new Error("fail"), []),
+
+  it("denies on DNS error", async () => {
+    const r = await ssrfCheck("example.com", resolver([], [], true, true));
+    expect(r.decision).toBe("deny");
+    expect(r.reason).toBe("DNS_ERROR");
+  });
+
+  it("denies on timeout", async () => {
+    const hanging: Resolver = {
+      resolve4: () => undefined,
+      resolve6: () => undefined,
     };
-    const r = await ssrfCheck("example.com", resolver);
+    const r = await ssrfCheck("example.com", hanging, 0, 20);
+    expect(r.decision).toBe("deny");
+    expect(r.reason).toBe("TIMEOUT");
+  });
+
+  it("classifies IPv4-mapped IPv6 in answers as blocked", async () => {
+    const r = await ssrfCheck("example.com", resolver(["::ffff:127.0.0.1"], []));
     expect(r.decision).toBe("deny");
   });
 });
