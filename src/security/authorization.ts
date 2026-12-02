@@ -63,6 +63,15 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** Decode a base64url signature part to hex; null if it is not decodable. */
+function decodeSignatureHex(sig: string): string | null {
+  try {
+    return bytesToHex(base64urlDecode(sig));
+  } catch {
+    return null;
+  }
+}
+
 export async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
   return bytesToHex(new Uint8Array(digest));
@@ -113,14 +122,8 @@ export async function verifyAuthorization(token: string, secret: string): Promis
   const signingInput = `${version}.${encoded}`;
   const expected = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
   const expectedHex = bytesToHex(new Uint8Array(expected));
-  let providedSigBytes: Uint8Array;
-  try {
-    providedSigBytes = base64urlDecode(providedSig);
-  } catch {
-    return { valid: false, reason: "BAD_SIGNATURE" };
-  }
-  const providedHex = bytesToHex(providedSigBytes);
-  if (!constantTimeEqual(expectedHex, providedHex)) {
+  const providedHex = decodeSignatureHex(providedSig);
+  if (providedHex === null || !constantTimeEqual(expectedHex, providedHex)) {
     return { valid: false, reason: "BAD_SIGNATURE" };
   }
   if (new Date(payload.expires_at).getTime() <= Date.now()) {
@@ -176,14 +179,8 @@ export async function verifySnapshotToken(
   const signingInput = `${version}.${encoded}`;
   const expected = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signingInput));
   const expectedHex = bytesToHex(new Uint8Array(expected));
-  let providedSigBytes: Uint8Array;
-  try {
-    providedSigBytes = base64urlDecode(providedSig);
-  } catch {
-    return { valid: false, reason: "BAD_SIGNATURE" };
-  }
-  const providedHex = bytesToHex(providedSigBytes);
-  if (!constantTimeEqual(expectedHex, providedHex)) {
+  const providedHex = decodeSignatureHex(providedSig);
+  if (providedHex === null || !constantTimeEqual(expectedHex, providedHex)) {
     return { valid: false, reason: "BAD_SIGNATURE" };
   }
   if (new Date(payload.exp).getTime() <= Date.now()) {
