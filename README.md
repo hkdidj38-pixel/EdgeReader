@@ -460,7 +460,8 @@ EdgeReader/
 │   │   ├── prompt-boundary.ts# UNTRUSTED wrappers + Markdown escaping
 │   │   └── rate-limit.ts     # Fixed-window limiter (scaffolded; not mounted yet)
 │   ├── storage/
-│   │   └── snapshots.ts      # ONLY snapshots-table writer; owner-filtered reads
+│   │   ├── snapshots.ts      # ONLY snapshots-table writer; owner-filtered reads
+│   │   └── snapshot-access.ts# Token-binding + owner-scoped snapshot row resolver
 │   ├── schemas/              # zod/mini request schemas (open/act/extract/authorize)
 │   ├── middleware/
 │   │   └── auth.ts           # API-key auth for /v1/*
@@ -504,6 +505,7 @@ npm run deploy         # wrangler deploy
 - **npm is the canonical package manager** (`.npmrc` sets `legacy-peer-deps` because npm's arborist crashes on vitest's circular optional peer sets; the peers are satisfied by vitest's own direct dependencies). Both `package-lock.json` and `pnpm-lock.yaml` are tracked; `package-lock.json` is the authoritative resolution used by CI and this guide.
 - The test pool pins `miniflare.compatibilityDate = "2026-08-22"` in `vitest.config.ts` **only**, because `@cloudflare/vitest-pool-workers@0.23.0` bundles a workerd whose newest supported compatibility date predates the repo's `2026-11-01`. `wrangler.toml` itself is unchanged; deploys use wrangler's own newer workerd.
 - Test bindings in `vitest.config.ts` (`sha256("test-api-key")`, `test-server-secret`) are test-runtime-only values, never production credentials.
+- `src/storage/snapshot-access.ts` was added as a shared resolver combining the snapshot-token binding check with the owner-scoped row read, so `/v1/act` and `/v1/extract` cannot drift apart on access checks (AGENT.md §7: new file flagged here per the one-job-per-file rule).
 
 ## 9. Roadmap & Specification
 

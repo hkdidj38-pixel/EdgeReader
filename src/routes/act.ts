@@ -10,14 +10,10 @@ import { fetchPage } from "../core/fetcher";
 import { persistSignedSnapshot, processDocument } from "../core/pipeline";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
-import {
-  hashFields,
-  sha256Hex,
-  verifyAuthorization,
-  verifySnapshotAccess,
-} from "../security/authorization";
+import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
 import { fetchRobots } from "../security/robots";
-import { getSnapshotRow, rowToSnapshot } from "../storage/snapshots";
+import { resolveSnapshotRow } from "../storage/snapshot-access";
+import { rowToSnapshot } from "../storage/snapshots";
 import type { ActionRef } from "../types/index";
 
 function buildGetTarget(action: ActionRef, fields: Record<string, string>): string {
@@ -45,15 +41,13 @@ export function actRoute(env: Env) {
     const ownerHash = c.get("ownerHash" as never) as string;
     const fields = body.fields ?? {};
 
-    const access = await verifySnapshotAccess(
-      body.snapshot_token,
+    const row = await resolveSnapshotRow(
+      env.DB,
       env.SERVER_SECRET,
       body.snapshot_id,
+      body.snapshot_token,
       ownerHash,
     );
-    if (!access) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
-
-    const row = await getSnapshotRow(env.DB, body.snapshot_id, ownerHash);
     if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
     const snapshot = rowToSnapshot(row);
     const action = snapshot.actions.find((a) => a.ref === body.action_ref);

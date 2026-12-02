@@ -8,23 +8,20 @@ import type { Env } from "../config";
 import { ApiError, readJson, validateBody } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
 import { ExtractRequestSchema } from "../schemas/extract";
-import { verifySnapshotAccess } from "../security/authorization";
-import { getSnapshotRow } from "../storage/snapshots";
+import { resolveSnapshotRow } from "../storage/snapshot-access";
 
 export function extractRoute(env: Env) {
   return async (c: Context): Promise<Response> => {
     const body = validateBody(ExtractRequestSchema, await readJson(c));
     const ownerHash = c.get("ownerHash" as never) as string;
 
-    const access = await verifySnapshotAccess(
-      body.snapshot_token,
+    const row = await resolveSnapshotRow(
+      env.DB,
       env.SERVER_SECRET,
       body.snapshot_id,
+      body.snapshot_token,
       ownerHash,
     );
-    if (!access) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
-
-    const row = await getSnapshotRow(env.DB, body.snapshot_id, ownerHash);
     if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
 
     const $ = cheerio.load(row.content_html);
