@@ -1,5 +1,10 @@
 /**
  * Responsibility: zod/mini schema for POST /v1/authorize (AGENT.md §13).
- *
- * Phase 4 module — Phase 0 stub, intentionally empty (no logic, no exports).
  */
+import * as z from "zod/mini";
+
+export const AuthorizeRequestSchema = z.object({
+  snapshot_id: z.string().check(z.maxLength(200)),
+  action_ref: z.string().check(z.maxLength(200)),
+  fields: z.record(z.string(), z.string()),
+});
