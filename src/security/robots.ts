@@ -1,44 +1,279 @@
 /**
- * Responsibility: RFC 9309 robots.txt parser, matcher, and fetcher with injectable fetch and SSRF precheck.
+ * Responsibility: RFC 9309 robots.txt parsing, group selection, path matching, and a
+ * per-origin cache. Robots are fetched through core/fetcher in "robots" mode so no
+ * recursive robots check occurs and no second fetch path exists.
+ *
+ * robots.txt is a crawler-politeness control, NOT legal permission or access
+ * authorization (RFC 9309 §1). An unavailable robots file is never silently treated
+ * as permission: 4xx → allow + "unavailable"; 5xx/timeout/network → fail closed
+ * unless ROBOTS_POLICY=fail_open_on_unreachable.
  */
+
+import { type FetchOptions, fetchPage } from "../core/fetcher";
+
+export const ROBOTS_USER_AGENT = "EdgeReader";
+
+export interface RobotsGroup {
+  agents: string[];
+  allow: string[];
+  disallow: string[];
+}
 
 export interface RobotsResult {
   status: "ok" | "unavailable" | "unreachable";
   allowed: boolean;
+  matchedRule: string | null;
+  crawlDelay: number | null;
 }
 
+interface CacheEntry {
+  groups: RobotsGroup[];
+  status: "ok" | "unavailable";
+  crawlDelay: number | null;
+  expiresAt: number;
+}
+
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ROBOTS_MAX_BYTES = 500 * 1024;
+const cache = new Map<string, CacheEntry>();
+
+/** Decode %XX sequences safely; leaves malformed sequences untouched. */
+function normalizePercent(input: string): string {
+  return input.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => {
+    const code = Number.parseInt(hex, 16);
+    return code >= 0x20 && code < 0x7f ? String.fromCharCode(code) : `%%%${hex.toUpperCase()}`;
+  });
+}
+
+function normalizePath(path: string): string {
+  return normalizePercent(path);
+}
+
+/** Parse robots.txt body into groups. Malformed lines are ignored. */
+export function parseRobots(text: string): RobotsGroup[] {
+  const groups: RobotsGroup[] = [];
+  let current: RobotsGroup | null = null;
+  let pendingAgents: string[] = [];
+  let sawRuleSinceAgents = false;
+
+  const flush = (): void => {
+    if (current && current.agents.length > 0) groups.push(current);
+    current = null;
+    pendingAgents = [];
+    sawRuleSinceAgents = false;
+  };
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (line === "") continue;
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const field = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+
+    if (field === "user-agent") {
+      if (current && sawRuleSinceAgents) {
+        // A new user-agent after rules started a new group.
+        groups.push(current);
+        current = null;
+        sawRuleSinceAgents = false;
+      }
+      const agent = value.toLowerCase();
+      if (current) current.agents.push(agent);
+      else pendingAgents.push(agent);
+      continue;
+    }
+
+    if (field === "allow" || field === "disallow") {
+      if (!current) {
+        if (pendingAgents.length === 0) continue; // rule with no group
+        current = { agents: pendingAgents, allow: [], disallow: [] };
+        pendingAgents = [];
+      }
+      if (field === "allow") current.allow.push(value);
+      else current.disallow.push(value);
+      sawRuleSinceAgents = true;
+      continue;
+    }
+
+    if (field === "crawl-delay") {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0) {
+        if (!current) {
+          if (pendingAgents.length === 0) continue;
+          current = { agents: pendingAgents, allow: [], disallow: [] };
+          pendingAgents = [];
+        }
+        // stored separately by caller via extractCrawlDelay
+      }
+    }
+    // unknown fields ignored
+  }
+  flush();
+  return groups;
+}
+
+export function extractCrawlDelay(text: string): number | null {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    if (line.slice(0, colon).trim().toLowerCase() === "crawl-delay") {
+      const n = Number(line.slice(colon + 1).trim());
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return null;
+}
+
+/** Select the most specific group for a user-agent token (RFC 9309 §2.2). */
+export function selectGroup(groups: RobotsGroup[], userAgent: string): RobotsGroup | null {
+  const ua = userAgent.toLowerCase();
+  let best: RobotsGroup | null = null;
+  let bestLen = 0;
+  let star: RobotsGroup | null = null;
+  for (const g of groups) {
+    for (const agent of g.agents) {
+      if (agent === "*") {
+        star = g;
+        continue;
+      }
+      if (ua.includes(agent) && agent.length > bestLen) {
+        best = g;
+        bestLen = agent.length;
+      }
+    }
+  }
+  return best ?? star;
+}
+
+function compileRule(pattern: string): { regex: RegExp; length: number; raw: string } | null {
+  if (pattern === "") return null; // empty = allow all, no rule
+  let anchoredEnd = false;
+  let body = pattern;
+  if (body.endsWith("$")) {
+    anchoredEnd = true;
+    body = body.slice(0, -1);
+  }
+  let re = "^";
+  for (const ch of body) {
+    if (ch === "*") re += ".*";
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  if (anchoredEnd) re += "$";
+  return { regex: new RegExp(re), length: pattern.length, raw: pattern };
+}
+
+export interface PathDecision {
+  allowed: boolean;
+  matchedRule: string | null;
+}
+
+/** Match a path against parsed groups for a user agent. */
+export function isPathAllowed(
+  groups: RobotsGroup[],
+  userAgent: string,
+  path: string,
+): PathDecision {
+  const group = selectGroup(groups, userAgent);
+  if (!group) return { allowed: true, matchedRule: null };
+  const normPath = normalizePath(path);
+  let best: { allowed: boolean; length: number; raw: string } | null = null;
+  const consider = (pattern: string, allowed: boolean): void => {
+    const compiled = compileRule(pattern);
+    if (!compiled) return;
+    if (compiled.regex.test(normPath)) {
+      if (!best || compiled.length > best.length || (compiled.length === best.length && allowed)) {
+        best = { allowed, length: compiled.length, raw: compiled.raw };
+      }
+    }
+  };
+  for (const d of group.disallow) consider(d, false);
+  for (const a of group.allow) consider(a, true);
+  if (!best) return { allowed: true, matchedRule: null };
+  const decision = best as { allowed: boolean; length: number; raw: string };
+  return { allowed: decision.allowed, matchedRule: decision.raw };
+}
+
+export interface FetchRobotsOptions {
+  fetchFn?: typeof fetch;
+  fetchOptions?: Partial<FetchOptions>;
+  config?: { robotsPolicy: string };
+  userAgent?: string;
+  path?: string;
+  useCache?: boolean;
+}
+
+/** Fetch (or read cached) robots.txt for an origin and decide one path. */
 export async function fetchRobots(
   origin: string,
-  fetchFn: typeof fetch = fetch,
-  ssrfCheckFn: (host: string) => Promise<{ decision: string }> = async () => ({
-    decision: "allow",
-  }),
-  config: { robotsPolicy: string } = { robotsPolicy: "fail_closed" },
+  options: FetchRobotsOptions = {},
 ): Promise<RobotsResult> {
-  // minimal implementation: fetch /robots.txt
-  try {
-    const url = new URL("/robots.txt", origin);
-    const ssrf = await ssrfCheckFn(url.hostname);
-    if (ssrf.decision !== "allow") return { status: "unreachable", allowed: false };
-    const res = await fetchFn(url.toString(), { redirect: "manual" });
-    if (res.status >= 400 && res.status < 500) return { status: "unavailable", allowed: true };
-    if (res.status >= 500) {
-      return config.robotsPolicy === "fail_open_on_unreachable"
-        ? { status: "unavailable", allowed: true }
-        : { status: "unreachable", allowed: false };
-    }
-    const text = await res.text();
-    // trivial parse: if contains "Disallow: /" for * or EdgeReader -> deny all
-    const lower = text.toLowerCase();
-    if (lower.includes("disallow: /")) return { status: "ok", allowed: false };
-    return { status: "ok", allowed: true };
-  } catch {
-    return config.robotsPolicy === "fail_open_on_unreachable"
-      ? { status: "unavailable", allowed: true }
-      : { status: "unreachable", allowed: false };
+  const userAgent = options.userAgent ?? ROBOTS_USER_AGENT;
+  const path = options.path ?? "/";
+  const policy = options.config?.robotsPolicy ?? "fail_closed";
+  const useCache = options.useCache ?? true;
+
+  const cached = useCache ? cache.get(origin) : undefined;
+  if (cached && cached.expiresAt > Date.now()) {
+    return decide(cached.groups, cached.status, cached.crawlDelay, userAgent, path);
   }
+
+  const robotsUrl = new URL("/robots.txt", origin).toString();
+  const opts: FetchOptions = { mode: "robots" };
+  if (options.fetchFn) opts.fetchFn = options.fetchFn;
+  if (options.fetchOptions) Object.assign(opts, options.fetchOptions);
+  const outcome = await fetchPage(robotsUrl, opts);
+
+  if (!outcome.ok) {
+    // 5xx / network / timeout / decode → fail closed unless configured open.
+    if (outcome.code === "RESOURCE_LIMIT_EXCEEDED") {
+      return { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+    }
+    return policy === "fail_open_on_unreachable"
+      ? { status: "unavailable", allowed: true, matchedRule: null, crawlDelay: null }
+      : { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+  }
+
+  if (outcome.status >= 400 && outcome.status < 500) {
+    const entry: CacheEntry = {
+      groups: [],
+      status: "unavailable",
+      crawlDelay: null,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
+    if (useCache) cache.set(origin, entry);
+    return { status: "unavailable", allowed: true, matchedRule: null, crawlDelay: null };
+  }
+
+  if (outcome.body.length > ROBOTS_MAX_BYTES) {
+    return { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+  }
+
+  const groups = parseRobots(outcome.body);
+  const crawlDelay = extractCrawlDelay(outcome.body);
+  const entry: CacheEntry = {
+    groups,
+    status: "ok",
+    crawlDelay,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
+  if (useCache) cache.set(origin, entry);
+  return decide(groups, "ok", crawlDelay, userAgent, path);
 }
 
-export function matchPath(_rules: string[], _path: string): boolean {
-  return true;
+function decide(
+  groups: RobotsGroup[],
+  status: "ok" | "unavailable",
+  crawlDelay: number | null,
+  userAgent: string,
+  path: string,
+): RobotsResult {
+  const d = isPathAllowed(groups, userAgent, path);
+  return { status, allowed: d.allowed, matchedRule: d.matchedRule, crawlDelay };
+}
+
+/** Test helper: clear the in-memory cache. */
+export function clearRobotsCache(): void {
+  cache.clear();
 }

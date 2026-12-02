@@ -14,6 +14,22 @@ export interface Config {
   snapshotTtlSeconds: number;
 }
 
+/** Worker bindings + vars (wrangler.toml [vars] + secrets + D1). */
+export interface Env {
+  DB: D1Database;
+  API_KEYS_HASHED: string;
+  SERVER_SECRET: string;
+  POST_FORMS: string;
+  ROBOTS_POLICY: string;
+  EGRESS_MODE: string;
+  ALLOW_SINGLE_LABEL_HOSTS: string;
+  SNAPSHOT_TTL_SECONDS: string;
+}
+
+export function loadConfig(env: Env): Config {
+  return parseConfig(env as unknown as Record<string, string | undefined>);
+}
+
 function requireVar(env: Record<string, string | undefined>, key: string): string {
   const v = env[key];
   if (v === undefined || v === "") throw new Error(`Missing env var: ${key}`);
