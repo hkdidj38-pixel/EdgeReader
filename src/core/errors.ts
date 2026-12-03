@@ -102,14 +102,6 @@ export function validateBody<T>(schema: ZodLike<T>, data: unknown): T {
   return result.data;
 }
 
-export async function readJson(c: Context): Promise<unknown> {
-  try {
-    return await c.req.json();
-  } catch {
-    throw new ApiError("INVALID_INPUT", "Invalid JSON body.");
-  }
-}
-
 /** Map any thrown error to the standard error envelope. Never leaks internals. */
 export function errorResponse(err: unknown, c: Context): Response {
   const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
