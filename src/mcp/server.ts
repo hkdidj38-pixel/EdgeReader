@@ -14,10 +14,10 @@ import { z } from "zod";
 import type { Env } from "../config";
 import { loadConfig } from "../config";
 import { ApiError } from "../core/errors";
-import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
 import { openUrl, persistSignedSnapshot, processDocument } from "../core/pipeline";
+import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import {
   AUTHORIZATION_TTL_MS,
