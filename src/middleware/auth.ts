@@ -8,7 +8,7 @@
  * context. Never logs the raw key.
  */
 
-import type { MiddlewareHandler } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import type { Env } from "../config";
 import { ApiError } from "../core/errors";
 import { sha256Hex } from "../security/authorization";
@@ -45,24 +45,26 @@ function extractPresentedKey(header: (name: string) => string | undefined): stri
   return null;
 }
 
-export function authMiddleware(env: Env): MiddlewareHandler {
+/** Uniform denial path: anonymous throttle (if provided), then the 403 challenge. */
+function denyAccess(c: Context, anonThrottle?: (c: Context) => void): never {
+  if (anonThrottle) anonThrottle(c);
+  c.header("WWW-Authenticate", DENY_CHALLENGE);
+  throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
+}
+
+/**
+ * Auth middleware. `anonThrottle` (optional) applies the separate anonymous rate-limit
+ * policy on the denial path so unauthenticated hammering is throttled per IP.
+ */
+export function authMiddleware(env: Env, anonThrottle?: (c: Context) => void): MiddlewareHandler {
   const configured = parseHashedKeys(env.API_KEYS_HASHED);
   return async (c, next) => {
     // Fail closed: no configured keys means every request is denied.
-    if (configured.size === 0) {
-      c.header("WWW-Authenticate", DENY_CHALLENGE);
-      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
-    }
+    if (configured.size === 0) denyAccess(c, anonThrottle);
     const presented = extractPresentedKey((name) => c.req.header(name));
-    if (presented === null) {
-      c.header("WWW-Authenticate", DENY_CHALLENGE);
-      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
-    }
+    if (presented === null) denyAccess(c, anonThrottle);
     const hash = await sha256Hex(presented);
-    if (!configured.has(hash)) {
-      c.header("WWW-Authenticate", DENY_CHALLENGE);
-      throw new ApiError("ACCESS_DENIED", "A valid API key is required.");
-    }
+    if (!configured.has(hash)) denyAccess(c, anonThrottle);
     c.set("ownerHash" as never, hash as never);
     c.set("principalHash" as never, hash as never);
     await next();

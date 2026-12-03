@@ -1,7 +1,10 @@
 /**
- * Responsibility: Per-API-key, per-IP, per-target-host fixed-window limiter plus a global
- * concurrency cap. Best-effort within a single Worker isolate (no Durable Objects in v1).
- * Rejections map to 429 with Retry-After; no limit values are disclosed in the body.
+ * Responsibility: isolate-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
+ * and per-destination-host buckets plus a global concurrency cap. Buckets are bounded
+ * (expired entries are swept, then oldest-first eviction) so key cardinality cannot grow
+ * memory indefinitely. Best-effort within a single Worker isolate (no Durable Objects in
+ * v1): this is NOT a globally distributed limiter. Rejections map to 429 with Retry-After;
+ * no limit values are disclosed in response bodies.
  */
 
 export interface RateLimitConfig {
@@ -10,6 +13,8 @@ export interface RateLimitConfig {
   perHost: number;
   windowMs: number;
   maxConcurrency: number;
+  /** Hard bound on the number of in-memory buckets (memory guard for high-cardinality keys). */
+  maxBuckets: number;
 }
 
 export const DEFAULT_RATE_LIMIT: RateLimitConfig = {
@@ -18,6 +23,7 @@ export const DEFAULT_RATE_LIMIT: RateLimitConfig = {
   perHost: 60,
   windowMs: 60_000,
   maxConcurrency: 32,
+  maxBuckets: 4096,
 };
 
 export interface RateLimitDecision {
@@ -31,18 +37,42 @@ interface Window {
 }
 
 export interface RateLimiter {
-  check(key: string, ip: string, host: string): RateLimitDecision;
+  /** Per-owner + per-IP check for authenticated requests (runs after auth established identity). */
+  checkIdentity(key: string, ip: string): RateLimitDecision;
+  /** Separate policy for unauthenticated requests (anonymous IP bucket). */
+  checkAnonymous(ip: string): RateLimitDecision;
+  /** Per-destination-host check for outbound fetches; one call per hop, host from the validated canonical URL. */
+  checkHost(host: string): RateLimitDecision;
   acquire(): boolean;
   release(): void;
+  /** Number of live buckets (tests/observability only). */
+  bucketCount(): number;
 }
 
-export function createRateLimiter(config: RateLimitConfig = DEFAULT_RATE_LIMIT): RateLimiter {
+export function createRateLimiter(
+  config: RateLimitConfig = DEFAULT_RATE_LIMIT,
+  clock: () => number = Date.now,
+): RateLimiter {
   const buckets = new Map<string, Window>();
   let concurrency = 0;
+
+  /** Keep bucket memory bounded: sweep expired entries, then evict oldest-first. */
+  const boundBuckets = (now: number): void => {
+    if (buckets.size < config.maxBuckets) return;
+    for (const [bucket, w] of buckets) {
+      if (w.resetAt <= now) buckets.delete(bucket);
+    }
+    while (buckets.size >= config.maxBuckets) {
+      const oldest = buckets.keys().next();
+      if (oldest.done) break;
+      buckets.delete(oldest.value);
+    }
+  };
 
   const hit = (bucket: string, limit: number, now: number): boolean => {
     const existing = buckets.get(bucket);
     if (!existing || existing.resetAt <= now) {
+      boundBuckets(now);
       buckets.set(bucket, { count: 1, resetAt: now + config.windowMs });
       return true;
     }
@@ -57,20 +87,23 @@ export function createRateLimiter(config: RateLimitConfig = DEFAULT_RATE_LIMIT):
     return Math.max(1, Math.ceil((w.resetAt - now) / 1000));
   };
 
+  const decide = (bucket: string, limit: number, now: number): RateLimitDecision => {
+    if (hit(bucket, limit, now)) return { allowed: true, retryAfterSec: 0 };
+    return { allowed: false, retryAfterSec: retryAfter(bucket, now) };
+  };
+
   return {
-    check(key, ip, host) {
-      const now = Date.now();
-      const checks: Array<[string, number]> = [
-        [`key:${key}`, config.perKey],
-        [`ip:${ip}`, config.perIp],
-        [`host:${host}`, config.perHost],
-      ];
-      for (const [bucket, limit] of checks) {
-        if (!hit(bucket, limit, now)) {
-          return { allowed: false, retryAfterSec: retryAfter(bucket, now) };
-        }
-      }
-      return { allowed: true, retryAfterSec: 0 };
+    checkIdentity(key, ip) {
+      const now = clock();
+      const keyDecision = decide(`key:${key}`, config.perKey, now);
+      if (!keyDecision.allowed) return keyDecision;
+      return decide(`ip:${ip}`, config.perIp, now);
+    },
+    checkAnonymous(ip) {
+      return decide(`anon-ip:${ip}`, config.perIp, clock());
+    },
+    checkHost(host) {
+      return decide(`host:${host}`, config.perHost, clock());
     },
     acquire() {
       if (concurrency >= config.maxConcurrency) return false;
@@ -80,5 +113,27 @@ export function createRateLimiter(config: RateLimitConfig = DEFAULT_RATE_LIMIT):
     release() {
       if (concurrency > 0) concurrency--;
     },
+    bucketCount() {
+      return buckets.size;
+    },
   };
+}
+
+/* ------------------------- isolate-lifetime instance ------------------------- */
+
+let isolateLimiter: RateLimiter | null = null;
+
+/**
+ * The limiter shared by the middleware and the outbound fetch path. Module scope (like the
+ * robots cache): one instance per Worker isolate, so buckets survive across requests even
+ * though `createApp` is built per request. Deliberately isolate-local best-effort.
+ */
+export function isolateRateLimiter(): RateLimiter {
+  if (isolateLimiter === null) isolateLimiter = createRateLimiter(DEFAULT_RATE_LIMIT);
+  return isolateLimiter;
+}
+
+/** Test helper: reset the shared isolate limiter between tests. */
+export function resetIsolateRateLimiterForTests(): void {
+  isolateLimiter = null;
 }
