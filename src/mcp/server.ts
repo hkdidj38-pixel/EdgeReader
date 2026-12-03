@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { Env } from "../config";
 import { loadConfig } from "../config";
 import { ApiError } from "../core/errors";
+import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
 import { openUrl, persistSignedSnapshot, processDocument } from "../core/pipeline";
@@ -350,6 +351,9 @@ export function createMCPHandler(env: Env) {
 
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
+      // Same 4 MiB request-body cap as the REST surface (AGENT.md §Phase 5). The
+      // transport counts actual bytes consumed, independent of Content-Length.
+      maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
     });
     await server.connect(transport);
     return transport.handleRequest(request);

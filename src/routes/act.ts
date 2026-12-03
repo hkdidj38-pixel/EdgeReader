@@ -5,9 +5,10 @@
  */
 import type { Context } from "hono";
 import { type Env, loadConfig } from "../config";
-import { ApiError, readJson, validateBody } from "../core/errors";
+import { ApiError, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
 import { persistSignedSnapshot, processDocument } from "../core/pipeline";
+import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
