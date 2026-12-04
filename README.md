@@ -8,15 +8,16 @@ A stateless, signed-snapshot static web reader on Cloudflare Workers that conver
 
 ## Quickstart
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hkdidj38-pixel/EdgeReader)
-
 EdgeReader is fully self-hosted — the quickstart below generates your own secret key automatically, so you never paste a third-party vendor key.
 
 ```bash
-git clone https://github.com/hkdidj38-pixel/EdgeReader.git && cd EdgeReader
-npm install
-npm run quickstart   # auto-generates your API key + SHA-256 hash in .dev.vars, logs into Cloudflare, uploads secrets, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run curl test command
+git clone https://github.com/hkdidj38-pixel/EdgeReader.git && cd EdgeReader && npm install && npm run quickstart
 ```
+
+- **Prerequisites:** Requires [Node.js 20+](https://nodejs.org/), Git, and a Cloudflare account (the script opens your browser to log in automatically).
+- **What it automates:** Generates your unique API key and SHA-256 hash in `.dev.vars`, uploads secrets to Cloudflare, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run `curl` test command.
+- **First-time Workers account:** If this is your first Worker on Cloudflare, Wrangler will pause and ask you to type a `*.workers.dev` subdomain name in the terminal—enter one and press Enter.
+- **Key recovery:** Save the raw API key printed at the end. If you close your terminal and lose it, delete the `.dev.vars` file and re-run `npm run quickstart` to rotate in a fresh key.
 
 ---
 
@@ -124,6 +125,10 @@ Prerequisites: a Cloudflare account (Workers Paid plan is the spec's target), No
 The fastest path is the zero-config [`npm run quickstart`](#quickstart) above: it generates your secrets, logs into Cloudflare, uploads the secrets, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run `curl` command — all without editing any config by hand.
 
 ### Manual Step-by-Step Breakdown (Alternative to `npm run quickstart`)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hkdidj38-pixel/EdgeReader)
+
+> The **Deploy to Cloudflare** web button is an alternative to the manual steps below. It requires you to hash your API key yourself (paste only the SHA-256 digest into `API_KEYS_HASHED`, never the raw key) and to apply the remote D1 migrations by hand, so it is **not** the recommended path for beginners — prefer `npm run quickstart`.
 
 Prefer to run each step yourself? The commands below are exactly what `npm run quickstart` automates. `wrangler.toml` declares the D1 binding with only `binding = "DB"` and `migrations_dir = "migrations"`; Wrangler 4 auto-provisions the D1 database on first deploy, so there is **no `database_id` to copy or paste**.
 
