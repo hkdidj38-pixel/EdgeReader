@@ -10,12 +10,12 @@ A stateless, signed-snapshot static web reader on Cloudflare Workers that conver
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hkdidj38-pixel/EdgeReader)
 
-EdgeReader is fully self-hosted — the quickstart below generates your own API key automatically, so you never paste an external vendor key.
+EdgeReader is fully self-hosted — the quickstart below generates your own secret key automatically, so you never paste a third-party vendor key.
 
 ```bash
-git clone [https://github.com/hkdidj38-pixel/EdgeReader.git](https://github.com/hkdidj38-pixel/EdgeReader.git) && cd EdgeReader
+git clone https://github.com/hkdidj38-pixel/EdgeReader.git && cd EdgeReader
 npm install
-npm run quickstart
+npm run quickstart   # auto-generates your API key + SHA-256 hash in .dev.vars, logs into Cloudflare, uploads secrets, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run curl test command
 ```
 
 ---
@@ -121,24 +121,20 @@ Hard invariants (from `AGENT.md`, enforced by code layout and tests):
 
 Prerequisites: a Cloudflare account (Workers Paid plan is the spec's target), Node ≥ 20, npm.
 
+The fastest path is the zero-config [`npm run quickstart`](#quickstart) above: it generates your secrets, logs into Cloudflare, uploads the secrets, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run `curl` command — all without editing any config by hand.
+
+### Manual Step-by-Step Breakdown (Alternative to `npm run quickstart`)
+
+Prefer to run each step yourself? The commands below are exactly what `npm run quickstart` automates. `wrangler.toml` declares the D1 binding with only `binding = "DB"` and `migrations_dir = "migrations"`; Wrangler 4 auto-provisions the D1 database on first deploy, so there is **no `database_id` to copy or paste**.
+
 ```bash
 # 1. Clone and install (npm is canonical; see "Open decisions" re: lockfiles)
 git clone https://github.com/hkdidj38-pixel/EdgeReader.git
 cd EdgeReader
 npm install
 
-# 2. Create the D1 database and wire it up
-npx wrangler d1 create edge-reader
-#   Copy the printed "database_id" into wrangler.toml, replacing the
-#   placeholder 00000000-0000-0000-0000-000000000000 under [[d1_databases]].
-
-# 3. Apply migrations (append-only; currently 0001, 0002, 0003)
-npx wrangler d1 migrations apply edge-reader --local    # local dev DB
-npx wrangler d1 migrations apply edge-reader --remote   # production D1
-
-# 4. Generate secrets
-
-#    a. API key: generate a raw key and its lowercase SHA-256 hex digest.
+# 2. Generate secrets locally (gitignored .dev.vars; never commit)
+#    a. API key: a raw key and its lowercase SHA-256 hex digest.
 #       API_KEYS_HASHED stores ONLY the hex digests (comma-separated).
 KEY=$(openssl rand -hex 32)
 printf 'raw key:      %s\n' "$KEY"
@@ -148,20 +144,27 @@ printf 'sha256 hex:   %s\n' "$(printf '%s' "$KEY" | openssl dgst -sha256 | awk '
 #    b. SERVER_SECRET: HMAC-SHA256 key for snapshot + authorization tokens.
 openssl rand -hex 32
 
-#    c. Local testing — write .dev.vars (gitignored; never commit):
+#    c. Write .dev.vars for local dev:
 cat > .dev.vars <<'EOF'
 API_KEYS_HASHED=<sha256_hex_of_key_1>,<sha256_hex_of_key_2>
 SERVER_SECRET=<random_hex_string>
 EOF
 
-#    d. Production — Cloudflare secrets:
+# 3. Authenticate and upload the secrets to Cloudflare
+npx wrangler whoami || npx wrangler login
 npx wrangler secret put API_KEYS_HASHED   # paste comma-separated sha256 hex digests
 npx wrangler secret put SERVER_SECRET     # paste the random hex string
 
-# 5. Run locally, then deploy
-npm run dev                # wrangler dev on http://localhost:8787
-npx wrangler deploy        # or: npm run deploy
-npx wrangler deploy --dry-run   # build check; also available as npm run dry-run
+# 4. Deploy the Worker (Wrangler 4 auto-provisions the D1 database)
+npx wrangler deploy
+
+# 5. Apply migrations to the remote D1 (append-only; currently 0001, 0002, 0003)
+npx wrangler d1 migrations apply DB --remote --yes
+
+# Local dev / build check (optional)
+npm run dev                              # wrangler dev on http://localhost:8787
+npx wrangler d1 migrations apply DB --local    # local dev DB
+npx wrangler deploy --dry-run            # build check; also available as npm run dry-run
 ```
 
 Local smoke test:
@@ -187,7 +190,7 @@ Bindings and variables come from `wrangler.toml` and are parsed by `src/config.t
 
 | Name | Kind | Type / allowed values | Default in `wrangler.toml` | Effect |
 |---|---|---|---|---|
-| `DB` | D1 binding | `D1Database` | `binding = "DB"`, `database_name = "edge-reader"` | Snapshot + authorization-token storage. Replace the placeholder `database_id` after `wrangler d1 create`. |
+| `DB` | D1 binding | `D1Database` | `binding = "DB"`, `migrations_dir = "migrations"` | Snapshot + authorization-token storage. Wrangler 4 auto-provisions the D1 database on first deploy — no manual `database_id` edit required. |
 | `POST_FORMS` | var | `"disabled"` \| `"authorized_only"` | `"disabled"` | `disabled`: POST actions → `AUTHORIZATION_REQUIRED` (403) and `/v1/authorize` is not mounted (404). `authorized_only`: mounts `/v1/authorize`; POST acts require a valid single-use token. Sensitive categories stay denied either way. |
 | `ROBOTS_POLICY` | var | `"fail_closed"` \| `"fail_open_on_unreachable"` | `"fail_closed"` | robots.txt `5xx`/timeout/network → deny (`ROBOTS_UNREACHABLE`) vs. allow-with-`unavailable` status. A `200` with rules is always enforced; `4xx` always allows. |
 | `EGRESS_MODE` | var | `"allowlist"` \| `"public"` | `"allowlist"` | Parsed and validated at startup; surfaced in the capability contract. Note: the fetch path currently does **not** branch on this value — the effective egress boundary is the URL-policy + DNS-precheck + redirect gauntlet, which blocks private/special-use addresses and non-http(s) schemes regardless of mode. |
@@ -506,6 +509,7 @@ Commands (from `package.json`):
 
 ```bash
 npm run dev            # wrangler dev (local Worker + local D1)
+npm run quickstart     # zero-config setup: secrets, D1 auto-provision, deploy, smoke test
 npm run typecheck      # tsc --noEmit
 npm run lint           # biome check src tests vitest.config.ts
 npm run format         # biome check --write src tests vitest.config.ts
