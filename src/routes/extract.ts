@@ -5,8 +5,9 @@
 import * as cheerio from "cheerio/slim";
 import type { Context } from "hono";
 import type { Env } from "../config";
-import { ApiError, readJson, validateBody } from "../core/errors";
+import { ApiError, validateBody } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
+import { readJson } from "../core/request-body";
 import { ExtractRequestSchema } from "../schemas/extract";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
 

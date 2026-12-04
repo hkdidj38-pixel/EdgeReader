@@ -7,6 +7,7 @@
 
 import { type Config, type Env, loadConfig } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
+import { wrapUntrusted } from "../security/prompt-boundary";
 import { fetchRobots } from "../security/robots";
 import type { SsrfDecision } from "../security/ssrf";
 import { insertSnapshot, MAX_CONTENT_HTML_BYTES } from "../storage/snapshots";
@@ -89,6 +90,7 @@ export function processDocument(
   html: string,
   finalUrl: string,
   encodingDeclared: string | null,
+  fetchedAt: string,
 ): DocumentOutputs {
   const parsed = parseHtml(html);
   if ("error" in parsed) {
@@ -114,7 +116,7 @@ export function processDocument(
   }
 
   return {
-    markdown: md.markdown,
+    markdown: wrapUntrusted(md.markdown, finalUrl, fetchedAt),
     metadata,
     actions: actionMap.actions,
     limitations,
@@ -166,7 +168,13 @@ export async function openUrl(
     );
   }
 
-  const outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared);
+  const fetchedAt = new Date().toISOString();
+  const outputs = processDocument(
+    fetched.body,
+    fetched.finalUrl,
+    fetched.encodingDeclared,
+    fetchedAt,
+  );
   return persistSignedSnapshot({
     env,
     config,

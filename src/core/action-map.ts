@@ -102,6 +102,8 @@ export function buildActionMap($: CheerioAPI, sourceUrl: string): ActionMapResul
   const actions: ActionRef[] = [];
   const limitations: Limitation[] = [];
   const sourceOrigin = originOf(sourceUrl);
+  // Snapshot-scoped prefix: hash of source URL to make refs unpredictable across snapshots
+  const scopePrefix = fnv1a(sourceUrl).slice(0, 8);
 
   // Links (document order).
   let linkCount = 0;
@@ -115,7 +117,7 @@ export function buildActionMap($: CheerioAPI, sourceUrl: string): ActionMapResul
     const crossOrigin = targetOrigin !== sourceOrigin;
     const label = $(node).text().replace(/\s+/g, " ").trim().slice(0, 300);
     const hash = fnv1a(`GET|${target}`);
-    const ref = `act_${toBase62(actions.length)}`;
+    const ref = `act_${scopePrefix}${toBase62(actions.length)}`;
     actions.push({
       ref,
       kind: "link",
@@ -161,12 +163,13 @@ export function buildActionMap($: CheerioAPI, sourceUrl: string): ActionMapResul
     const hasDestructive =
       DESTRUCTIVE_NAME.test(target) || fields.some((f) => DESTRUCTIVE_NAME.test(f.name));
     if (hasSensitive) risk = "sensitive_denied";
-    else if (method === "POST" && (crossOrigin || hasDestructive)) risk = "potentially_destructive";
+    else if (method === "POST" && crossOrigin) risk = "sensitive_denied";
+    else if (method === "POST" && hasDestructive) risk = "potentially_destructive";
 
     const fieldsHash = fnv1a(
       `${method}|${target}|${fields.map((f) => `${f.name}:${f.type}:${f.hidden ? (f.default_value ?? "") : ""}`).join(",")}`,
     );
-    const ref = `act_${toBase62(actions.length)}`;
+    const ref = `act_${scopePrefix}${toBase62(actions.length)}`;
     const action: ActionRef = {
       ref,
       kind: method === "POST" ? "post_form" : "get_form",

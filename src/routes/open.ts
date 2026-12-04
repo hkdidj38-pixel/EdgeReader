@@ -4,8 +4,9 @@
  */
 import type { Context } from "hono";
 import type { Env } from "../config";
-import { readJson, validateBody } from "../core/errors";
+import { validateBody } from "../core/errors";
 import { openUrl } from "../core/pipeline";
+import { readJson } from "../core/request-body";
 import { OpenRequestSchema } from "../schemas/open";
 
 export function openRoute(env: Env) {

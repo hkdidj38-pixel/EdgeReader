@@ -4,7 +4,8 @@
  */
 import type { Context } from "hono";
 import type { Env } from "../config";
-import { ApiError, readJson, validateBody } from "../core/errors";
+import { ApiError, validateBody } from "../core/errors";
+import { readJson } from "../core/request-body";
 import { AuthorizeRequestSchema } from "../schemas/authorize";
 import {
   AUTHORIZATION_TTL_MS,

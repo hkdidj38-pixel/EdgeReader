@@ -64,6 +64,8 @@ export interface FetchOptions {
   limits?: Partial<FetchLimits>;
   fetchFn?: typeof fetch;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
+  /** Optional callback to validate redirect authority. Return false to reject cross-authority redirects. */
+  onRedirect?: (currentUrl: string, location: string) => boolean;
 }
 
 const PAGE_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
@@ -248,6 +250,10 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         if (!location) return fail("UPSTREAM_FAILURE", hop, "missing-location");
         if (redirectCount >= limits.maxRedirects) {
           return fail("RESOURCE_LIMIT_EXCEEDED", hop, "too-many-redirects");
+        }
+        // Cross-authority redirect validation (for robots.txt)
+        if (options.onRedirect && !options.onRedirect(currentUrl, location)) {
+          return fail("UPSTREAM_FAILURE", hop, "cross-authority-redirect");
         }
         redirectCount++;
         currentUrl = new URL(location, url).toString();

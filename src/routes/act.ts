@@ -5,9 +5,10 @@
  */
 import type { Context } from "hono";
 import { type Env, loadConfig } from "../config";
-import { ApiError, readJson, validateBody } from "../core/errors";
+import { ApiError, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
 import { persistSignedSnapshot, processDocument } from "../core/pipeline";
+import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
@@ -76,31 +77,37 @@ export function actRoute(env: Env) {
         throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
       }
       const tokenHash = await sha256Hex(body.authorization_token);
-      const stored = await env.DB.prepare(
-        "SELECT snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used FROM authorization_tokens WHERE token_hash=?",
-      )
-        .bind(tokenHash)
-        .first<Record<string, unknown>>();
       const fieldsHash = await hashFields(fields);
-      if (
-        !stored ||
-        stored.snapshot_id !== body.snapshot_id ||
-        stored.action_ref !== action.ref ||
-        stored.target_origin !== action.target_origin ||
-        stored.method !== "POST" ||
-        stored.fields_hash !== fieldsHash ||
-        stored.principal_hash !== ownerHash
-      ) {
-        throw new ApiError("AUTHORIZATION_INVALID", "Authorization binding mismatch.");
-      }
-      // Atomic single-use consumption (replay-safe).
+      const nowIso = new Date().toISOString();
+      // Atomic validation + consumption: all bindings checked in WHERE, only consumed if all match.
       const consumed = await env.DB.prepare(
-        "UPDATE authorization_tokens SET used=1 WHERE token_hash=? AND used=0 AND expires_at > ?",
+        `UPDATE authorization_tokens
+         SET used=1
+         WHERE token_hash=?
+           AND used=0
+           AND expires_at > ?
+           AND snapshot_id=?
+           AND action_ref=?
+           AND target_origin=?
+           AND method='POST'
+           AND fields_hash=?
+           AND principal_hash=?`,
       )
-        .bind(tokenHash, new Date().toISOString())
+        .bind(
+          tokenHash,
+          nowIso,
+          body.snapshot_id,
+          action.ref,
+          action.target_origin,
+          fieldsHash,
+          ownerHash,
+        )
         .run();
       if ((consumed.meta?.changes ?? 0) !== 1) {
-        throw new ApiError("AUTHORIZATION_INVALID", "Authorization already used or expired.");
+        throw new ApiError(
+          "AUTHORIZATION_INVALID",
+          "Authorization binding mismatch or already used.",
+        );
       }
       method = "POST";
       targetUrl = action.target_url;
@@ -141,7 +148,13 @@ export function actRoute(env: Env) {
       );
     }
 
-    const outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared);
+    const fetchedAt = new Date().toISOString();
+    const outputs = processDocument(
+      fetched.body,
+      fetched.finalUrl,
+      fetched.encodingDeclared,
+      fetchedAt,
+    );
     const { snapshot: newSnapshot, snapshotToken } = await persistSignedSnapshot({
       env,
       config,

@@ -1,23 +1,69 @@
 /**
  * Responsibility: Hono app construction + middleware only (request-id → size-limit →
- * error handler → auth → routes). No business logic. Auth guards every /v1/* route;
- * /health stays public.
+ * logging → auth (with anonymous throttle) → rate-limit → routes). No business logic.
+ * Auth guards every /v1/* route; /health stays public. Rate limiting runs AFTER auth and
+ * keys buckets on the authenticated principal.
  */
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { type Env, loadConfig } from "./config";
 import { ApiError, errorResponse } from "./core/errors";
+import { createMCPHandler } from "./mcp/server";
 import { authMiddleware } from "./middleware/auth";
+import { anonymousThrottle, rateLimitMiddleware } from "./middleware/rate-limit";
 import { actRoute } from "./routes/act";
 import { authorizeRoute } from "./routes/authorize";
 import { capabilitiesRoute } from "./routes/capabilities";
 import { extractRoute } from "./routes/extract";
 import { openRoute } from "./routes/open";
+import { isolateRateLimiter } from "./security/rate-limit";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+function logRequest(
+  c: Context,
+  start: number,
+  status: number,
+  code?: string,
+  upstreamHost?: string,
+  hopCount?: number,
+  ssrfDecision?: string,
+) {
+  const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
+  const route = c.req.path;
+  const elapsedMs = Date.now() - start;
+  console.log(
+    JSON.stringify({
+      request_id: requestId,
+      route,
+      status,
+      code,
+      elapsed_ms: elapsedMs,
+      ...(upstreamHost ? { upstream_host: upstreamHost } : {}),
+      ...(hopCount !== undefined ? { hop_count: hopCount } : {}),
+      ...(ssrfDecision ? { ssrf_decision: ssrfDecision } : {}),
+    }),
+  );
+}
+
+function loggingMiddleware() {
+  return async (c: Context, next: () => Promise<void>): Promise<Response | undefined> => {
+    const start = Date.now();
+    try {
+      await next();
+      logRequest(c, start, c.res.status);
+      return;
+    } catch (err) {
+      const errCode = err instanceof ApiError ? err.code : "UPSTREAM_FAILURE";
+      const status = err instanceof ApiError ? err.status : 500;
+      logRequest(c, start, status, errCode);
+      throw err;
+    }
+  };
+}
 
 export function createApp(env: Env): Hono {
   const app = new Hono();
+  const limiter = isolateRateLimiter();
 
   app.use("*", async (c, next) => {
     c.set("requestId" as never, `req_${crypto.randomUUID()}` as never);
@@ -25,12 +71,10 @@ export function createApp(env: Env): Hono {
   });
 
   app.use("*", async (c, next) => {
-    // Body-carrying methods must declare a valid numeric content-length; otherwise the
-    // size limit can be bypassed by omitting or corrupting the header.
-    if (BODY_METHODS.has(c.req.method.toUpperCase())) {
-      const rawLen = c.req.header("content-length");
-      if (rawLen === undefined || !/^\d+$/.test(rawLen)) {
-        throw new ApiError("INVALID_INPUT", "Missing or invalid content-length header.");
+    const rawLen = c.req.header("content-length");
+    if (rawLen !== undefined) {
+      if (!/^\d+$/.test(rawLen)) {
+        throw new ApiError("INVALID_INPUT", "Invalid content-length header.");
       }
       const len = Number(rawLen);
       if (len > MAX_BODY_BYTES) {
@@ -40,10 +84,17 @@ export function createApp(env: Env): Hono {
     await next();
   });
 
+  // Structured request logging before auth so denials are logged too.
+  app.use("/v1/*", loggingMiddleware());
+
   app.onError((err, c) => errorResponse(err, c));
 
-  // Auth guards every /v1/* route; registered before the routes so it runs first.
-  app.use("/v1/*", authMiddleware(env));
+  // Auth first: establishes the trusted principal identity. The anonymous throttle gives
+  // unauthenticated requests a separate per-IP policy on the denial path.
+  app.use("/v1/*", authMiddleware(env, anonymousThrottle(limiter)));
+
+  // Rate limiting runs on the authenticated principal — never before auth.
+  app.use("/v1/*", rateLimitMiddleware(limiter));
 
   app.get("/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
   app.get("/v1/capabilities", capabilitiesRoute(env));
@@ -55,6 +106,14 @@ export function createApp(env: Env): Hono {
   if (loadConfig(env).postForms === "authorized_only") {
     app.post("/v1/authorize", authorizeRoute(env));
   }
+
+  // MCP endpoint — auth guards /mcp* routes as well.
+  app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter)));
+
+  const mcpHandler = createMCPHandler(env);
+  const handleMcp = (c: Context) => mcpHandler(c.req.raw, c.get("ownerHash") as string);
+  app.all("/mcp", handleMcp);
+  app.all("/mcp/*", handleMcp);
 
   return app;
 }

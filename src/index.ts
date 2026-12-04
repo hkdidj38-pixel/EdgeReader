@@ -1,6 +1,6 @@
 /**
  * Responsibility: Worker entry. Builds the Hono app per request with the request's env and
- * exposes a scheduled handler that lazily purges expired snapshots.
+ * exposes a scheduled handler that lazily purges expired snapshots. MCP is mounted via app.ts.
  */
 import { createApp } from "./app";
 import type { Env } from "./config";
