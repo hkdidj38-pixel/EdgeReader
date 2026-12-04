@@ -6,6 +6,20 @@ A stateless, signed-snapshot static web reader on Cloudflare Workers that conver
 
 ---
 
+## Quickstart
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hkdidj38-pixel/EdgeReader)
+
+EdgeReader is fully self-hosted — the quickstart below generates your own API key automatically, so you never paste an external vendor key.
+
+```bash
+git clone [https://github.com/hkdidj38-pixel/EdgeReader.git](https://github.com/hkdidj38-pixel/EdgeReader.git) && cd EdgeReader
+npm install
+npm run quickstart
+```
+
+---
+
 ## 1. Why EdgeReader?
 
 Typical "web reading for agents" stacks run headless Chromium containers, hold page state in Durable Objects/R2/KV, and re-fetch URLs on every tool call. EdgeReader takes a different position:
@@ -479,6 +493,8 @@ EdgeReader/
 │   └── security/             # SSRF bypass, fetch guards, auth bypass, prompt injection
 ├── public/
 │   └── index.html            # Static landing placeholder (not served by the Worker)
+├── scripts/
+│   └── quickstart.mjs        # Zero-friction setup: secrets, D1, deploy, smoke test
 ├── wrangler.toml             # Runtime config + [vars] + [[d1_databases]]
 ├── .dev.vars.example         # Secret names only
 ├── vitest.config.ts          # workerd test pool (offline)

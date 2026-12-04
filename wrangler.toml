@@ -15,8 +15,7 @@ SNAPSHOT_TTL_SECONDS = "900"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "edge-reader"
-database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
 
 # Secrets (API_KEYS_HASHED, SERVER_SECRET) live in .dev.vars locally and
 # Cloudflare secrets in production. Never hardcode, never commit. See .dev.vars.example.

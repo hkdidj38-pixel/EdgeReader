@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "quickstart": "node scripts/quickstart.mjs",
     "dry-run": "wrangler deploy --dry-run",
     "lint": "biome check src tests vitest.config.ts",
     "format": "biome check --write src tests vitest.config.ts",
