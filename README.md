@@ -11,13 +11,13 @@ A stateless, signed-snapshot static web reader on Cloudflare Workers that conver
 EdgeReader is fully self-hosted — the quickstart below generates your own secret key automatically, so you never paste a third-party vendor key.
 
 ```bash
-git clone [https://github.com/hkdidj38-pixel/EdgeReader.git](https://github.com/hkdidj38-pixel/EdgeReader.git) && cd EdgeReader && npm install && npm run quickstart
+git clone https://github.com/hkdidj38-pixel/EdgeReader.git && cd EdgeReader && npm install && npm run quickstart
 ```
 
 - **Prerequisites:** Requires [Node.js 20+](https://nodejs.org/), Git, and a Cloudflare account (the script opens your browser to log in automatically).
 - **What it automates:** Generates your unique API key and SHA-256 hash in `.dev.vars`, uploads secrets to Cloudflare, auto-provisions D1, deploys the Worker, applies remote migrations, and prints a ready-to-run `curl` test command.
 - **First-time Workers account:** If this is your first Worker on Cloudflare, Wrangler will pause and ask you to type a `*.workers.dev` subdomain name in the terminal—enter one and press Enter.
-- **Key recovery:** Save the raw API key printed at the end. If you close your terminal and lose it, delete `.dev.vars` (`rm .dev.vars`) and re-run `npm run quickstart` to rotate in a fresh key.
+- **Key recovery:** Save the raw API key printed at the end. If you close your terminal and lose it, delete the `.dev.vars` file and re-run `npm run quickstart` to rotate in a fresh key.
 
 ---
 
