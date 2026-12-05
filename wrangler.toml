@@ -9,9 +9,13 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 POST_FORMS = "disabled"                # "disabled" | "authorized_only"
 ROBOTS_POLICY = "fail_closed"          # "fail_closed" | "fail_open_on_unreachable"
-EGRESS_MODE = "allowlist"              # "allowlist" | "public"
+EGRESS_MODE = "public"                 # "public" only in v1 — "allowlist" is rejected at startup (not implemented; EDR-006)
 ALLOW_SINGLE_LABEL_HOSTS = "false"
 SNAPSHOT_TTL_SECONDS = "900"
+
+# Hourly D1 cleanup cron wired to the `scheduled` handler in src/index.ts (EDR-007).
+[triggers]
+crons = ["0 * * * *"]
 
 [[d1_databases]]
 binding = "DB"

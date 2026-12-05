@@ -4,7 +4,7 @@
 
 export type PostFormsMode = "disabled" | "authorized_only";
 export type RobotsPolicy = "fail_closed" | "fail_open_on_unreachable";
-export type EgressMode = "allowlist" | "public";
+export type EgressMode = "public";
 
 export interface Config {
   postForms: PostFormsMode;
@@ -44,7 +44,14 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
   if (robotsPolicy !== "fail_closed" && robotsPolicy !== "fail_open_on_unreachable")
     throw new Error("Invalid ROBOTS_POLICY");
   const egressMode = requireVar(env, "EGRESS_MODE");
-  if (egressMode !== "allowlist" && egressMode !== "public") throw new Error("Invalid EGRESS_MODE");
+  // EDR-006: v1 has no allowlist source and the fetch path never branches on this value,
+  // so "allowlist" would silently advertise an unenforced egress posture. Fail closed:
+  // reject it (and every other value) at config load with an explicit error.
+  if (egressMode !== "public")
+    throw new Error(
+      `Invalid EGRESS_MODE "${egressMode}": only "public" is implemented in v1; ` +
+        `"allowlist" is not implemented (EDR-006)`,
+    );
   const single = requireVar(env, "ALLOW_SINGLE_LABEL_HOSTS");
   if (single !== "true" && single !== "false") throw new Error("Invalid ALLOW_SINGLE_LABEL_HOSTS");
   const ttlRaw = requireVar(env, "SNAPSHOT_TTL_SECONDS");

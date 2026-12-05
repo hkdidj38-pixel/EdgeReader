@@ -46,12 +46,8 @@ export function capabilitiesRoute(env: Env) {
       },
       ssrf: {
         guarantee: "none",
-        mitigations: [
-          "canonical_url_validation",
-          "dns_precheck",
-          "redirect_revalidation",
-          "egress_allowlist_if_configured",
-        ],
+        // EDR-006: only mitigations that are actually enforced at runtime are advertised.
+        mitigations: ["canonical_url_validation", "dns_precheck", "redirect_revalidation"],
         residual_risk:
           "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone",
       },

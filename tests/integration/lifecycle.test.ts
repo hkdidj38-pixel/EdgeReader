@@ -10,6 +10,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import m1 from "../../migrations/0001_initial.sql?raw";
 import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
 import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+import type { Env } from "../../src/config";
+import worker from "../../src/index";
+import { insertSnapshot } from "../../src/storage/snapshots";
+import wranglerToml from "../../wrangler.toml?raw";
 
 const AUTH = { authorization: "Bearer test-api-key" };
 const ORIGIN = "https://93.184.216.34";
@@ -205,5 +209,57 @@ describe("REST lifecycle", () => {
       fields: {},
     });
     expect(authRes.status).toBe(404);
+  });
+});
+
+describe("scheduled D1 cleanup (EDR-007)", () => {
+  it("wrangler.toml wires the hourly cron trigger to the scheduled handler", () => {
+    expect(wranglerToml).toContain("[triggers]");
+    expect(wranglerToml).toContain('crons = ["0 * * * *"]');
+  });
+
+  it("scheduled handler deletes expired snapshots and leaves live ones", async () => {
+    const base = {
+      owner_hash: "scheduled-cleanup-owner",
+      source_url: `${ORIGIN}/page`,
+      markdown: "# scheduled-cleanup fixture",
+      metadata: {
+        trust_level: "untrusted" as const,
+        source_url: `${ORIGIN}/page`,
+        encoding_used: "utf-8",
+      },
+      actions: [],
+      limitations: [],
+      truncated: false,
+    };
+    // Negative TTL is a test-only trick: expires_at lands 60 s in the past.
+    await insertSnapshot(DB, {
+      snapshot: {
+        id: "snap-expired",
+        fetched_at: new Date().toISOString(),
+        expires_at: "",
+        ...base,
+      },
+      contentHtml: "",
+      ttlSeconds: -60,
+    });
+    await insertSnapshot(DB, {
+      snapshot: { id: "snap-live", fetched_at: new Date().toISOString(), expires_at: "", ...base },
+      contentHtml: "",
+      ttlSeconds: 900,
+    });
+
+    await worker.scheduled(
+      { scheduledTime: Date.now(), cron: "0 * * * *" } as unknown as ScheduledController,
+      env as unknown as Env,
+      { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext,
+    );
+
+    const expired = await DB.prepare("SELECT id FROM snapshots WHERE id=?")
+      .bind("snap-expired")
+      .first();
+    const live = await DB.prepare("SELECT id FROM snapshots WHERE id=?").bind("snap-live").first();
+    expect(expired).toBeNull();
+    expect(live).not.toBeNull();
   });
 });
