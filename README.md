@@ -2,7 +2,7 @@
 
 A stateless, signed-snapshot static web reader on Cloudflare Workers that converts HTML into sanitized Markdown, structured metadata, and snapshot-scoped action maps — without a headless browser.
 
-**Status:** MIT License · Cloudflare Workers + D1 · Pre-production v1 core + MCP server · 236 tests passing (23 files, offline `workerd` suite; 84 security tests)
+**Status:** MIT License · Cloudflare Workers + D1 · Pre-production v1 core + MCP server · 247 tests passing (26 files, offline `workerd` suite; 87 security tests)
 
 ---
 
@@ -191,7 +191,7 @@ curl -s -X POST http://localhost:8787/v1/open \
 Notes:
 
 - With `POST_FORMS = "disabled"` (default), `POST /v1/authorize` is not mounted (404) and POST actions fail with `AUTHORIZATION_REQUIRED`.
-- The `scheduled` sweeper handler is implemented in `src/index.ts`, but **no cron trigger is configured in `wrangler.toml`**; expired rows are still removed lazily on read. To add scheduled sweeping, add a `[triggers] crons = ["..."]` schedule to your deployment.
+- The `scheduled` sweeper handler is implemented in `src/index.ts` and wired to the hourly cron trigger `[triggers] crons = ["0 * * * *"]` in `wrangler.toml` (EDR-007); expired rows are also removed lazily on read. Lazy expiry on read remains the security boundary; the cron sweeper is garbage collection for rows nobody re-reads.
 
 ## 5. Configuration Reference
 
@@ -202,7 +202,7 @@ Bindings and variables come from `wrangler.toml` and are parsed by `src/config.t
 | `DB` | D1 binding | `D1Database` | `binding = "DB"`, `migrations_dir = "migrations"` | Snapshot + authorization-token storage. Wrangler 4 auto-provisions the D1 database on first deploy — no manual `database_id` edit required. |
 | `POST_FORMS` | var | `"disabled"` \| `"authorized_only"` | `"disabled"` | `disabled`: POST actions → `AUTHORIZATION_REQUIRED` (403) and `/v1/authorize` is not mounted (404). `authorized_only`: mounts `/v1/authorize`; POST acts require a valid single-use token. Sensitive categories stay denied either way. |
 | `ROBOTS_POLICY` | var | `"fail_closed"` \| `"fail_open_on_unreachable"` | `"fail_closed"` | robots.txt `5xx`/timeout/network → deny (`ROBOTS_UNREACHABLE`) vs. allow-with-`unavailable` status. A `200` with rules is always enforced; `4xx` always allows. |
-| `EGRESS_MODE` | var | `"allowlist"` \| `"public"` | `"allowlist"` | Parsed and validated at startup; surfaced in the capability contract. Note: the fetch path currently does **not** branch on this value — the effective egress boundary is the URL-policy + DNS-precheck + redirect gauntlet, which blocks private/special-use addresses and non-http(s) schemes regardless of mode. |
+| `EGRESS_MODE` | var | `"public"` | `"public"` | v1 accepts `"public"` only. `"allowlist"` is **rejected at startup** with an explicit error (EDR-006): no allowlist source exists and the fetch path does not enforce one, so advertising it would create a false security posture. The effective egress boundary is the URL-policy + DNS-precheck + redirect gauntlet, which blocks private/special-use addresses and non-http(s) schemes. If you need allowlist-grade egress control, deploy behind an egress-controlling proxy. |
 | `ALLOW_SINGLE_LABEL_HOSTS` | var | `"true"` \| `"false"` | `"false"` | When `false`, hostnames without a dot (e.g. `https://intranet/`) are rejected. Does not affect IP literals, which are classified directly. |
 | `SNAPSHOT_TTL_SECONDS` | var | integer 1–3600 | `"900"` | Snapshot lifetime. Expired rows are lazily deleted on read; out-of-range values fail startup. |
 | `API_KEYS_HASHED` | secret | comma-separated SHA-256 hex digests | — (required) | Allowed API keys, stored only as lowercase hex hashes. The middleware hashes the presented key and compares membership; empty/missing → all requests denied (`ACCESS_DENIED`). |
@@ -271,8 +271,7 @@ curl -s https://<your-worker>/v1/capabilities -H "Authorization: Bearer <key>"
     "mitigations": [
       "canonical_url_validation",
       "dns_precheck",
-      "redirect_revalidation",
-      "egress_allowlist_if_configured"
+      "redirect_revalidation"
     ],
     "residual_risk": "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone"
   },
@@ -480,7 +479,7 @@ Layered defenses:
 Mandatory disclosures:
 
 1. **No browser / static HTML only — permanent non-goals.** EdgeReader does not execute JavaScript, hydrate SPAs, render screenshots, or solve CAPTCHAs, and never will in v1. A JS-dependent page is fetched and parsed as its static markup (e.g. an unhydrated SPA shell, whose body is just a script tag and an empty mount node); the text the client-side app would render is simply not there. The `REQUIRES_JAVASCRIPT` limitation code exists in the taxonomy but is not currently emitted by the pipeline. There is no browser fallback, no WebSockets/SSE, no OAuth popups, no file upload, no password or payment forms.
-2. **Residual SSRF / DNS rebinding (TOCTOU) risk.** Cloudflare Workers `fetch()` cannot pin the socket to the IP addresses validated by the DNS precheck, so a hostile authoritative DNS server can return different answers between the precheck and the actual connection. `AGENT.md` is explicit that the SSRF guarantee is **none**; protection is defense-in-depth, and the capability contract advertises `guarantee: "none"`. Treat the deployment as Medium residual risk in `EGRESS_MODE=public`; an allowlist posture is the recommended operating mode.
+2. **Residual SSRF / DNS rebinding (TOCTOU) risk.** Cloudflare Workers `fetch()` cannot pin the socket to the IP addresses validated by the DNS precheck, so a hostile authoritative DNS server can return different answers between the precheck and the actual connection. `AGENT.md` is explicit that the SSRF guarantee is **none**; protection is defense-in-depth, and the capability contract advertises `guarantee: "none"`. Treat the deployment as Medium residual risk in `EGRESS_MODE=public` (the only v1 mode); if you need allowlist-grade egress control, deploy behind an egress-controlling proxy.
 3. **Chunked transfer advisory cap.** Cloudflare Workers transparently decompresses `Content-Encoding` responses before the application stream reads them, and `fetch()` does not expose the on-wire `Content-Length` of chunked bodies to the Worker. Consequence: the 2 MiB compressed cap is enforced on the bytes the runtime delivers (which are already-decompressed for content-encoded bodies) and is **advisory** for chunked responses that arrive without a usable `Content-Length`; the 3 MiB decompressed stream cap is the strictly enforced bound. A response can therefore deliver more on-the-wire bytes than the compressed cap suggests; the decompressed cap always holds.
 
 ## 8. Project Structure & Development
@@ -560,7 +559,7 @@ npm run quickstart     # zero-config setup: secrets, D1 auto-provision, deploy, 
 npm run typecheck      # tsc --noEmit
 npm run lint           # biome check src tests vitest.config.ts
 npm run format         # biome check --write src tests vitest.config.ts
-npm test               # vitest run (236 tests, offline, inside workerd)
+npm test               # vitest run (247 tests, offline, inside workerd)
 npm run test:security  # vitest run tests/security/
 npm run test:coverage  # vitest run --config vitest.coverage.config.ts
 npm run dry-run        # wrangler deploy --dry-run
@@ -569,7 +568,7 @@ npm run deploy         # wrangler deploy
 
 ### Open decisions
 
-- **npm is the canonical package manager** (`.npmrc` sets `legacy-peer-deps` because npm's arborist crashes on vitest's circular optional peer sets; the peers are satisfied by vitest's own direct dependencies). Both `package-lock.json` and `pnpm-lock.yaml` are tracked; `package-lock.json` is the authoritative resolution used by CI and this guide. After the MCP integration added `@modelcontextprotocol/server`, `pnpm-lock.yaml` is stale relative to `package.json` — run `pnpm install` to refresh it if you use pnpm (CI, the quickstart, and this guide use npm and are unaffected).
+- **npm is the canonical package manager and `package-lock.json` is the sole authoritative lockfile** (`.npmrc` sets `legacy-peer-deps` because npm's arborist crashes on vitest's circular optional peer sets; the peers are satisfied by vitest's own direct dependencies). The stale `pnpm-lock.yaml` (out of date since the MCP integration added `@modelcontextprotocol/server`) has been removed; `npm ci` reproduces the exact dependency tree. Do not reintroduce a second lockfile.
 - The test pool pins `miniflare.compatibilityDate = "2026-08-22"` in `vitest.config.ts` **only**, because `@cloudflare/vitest-pool-workers@0.23.0` bundles a workerd whose newest supported compatibility date predates the repo's `2026-11-01`. `wrangler.toml` itself is unchanged; deploys use wrangler's own newer workerd.
 - Test bindings in `vitest.config.ts` (`sha256("test-api-key")`, `test-server-secret`) are test-runtime-only values, never production credentials.
 - `src/storage/snapshot-access.ts` was added as a shared resolver combining the snapshot-token binding check with the owner-scoped row read, so `/v1/act` and `/v1/extract` cannot drift apart on access checks (AGENT.md §7: new file flagged here per the one-job-per-file rule).
@@ -588,7 +587,7 @@ Status of the `AGENT.md` phase plan on this branch:
 | 3 | D1 snapshots, HMAC signing, action refs, capabilities, REST routes | Complete |
 | 4 | POST authorization (single-use HMAC tokens, `authorization_tokens` migration) | Complete (route mounted only when `POST_FORMS=authorized_only`) |
 | 5 | Stateless Streamable HTTP `/mcp` adapter + rate limiting | **Complete** — `src/mcp/server.ts` mounts stateless `/mcp` (fresh server + transport per request, `sessionIdGenerator: undefined`) exposing `edge_open` / `edge_extract` / `edge_act` (+ `edge_authorize` when POST is enabled); rate limiting runs **after** auth keyed on the authenticated principal, plus an anonymous per-IP throttle on the denial path; `RATE_LIMITED` is emitted with `Retry-After` / `X-RateLimit-*` headers |
-| 6 | Hardening: OpenAPI 3.1 spec, `/docs`, scheduled cron sweeper config, `SECURITY.md`, measured benchmarks | **Planned / Partial** — the `scheduled` sweeper handler is implemented but no cron trigger is configured in `wrangler.toml`; OpenAPI/docs/`SECURITY.md`/benchmarks not yet present |
+| 6 | Hardening: OpenAPI 3.1 spec, `/docs`, scheduled cron sweeper config, `SECURITY.md`, measured benchmarks | **Planned / Partial** — the `scheduled` sweeper handler is wired to the hourly `[triggers] crons = ["0 * * * *"]` in `wrangler.toml` (regression-tested); OpenAPI/docs/`SECURITY.md`/benchmarks not yet present |
 
 Contributors and AI agents: read [`AGENT.md`](AGENT.md) first — it is the self-contained build specification and wins over any other document on implementation questions. `AGENTS.md` points agents at it; it must not be edited.
 

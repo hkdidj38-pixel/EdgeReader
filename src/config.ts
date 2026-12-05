@@ -44,7 +44,16 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
   if (robotsPolicy !== "fail_closed" && robotsPolicy !== "fail_open_on_unreachable")
     throw new Error("Invalid ROBOTS_POLICY");
   const egressMode = requireVar(env, "EGRESS_MODE");
-  if (egressMode !== "allowlist" && egressMode !== "public") throw new Error("Invalid EGRESS_MODE");
+  // EDR-006: "allowlist" is not implemented in v1 — no allowlist source (env var, table,
+  // or binding) exists and core/fetcher.ts enforces none. Advertising it would create a
+  // false security posture, so it is rejected here (fail closed) instead of silently ignored.
+  if (egressMode === "allowlist")
+    throw new Error(
+      'Invalid EGRESS_MODE: "allowlist" is not implemented in v1 (EDR-006). No allowlist ' +
+        'source exists and core/fetcher.ts does not enforce one. Use "public"; deploy behind ' +
+        "an egress-controlling proxy if you need allowlist-grade egress control.",
+    );
+  if (egressMode !== "public") throw new Error("Invalid EGRESS_MODE");
   const single = requireVar(env, "ALLOW_SINGLE_LABEL_HOSTS");
   if (single !== "true" && single !== "false") throw new Error("Invalid ALLOW_SINGLE_LABEL_HOSTS");
   const ttlRaw = requireVar(env, "SNAPSHOT_TTL_SECONDS");

@@ -46,12 +46,9 @@ export function capabilitiesRoute(env: Env) {
       },
       ssrf: {
         guarantee: "none",
-        mitigations: [
-          "canonical_url_validation",
-          "dns_precheck",
-          "redirect_revalidation",
-          "egress_allowlist_if_configured",
-        ],
+        // EDR-006: "egress_allowlist_if_configured" removed — no allowlist source exists
+        // and core/fetcher.ts enforces none. Advertise only what is actually enforced.
+        mitigations: ["canonical_url_validation", "dns_precheck", "redirect_revalidation"],
         residual_risk:
           "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone",
       },
