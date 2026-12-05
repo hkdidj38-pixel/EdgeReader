@@ -41,7 +41,7 @@ function readVar(text, name) {
 }
 
 /**
- * Step 1 — Secrets (idempotent).
+ * Step 2 — Secrets (idempotent).
  * Generate a fresh keypair into .dev.vars (mode 0600) when missing; otherwise
  * reuse the existing values without overwriting the file.
  */
@@ -67,18 +67,40 @@ function loadOrGenerateSecrets() {
   return { apiKeyHash, serverSecret, rawKey, generated: true };
 }
 
-/** Step 2 — Cloudflare auth. Run an interactive `wrangler login` when needed. */
+/**
+ * Step 1 — Cloudflare auth.
+ * Verify `wrangler whoami` up front; when it fails, launch an interactive
+ * `wrangler login` only in a TTY and re-verify afterwards. Non-interactive
+ * runs must supply CLOUDFLARE_API_TOKEN or stop before anything is generated.
+ *
+ * `wrangler whoami` exits 0 even when unauthenticated (verified on 4.169.1),
+ * so success is judged on its output, not its exit code.
+ */
+function runWhoami() {
+  const result = run(["whoami"], { stdio: ["ignore", "pipe", "pipe"] });
+  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+  return result.status === 0 && !/not authenticated/i.test(output);
+}
+
 function ensureAuth() {
-  const who = run(["whoami"]);
-  if (who.status === 0) {
+  if (runWhoami()) {
     console.log("\u2022 Cloudflare: already authenticated.");
     return;
   }
-  console.log("\u2022 Not logged in \u2014 launching `wrangler login` (finish the browser flow).");
-  const login = run(["login"]);
-  if (login.status !== 0) {
+  if (!process.stdin.isTTY) {
+    if (process.env.CLOUDFLARE_API_TOKEN) {
+      fail("Cloudflare authentication failed even though CLOUDFLARE_API_TOKEN is set — the token may be invalid or lack the required permissions (Workers scripts + D1). Check the token and try again.");
+    }
+    fail("Cloudflare authentication failed in a non-interactive environment. Set CLOUDFLARE_API_TOKEN (a token with Workers and D1 permissions) and re-run, or run `npx wrangler login` in an interactive terminal first.");
+  }
+  console.log("\u2022 Not logged in — launching `wrangler login` (finish the browser flow).");
+  if (run(["login"]).status !== 0) {
     fail("`wrangler login` failed or was cancelled.");
   }
+  if (!runWhoami()) {
+    fail("Cloudflare authentication still fails after `wrangler login` — `wrangler whoami` did not succeed. Check your account and try again.");
+  }
+  console.log("\u2022 Cloudflare: authenticated.");
 }
 
 /** Step 3 — Push one secret to Cloudflare via stdin (never typed or hashed by hand). */
@@ -116,9 +138,9 @@ function deploy() {
 
 /** Step 4b — Apply D1 migrations (0001\u20130003) against the remote database. */
 function applyMigrations() {
-  const result = run(["d1", "migrations", "apply", "DB", "--remote", "--yes"]);
+  const result = run(["d1", "migrations", "apply", "DB", "--remote", "--force"]);
   if (result.status !== 0) {
-    fail("`wrangler d1 migrations apply DB --remote --yes` failed.");
+    fail("`wrangler d1 migrations apply DB --remote --force` failed.");
   }
   console.log("\u2022 Applied D1 migrations to the remote database.");
 }
@@ -164,8 +186,8 @@ function printSummary(url, rawKey, generated) {
 async function main() {
   console.log("EdgeReader quickstart \u2014 provisioning a self-hosted Worker.\n");
 
-  const { apiKeyHash, serverSecret, rawKey, generated } = loadOrGenerateSecrets();
   ensureAuth();
+  const { apiKeyHash, serverSecret, rawKey, generated } = loadOrGenerateSecrets();
   pushSecret("API_KEYS_HASHED", apiKeyHash);
   pushSecret("SERVER_SECRET", serverSecret);
 
