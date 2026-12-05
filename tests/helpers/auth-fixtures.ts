@@ -25,7 +25,7 @@ export async function envWith(hash?: string): Promise<Env> {
     SERVER_SECRET: "test-server-secret",
     POST_FORMS: "disabled",
     ROBOTS_POLICY: "fail_closed",
-    EGRESS_MODE: "allowlist",
+    EGRESS_MODE: "public",
     ALLOW_SINGLE_LABEL_HOSTS: "false",
     SNAPSHOT_TTL_SECONDS: "900",
   };
