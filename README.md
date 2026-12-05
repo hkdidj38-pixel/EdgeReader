@@ -111,11 +111,12 @@ npm run quickstart
 
 `npm run quickstart` (`scripts/quickstart.mjs`, Node built-ins only) does, in order:
 
-1. Generates a 256-bit API key + 256-bit server secret into `.dev.vars` (mode `0600`) — or reuses them if the file exists.
-2. Runs `wrangler login` if you are not authenticated.
-3. Pushes `API_KEYS_HASHED` (the SHA-256 hex digest — the raw key is never uploaded or logged) and `SERVER_SECRET` as Cloudflare secrets.
-4. Deploys the Worker (`wrangler deploy`) — first-time accounts are prompted for a `*.workers.dev` subdomain; Wrangler 4 auto-provisions the D1 database (there is no `database_id` to paste).
-5. Applies the D1 migrations remotely (`0001`–`0003`) and smoke-tests `GET /health`.
+1. Verifies Cloudflare authentication (`wrangler whoami`). In a non-interactive environment (CI, scripts) you must export `CLOUDFLARE_API_TOKEN` (a token with Workers and D1 permissions) before running; otherwise the quickstart stops with a clear instruction. If a token is set but authentication still fails, it reports the token may be invalid or lack permissions.
+2. In an interactive terminal, runs `wrangler login` when needed and re-checks `wrangler whoami` afterwards, failing if authentication still does not work.
+3. Generates a 256-bit API key + 256-bit server secret into `.dev.vars` (mode `0600`) — or reuses them if the file exists. Secrets are only generated after Cloudflare authentication is confirmed.
+4. Pushes `API_KEYS_HASHED` (the SHA-256 hex digest — the raw key is never uploaded or logged) and `SERVER_SECRET` as Cloudflare secrets.
+5. Deploys the Worker (`wrangler deploy`) — first-time accounts are prompted for a `*.workers.dev` subdomain; Wrangler 4 auto-provisions the D1 database (there is no `database_id` to paste).
+6. Applies the D1 migrations remotely (`0001`–`0003`) and smoke-tests `GET /health`.
 
 It ends by printing your Worker URL, the raw key (shown exactly once — save it), and a ready-to-run `curl`. If you lose the key, delete `.dev.vars` and re-run to rotate.
 
@@ -131,7 +132,7 @@ printf '%s' "$KEY" | shasum -a 256           # paste this hex digest as API_KEYS
 npx wrangler secret put API_KEYS_HASHED
 npx wrangler secret put SERVER_SECRET        # e.g. openssl rand -hex 32
 npx wrangler deploy
-npx wrangler d1 migrations apply DB --remote --yes
+npx wrangler d1 migrations apply DB --remote --force
 curl -s https://<your-worker>/health         # {"status":"ok","version":"1.0.0"}
 ```
 
