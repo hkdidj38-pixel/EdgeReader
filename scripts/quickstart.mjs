@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Responsibility: Zero-friction setup for a self-hosted EdgeReader Worker —
- * generate (or reuse) local secrets, authenticate Cloudflare, push the secrets,
+ * authenticate Cloudflare, generate (or reuse) local secrets, push the secrets,
  * auto-provision D1 + deploy, then smoke-test the live /health endpoint.
  *
  * Uses only Node built-ins (node:crypto, node:fs, node:child_process) and never
@@ -41,7 +41,7 @@ function readVar(text, name) {
 }
 
 /**
- * Step 1 — Secrets (idempotent).
+ * Step 2 — Secrets (idempotent).
  * Generate a fresh keypair into .dev.vars (mode 0600) when missing; otherwise
  * reuse the existing values without overwriting the file.
  */
@@ -67,18 +67,70 @@ function loadOrGenerateSecrets() {
   return { apiKeyHash, serverSecret, rawKey, generated: true };
 }
 
-/** Step 2 — Cloudflare auth. Run an interactive `wrangler login` when needed. */
+/**
+ * Step 1 — Cloudflare auth (verified BEFORE any secret is generated or changed).
+ * `wrangler whoami` is the source of truth, but its exit status alone is NOT:
+ * wrangler can exit 0 while printing "You are not authenticated", so the output
+ * is inspected too. Non-interactive runs (no TTY) cannot complete the
+ * browser-based `wrangler login` flow and must instead authenticate via the
+ * CLOUDFLARE_API_TOKEN environment variable. Interactive runs launch
+ * `wrangler login`, then re-verify with `wrangler whoami` so a login that
+ * reports success but did not authenticate still fails the setup.
+ */
+function whoami() {
+  const result = spawnSync("npx", ["wrangler", "whoami"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf-8",
+  });
+  if (result.error) {
+    fail(`failed to run \`npx wrangler whoami\`: ${result.error.message}`);
+  }
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  process.stdout.write(output);
+  const authenticated =
+    result.status === 0 &&
+    /you are logged in/i.test(output) &&
+    !/not authenticated/i.test(output);
+  return { authenticated };
+}
+
 function ensureAuth() {
-  const who = run(["whoami"]);
-  if (who.status === 0) {
+  if (whoami().authenticated) {
     console.log("\u2022 Cloudflare: already authenticated.");
     return;
   }
+
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (!interactive) {
+    if (process.env.CLOUDFLARE_API_TOKEN) {
+      fail(
+        "`wrangler whoami` is not authenticated even though CLOUDFLARE_API_TOKEN is set. " +
+          "The token may be invalid, expired, or missing the required account permissions " +
+          "(it needs Workers Scripts:Edit and D1:Edit at minimum)."
+      );
+    }
+    fail(
+      "Cloudflare authentication failed, and this run is non-interactive so `wrangler login` " +
+        "cannot complete its browser flow. Set the CLOUDFLARE_API_TOKEN environment variable " +
+        "to an API token with Workers Scripts:Edit and D1:Edit permissions, then re-run " +
+        "`npm run quickstart`. No secrets were generated or changed."
+    );
+  }
+
   console.log("\u2022 Not logged in \u2014 launching `wrangler login` (finish the browser flow).");
   const login = run(["login"]);
   if (login.status !== 0) {
     fail("`wrangler login` failed or was cancelled.");
   }
+
+  if (!whoami().authenticated) {
+    fail(
+      "`wrangler login` reported success, but `wrangler whoami` still reports you are " +
+        "not authenticated. Re-run `npm run quickstart`, or set CLOUDFLARE_API_TOKEN for " +
+        "non-interactive environments."
+    );
+  }
+  console.log("\u2022 Cloudflare: authenticated (re-verified with `wrangler whoami`).");
 }
 
 /** Step 3 — Push one secret to Cloudflare via stdin (never typed or hashed by hand). */
@@ -116,9 +168,10 @@ function deploy() {
 
 /** Step 4b — Apply D1 migrations (0001\u20130003) against the remote database. */
 function applyMigrations() {
-  const result = run(["d1", "migrations", "apply", "DB", "--remote", "--yes"]);
+  // Wrangler 4.169.1 accepts `-y` or `--force` (not `--yes`) to skip the prompt.
+  const result = run(["d1", "migrations", "apply", "DB", "--remote", "--force"]);
   if (result.status !== 0) {
-    fail("`wrangler d1 migrations apply DB --remote --yes` failed.");
+    fail("`wrangler d1 migrations apply DB --remote --force` failed.");
   }
   console.log("\u2022 Applied D1 migrations to the remote database.");
 }
@@ -164,8 +217,8 @@ function printSummary(url, rawKey, generated) {
 async function main() {
   console.log("EdgeReader quickstart \u2014 provisioning a self-hosted Worker.\n");
 
-  const { apiKeyHash, serverSecret, rawKey, generated } = loadOrGenerateSecrets();
   ensureAuth();
+  const { apiKeyHash, serverSecret, rawKey, generated } = loadOrGenerateSecrets();
   pushSecret("API_KEYS_HASHED", apiKeyHash);
   pushSecret("SERVER_SECRET", serverSecret);
 
