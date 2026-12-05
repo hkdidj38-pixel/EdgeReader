@@ -83,7 +83,7 @@ EdgeReader fetches a URL once, parses the static HTML in a single pass, persists
                     │  ONLY writer of `snapshots`;   │
                     │  owner_hash filter on every    │
                     │  read; lazy TTL expiry         │
-                    └────────────────┬─────────────────┘
+                    └──────────────┬─────────────────┘
                                    │
                           ┌────────▼────────┐
                           │  Cloudflare D1  │
