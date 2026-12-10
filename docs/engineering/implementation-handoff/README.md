@@ -1,0 +1,83 @@
+# EdgeReader static Actor | implementation-ready patch handoff
+
+**Immutable baseline:** `7497f0b21bde42441b0fbf8145146fdaf6d0a11d` · one repository · Cloudflare Worker + D1 unchanged · Node.js 24 commercial Actor, static-only. This is a proposed, dependency-ordered implementation plan. It does not change product code or release status. See the [go/no-go checklist](./go-no-go.md) for branch and release gates.
+
+## Evidence and release boundaries
+
+| Evidence already executed | Result and limits |
+|---|---|
+| Worker baseline on Node 24 host | Lockfile install with lifecycle scripts disabled, lint, typecheck, 247/247 tests (87/87 security subset), and Wrangler bundle dry-run exited 0. Those Worker tests use workerd, not a native Node product build. |
+| Node 24 pure-core typecheck | Strict ES2024 + DOM/DOM.Iterable + Node types: parser, readability, Markdown, metadata, action extraction, URL policy, prompt-boundary and Web Crypto tokens typecheck, exit 0. The current orchestration entry fails, exit 2, because D1 globals enter through `src/config.ts:19` and `src/storage/snapshots.ts`, and the generic streams boundary in `src/core/fetcher.ts:117` is incompatible. Direct source import with native Node ESM fails, exit 1, on extensionless imports; a bundled smoke succeeds, exit 0. |
+| Real localhost raw transport + Apify SDK local dataset | [Fixture cases](#portable-fixture-cases): Node 24.22.3, Apify SDK 4.0.0 / client 3.0.0, no Apify token or hosted access. Ten results were byte-identical across two local datasets. Gzip exact limit 181 encoded / 650 decoded bytes passed; either cap lowered by one failed with the correct diagnostic. Deflate passed; malformed compression and non-HTML were rejected. |
+| Native compatibility issues | Node's standard fetch transparently decompresses gzip while leaving Content-Encoding, so the current consumer tries to decompress again. Relying on the existing `br` argument also fails in Node's DecompressionStream; the scratch `br → brotli` substitution passed. Neither a raw Node transport adapter nor a decoder selector is implemented in EdgeReader today. |
+| Robots acceptance | In the scratch integration, initial denial and a same-origin redirected denial produced structured blocked rows with zero denied-target hits. That result used a harness-only redirect hook. The pinned product callers check the starting path, but don't wire equivalent page-redirect enforcement. |
+| Charging acceptance | A separate local SDK simulation produced matching synthetic charge and output receipts. Verified zero budget, pending reservations, output-write interruption, lost append acknowledgment, and uncertain charges. This was sequential and local: no live billing, cross-run store, concurrent writer, or exactly-once guarantee. |
+
+## Dependency-ordered implementation
+
+### S1 · Isolate pure document processing without moving the Worker entry point
+
+**Depends on:** repository baseline and owner activation. **Change:** `src/core/pipeline.ts` (`processDocument`, `DocumentOutputs`, `openUrl`, `persistSignedSnapshot`), new `src/core/document.ts`, `src/storage/snapshots.ts` (`MAX_CONTENT_HTML_BYTES`).
+
+- Move only the existing `processDocument` implementation, result type and the neutral HTML serialization limit into `src/core/document.ts`. Keep a temporary compatibility export in `src/core/pipeline.ts` to avoid changing REST/MCP behavior during extraction. Keep the single canonical limit imported by D1, rather than having storage own a presentation bound or duplicating the number. Preserve existing serialization behavior in this patch; changing the separate HTML representation limit from string units to encoded bytes would be a deliberate compatibility/security change, not part of the extraction.
+- Reuse `src/core/{parser,readability,markdown,metadata,extractor,action-map,url-policy}.ts` and `src/security/{prompt-boundary,authorization}.ts`. Do not introduce copies or pull Worker bindings into new shared files. Keep the low-confidence signal as an output limitation only; no browser escalation.
+- Keep `src/config.ts` Worker `Env`; `src/index.ts` keeps binding and scheduled cleanup; `src/routes/{open,act,extract,authorize}.ts` and `src/mcp/server.ts` retain response shapes, scopes, and token semantics. `src/storage/snapshot-access.ts:resolveSnapshotRow` still verifies signed token, owner and expiry before calling the owner-scoped lookup. Keep `src/storage/snapshots.ts` D1 operations and migrations 0001–0003 unchanged. A static Actor takes no snapshot store. Introduce `src/storage/contracts.ts` only when shared session orchestration needs the seam, with minimum owner-scoped read/write/expiry operations; fixed D1 migrations and wire snapshot format remain outside that interface.
+- **Acceptance:** native strict `tsc` on the pure entry with only Node/Web types; compile dependency graph contains no `src/config.ts`, `src/storage/snapshots.ts`, `cloudflare:*`, or Workers globals. Equivalent deterministic HTML yields the same outputs, including actions, boundary metadata and LOW_CONFIDENCE, before and after. Worker integration hits D1; batch executes without DB, Worker env or signing secret.
+
+### S2 · Add a raw one-hop Node transport; keep policy and bounds centralized
+
+**Depends on:** S1. **Change:** `src/core/fetcher.ts` (`FetchOptions`, `fetchPage`, `consumeBody`), new `apify/src/node-http-transport.ts`, and a Worker-default decoder wrapper in `src/core/fetcher.ts` or a tiny `src/core/body-codec.ts` if separately testable.
+
+- Retain existing Worker `fetchFn` tests and the default Worker path. Add a narrow response interface or internal port that can provide status, normalized headers, body and cancellation, with an explicit guarantee that streamed chunks are **encoded entity bytes** (after transfer framing, before content decoding). Keep one actual request per transport call: no quiet redirect following, cookie/session management, credentials, or ingress-header forwarding. Allow only headers built by shared fetcher for the request. Node can use `node:http` / `node:https` with a backpressure-aware web stream and signal propagation; the loopback harness establishes raw response handling, not a production connector or DNS guarantee.
+- Pass selected decoder function to the body reader; support identity, gzip, deflate, and map HTTP `br` to the Node codec's `brotli`. Keep the Worker codec behavior unchanged unless its own regression requires an explicit correction. Do not strip Content-Encoding from an already decoded stream and call those bytes compressed. Use byteLength before decode for both caps, rather than UTF-8 re-encoding emitted text. Do not weaken input content type, per-hop/total timeouts, redirect count, or hard response limits. Make cancellation and response-body teardown idempotent on malformed codecs, cap failures, shutdown, redirect/body rejection and abort.
+- **Acceptance:** localhost raw gzip/Brotli/deflate and identity produce exactly one decode; exact dual cap passes; cap-1 yields expected category; malformed stream and non-HTML are structured failures; failure or cancel closes/discards the stream. Add multibyte splits across chunks to check byte-accurate accounting, and assert no route changes in the Worker runtime. Native static requests may not be used against general inputs until a connection-time enforcement strategy is verified, not inferred from `ssrfCheck` or the fixture adapter.
+
+### S3 · Wire a common static policy path before routing either runtime through it
+
+**Depends on:** S2 and the approved defensive security hardening gates. **Change:** `src/core/fetcher.ts`, `src/core/pipeline.ts:assertRobotsAllowed/openUrl`, `src/security/{robots,ssrf}.ts`, `src/core/url-policy.ts`, `src/routes/act.ts`, and `src/mcp/server.ts`.
+
+- Add an awaited pre-request policy gate to normal-page retrieval, called after canonicalizing each candidate destination but before its request is issued. Re-evaluate robots for destination origin and path, including query per existing convention. The robots fetch mode is a separate non-recursive path with explicit same-origin policy for robots-file redirects and its own limits. An indeterminate policy decision must fail closed for new traffic. Use existing `fetchRobots` parser and single bounded cache contract rather than a second matcher or client-side rules. Keep current external Worker error mapping where possible; any intentional change in a denied outcome must be documented and asserted.
+- Keep `src/security/ssrf.ts` and `src/core/url-policy.ts` as shared classifiers/resolution gates with a typed boundary into transport. Treat DNS precheck and connection-time control as distinct. Define explicit same-origin/cross-origin policy and safe blocked outcomes; never reconnect, retry a denied request, escalate to browser, or publish a charge for a denial. Preserve Worker behavior for permitted open/extract/act operations and ensure both HTTP and MCP call the same policy rather than introducing more duplication. Do not alter Worker middleware or signed authorization semantics as an incidental consequence.
+- **Acceptance:** controlled allow/disallow; direct and redirected denial with zero target requests; permitted redirect; bounded cache/timeout; existing fail-closed robots config and action policy; backend security review of the Node connection contract before exposing arbitrary URLs. Scratch proof alone is not a security gate pass. Use only controlled fixtures.
+
+### S4 · Add static batch, build it independently, and keep it unmetered
+
+**Depends on:** S1–S3. **New files:** `apify/{package.json,package-lock.json,tsconfig.json,Dockerfile}`, `apify/.actor/{actor,input_schema}.json`, `apify/src/{main,router}.ts`, `apify/tests/{core-portability,static-transport,static-batch}.test.ts`, `.github/workflows/verify.yml`. Keep Node-specific tests outside the Worker tsconfig/test discovery.
+
+- Use pinned Node 24 and approved SDK/client versions, verify both lockfiles, and bundle ESM from a single checkout. Node can use a small pinned bundler; no direct extensionless TypeScript runtime imports. Set Docker context to repo root so shared files are copied once; install dev tooling only in builder, and ship only the required runtime deps on a browser-free image. No private registry tokens, Wrangler config requirement, D1, Rust/OxiBrowser, paid usage, hosted MCP or session routing in this first batch.
+- `router.ts` validates a bounded batch, only accepts the static mode, calls the shared static policy + document processor, and returns one versioned structured outcome per input in stable order. `main.ts` integrates SDK input and dataset writing, not web policy. Preserve untrusted status of metadata and Markdown and allow pruning unneeded fields in the public schema. Batch output must not mint tokens, hold snapshots, invent success, accept POST, or expose fetched content in operational logs.
+- **Acceptance:** actual Apify SDK writes and reads local datasets; stable ordering and schema; failed/malformed/not-HTML/blocked rows remain diagnostics; equivalent gzip/Brotli/deflate input yields identical normalized content; denied destination has zero hits. Native Node build/typecheck/test passes with no Workers or D1 dependency. Worker job runs existing lint/typecheck/tests; neither CI lane invokes quickstart.
+
+### S5 · Add metering only after local and hosted authorization gates
+
+**Depends on:** S4, accepted billing policy, and separately authorized use of paid services. **New files:** `apify/src/billing.ts`, `apify/tests/billing-acceptance.test.ts`, and the verified `apify/.actor/` event-definition configuration.
+
+- Separate accept/read, charge and publish with a durable operation ID. Define injectable ports for a charge receipt (actual charged count + disposition), authoritative receipt lookup, and publication by deterministic output ID. Save enough state to represent reserved/charging, uncertain, charged, and published. Failed, blocked or out-of-budget reads cannot charge. Budget reservation includes in-flight or uncertain operations so a second request cannot use the same allocation. Only acknowledge success consistent with the selected charge/output policy.
+- A positive charge followed by a failed or unacknowledged dataset write may retry **publication**, not charging. Check for the deterministic row first. A lost charge acknowledgment becomes uncertain and must not trigger output or a new blind attempt; resume only when authoritative receipt/reconciliation allows it. Local one-writer guard is not a distributed ledger. Commercial concurrency remains disabled until reservation, charge reconciliation and publication ordering are enforceable across invocations.
+- **Acceptance:** port the local executable receipt scenarios (zero budget; first charge then write failure; reload then publish with no second charge; uncertain charge then confirmation; unconfirmed charge never retried; lost successful dataset acknowledgment then deduplicated re-export; held reservation counts against budget). Confirm that blocked/failed reads cause zero charge calls, limits are enforced and `chargedCount` is treated as evidence rather than presumed success. No real charge in local tests. Live platform acceptance, retention/tenant modeling, and quote validation are later gates.
+
+## Verification, handoff, and rollback
+
+1. Confirm baseline and diff: `git rev-parse HEAD`, `git status --short`, `git diff --check`, then record the proposed patch head and exact test results. Start an isolated feature branch only after activation.
+2. Run current Worker job: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run test:security`, `npm run dry-run`. Use a disposable authorized checkout, an accessible npm/ Wrangler config/cache and checked dependency scripts. Do not run `npm run quickstart`: it performs deployment and remote migration. Preserve explicit Worker compatibility in `tests/integration/{lifecycle,mcp,scheduled-cleanup}.test.ts`; strengthen fixtures for D1 ownership, expiry, cleanup and REST/MCP parity without touching the database schema.
+3. Once added, the new Node lane should run `npm --prefix apify ci`, `npm --prefix apify run typecheck`, `npm --prefix apify test`, `npm --prefix apify run build`, then the approved local-only Docker build `docker build -f apify/Dockerfile .` with no secrets or deployment. Document tool absence instead of marking a missing lane as passed. Validate no browser runtime in image and no Worker package dependency on the static Actor's execution path.
+4. Rollback scope: each PR is independently revertible; S1 has temporary re-exports, S2 preserves Worker defaults, and S4 adds no Worker resources or D1 migrations. Before an approved release, record the previous Worker version and previous Actor build, verify that existing D1 schema/tokens are compatible, and predefine health/MCP/charge anomalies that stop release. Roll back Actor by selecting the prior approved build or disabling the new path; roll back Worker only under explicit authorization. Do not bundle schema rollback, deletion, credential rotation or any destructive operation. Reconcile any uncertain charge or output state before rerunning a release.
+
+## Portable fixture cases
+
+Fixtures below describe the expected acceptance cases. They do not add runtime tests in this docs-only change. Use isolated local HTML, response streams, and SDK local storage when implementing the tests.
+
+| Case name | Expected result |
+|---|---|
+| `gzip-exact` | HTML extraction succeeds at both exact byte caps. |
+| `brotli`, `deflate`, `identity` | Each response decodes once and reaches the same document processor. |
+| `malformed-compressed`, `non-html` | Structured decode or content-type error; no successful result. |
+| `wire-cap-minus-one`, `decoded-cap-minus-one` | The relevant cap independently rejects the response. |
+| `robots-denied`, `robots-redirect-denied` | No request reaches the denied page. |
+| `robots-redirect-allowed` | One permitted redirect, then a successful static result. |
+| `static-batch-repeat` | Two local datasets produce identical rows in input order. |
+| `billing-uncertain-receipt`, `billing-output-retry` | Simulated billing tests reconcile uncertainty or retry only output. These are later gates and do not enable charging. |
+
+Existing anchors: [package scripts](../../../package.json), [Worker test configuration](../../../vitest.config.ts), [Worker compatibility tests](../../../tests/integration/), and [security policy](../../../SECURITY.md).
+
+Before all gates pass, browser fallback remains disabled, static batch remains unmetered by default, and no production-readiness claim is warranted.
