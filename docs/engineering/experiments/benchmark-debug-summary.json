@@ -1,0 +1,311 @@
+{
+  "provenance": {
+    "browser": "OxiBrowser 0.28.0",
+    "browserSourceCommit": "b6a591efb3f66eff0343dcb7bc460d0206a05388",
+    "profile": "Linux debug",
+    "apifySdk": "4.0.0 (local)",
+    "node": "24.22.3",
+    "ownedFixtureOnly": true,
+    "productionGuarantee": false
+  },
+  "allAttempts": {
+    "attempted": 100,
+    "passed": 75,
+    "elapsedMs": {
+      "p50": 1002.8,
+      "p95": 5338.4,
+      "p99": 5425,
+      "max": 5479.8
+    },
+    "browserCpuMs": {
+      "p50": 1009.8,
+      "p95": 5805.69,
+      "p99": 6032.85,
+      "max": 6066.71
+    },
+    "nodeCpuMs": {
+      "p50": 57.03,
+      "p95": 432.83,
+      "p99": 715.84,
+      "max": 725.09
+    },
+    "browserRssKiB": {
+      "p50": 90844,
+      "p95": 122316,
+      "p99": 122840,
+      "max": 123312
+    },
+    "combinedRssKiB": {
+      "p50": 175288,
+      "p95": 206804,
+      "p99": 207708,
+      "max": 208604
+    }
+  },
+  "successfulAttempts": {
+    "attempted": 75,
+    "passed": 75,
+    "elapsedMs": {
+      "p50": 767.5,
+      "p95": 1245.2,
+      "p99": 1443.5,
+      "max": 1443.5
+    },
+    "browserCpuMs": {
+      "p50": 742.15,
+      "p95": 1280.74,
+      "p99": 1575.36,
+      "max": 1575.36
+    },
+    "nodeCpuMs": {
+      "p50": 40.21,
+      "p95": 139.42,
+      "p99": 226.91,
+      "max": 226.91
+    },
+    "browserRssKiB": {
+      "p50": 90524,
+      "p95": 93692,
+      "p99": 94244,
+      "max": 94244
+    },
+    "combinedRssKiB": {
+      "p50": 171840,
+      "p95": 179072,
+      "p99": 179256,
+      "max": 179256
+    }
+  },
+  "byFixtureAll": {
+    "small": {
+      "attempted": 25,
+      "passed": 25,
+      "elapsedMs": {
+        "p50": 636.1,
+        "p95": 814.6,
+        "p99": 880.8,
+        "max": 880.8
+      },
+      "browserCpuMs": {
+        "p50": 598.48,
+        "p95": 820.74,
+        "p99": 894.25,
+        "max": 894.25
+      },
+      "nodeCpuMs": {
+        "p50": 31.42,
+        "p95": 91.35,
+        "p99": 98.18,
+        "max": 98.18
+      },
+      "browserRssKiB": {
+        "p50": 89952,
+        "p95": 90580,
+        "p99": 90652,
+        "max": 90652
+      },
+      "combinedRssKiB": {
+        "p50": 171840,
+        "p95": 175748,
+        "p99": 175808,
+        "max": 175808
+      }
+    },
+    "medium": {
+      "attempted": 25,
+      "passed": 25,
+      "elapsedMs": {
+        "p50": 1087.2,
+        "p95": 1347.8,
+        "p99": 1443.5,
+        "max": 1443.5
+      },
+      "browserCpuMs": {
+        "p50": 1079.16,
+        "p95": 1382.63,
+        "p99": 1575.36,
+        "max": 1575.36
+      },
+      "nodeCpuMs": {
+        "p50": 52.52,
+        "p95": 123.97,
+        "p99": 206.62,
+        "max": 206.62
+      },
+      "browserRssKiB": {
+        "p50": 93356,
+        "p95": 93836,
+        "p99": 94244,
+        "max": 94244
+      },
+      "combinedRssKiB": {
+        "p50": 175780,
+        "p95": 179172,
+        "p99": 179256,
+        "max": 179256
+      }
+    },
+    "large": {
+      "attempted": 25,
+      "passed": 0,
+      "elapsedMs": {
+        "p50": 5298.1,
+        "p95": 5425,
+        "p99": 5479.8,
+        "max": 5479.8
+      },
+      "browserCpuMs": {
+        "p50": 5707.15,
+        "p95": 6032.85,
+        "p99": 6066.71,
+        "max": 6066.71
+      },
+      "nodeCpuMs": {
+        "p50": 328.16,
+        "p95": 715.84,
+        "p99": 725.09,
+        "max": 725.09
+      },
+      "browserRssKiB": {
+        "p50": 121356,
+        "p95": 122840,
+        "p99": 123312,
+        "max": 123312
+      },
+      "combinedRssKiB": {
+        "p50": 194376,
+        "p95": 207708,
+        "p99": 208604,
+        "max": 208604
+      }
+    },
+    "malformed": {
+      "attempted": 25,
+      "passed": 25,
+      "elapsedMs": {
+        "p50": 740.8,
+        "p95": 1031.6,
+        "p99": 1037.5,
+        "max": 1037.5
+      },
+      "browserCpuMs": {
+        "p50": 696.95,
+        "p95": 1065.65,
+        "p99": 1109.91,
+        "max": 1109.91
+      },
+      "nodeCpuMs": {
+        "p50": 40.21,
+        "p95": 204.4,
+        "p99": 226.91,
+        "max": 226.91
+      },
+      "browserRssKiB": {
+        "p50": 90312,
+        "p95": 90692,
+        "p99": 90844,
+        "max": 90844
+      },
+      "combinedRssKiB": {
+        "p50": 160156,
+        "p95": 176156,
+        "p99": 176168,
+        "max": 176168
+      }
+    }
+  },
+  "failures": [
+    {
+      "fixture": "large",
+      "reason": "TIMEOUT",
+      "processExit": "3",
+      "count": 25
+    }
+  ],
+  "groupsLeftBehind": 0,
+  "cliStartup": {
+    "attempted": 10,
+    "passed": 10,
+    "elapsedMs": {
+      "p50": 65.1,
+      "p95": 264.7,
+      "p99": 264.7,
+      "max": 264.7
+    },
+    "browserCpuMs": {
+      "p50": 22.99,
+      "p95": 194.62,
+      "p99": 194.62,
+      "max": 194.62
+    },
+    "nodeCpuMs": {
+      "p50": 10.33,
+      "p95": 162.14,
+      "p99": 162.14,
+      "max": 162.14
+    },
+    "browserRssKiB": {
+      "p50": 32252,
+      "p95": 32464,
+      "p99": 32464,
+      "max": 32464
+    },
+    "combinedRssKiB": {
+      "p50": 106864,
+      "p95": 113160,
+      "p99": 113160,
+      "max": 113160
+    },
+    "maxHtmlBytes": null
+  },
+  "freshSession": {
+    "attempted": 10,
+    "passed": 10,
+    "elapsedMs": {
+      "p50": 349.7,
+      "p95": 397.6,
+      "p99": 397.6,
+      "max": 397.6
+    },
+    "browserCpuMs": {
+      "p50": 276.54,
+      "p95": 325.34,
+      "p99": 325.34,
+      "max": 325.34
+    },
+    "nodeCpuMs": {
+      "p50": 22.28,
+      "p95": 99.64,
+      "p99": 99.64,
+      "max": 99.64
+    },
+    "browserRssKiB": {
+      "p50": 64256,
+      "p95": 64828,
+      "p99": 64828,
+      "max": 64828
+    },
+    "combinedRssKiB": {
+      "p50": 144768,
+      "p95": 146072,
+      "p99": 146072,
+      "max": 146072
+    },
+    "maxHtmlBytes": null
+  },
+  "supervisorTimeout": {
+    "configuredMs": 250,
+    "ms": 279.5,
+    "exit": 143,
+    "signal": null,
+    "reason": "deadline",
+    "forced": false,
+    "groupAlive": false,
+    "browserRssKiB": 60964,
+    "combinedRssKiB": 130552,
+    "nodeRssKiB": 68988,
+    "browserCpuMs": 222.29,
+    "nodeCpuMs": 33.41,
+    "observations": 40
+  }
+}
