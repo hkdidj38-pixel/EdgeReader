@@ -69,20 +69,32 @@ function vmHwmOf(pid) {
   }
 }
 
+function vmRssOf(pid) {
+  try {
+    const m = /VmRSS:\s+(\d+) kB/.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+    return m ? Number(m[1]) / 1024 : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function attempt(url) {
   return new Promise((resolve) => {
     const started = performance.now();
     const child = spawn(BINARY, [], { env: { PATH: process.env.PATH ?? "" }, stdio: ["pipe", "pipe", "pipe"] });
     let peak = 0;
+    let simultaneousPeak = 0;
     const sampler = setInterval(() => {
       peak = Math.max(peak, vmHwmOf(child.pid));
+      // Simultaneous sample: parent (this bench process) current RSS + child.
+      simultaneousPeak = Math.max(simultaneousPeak, vmRssOf(process.pid) + vmRssOf(child.pid));
     }, 10);
     const chunks = [];
     child.stdout.on("data", (c) => chunks.push(c));
     child.stderr.on("data", () => {});
     child.on("error", () => {
       clearInterval(sampler);
-      resolve({ ms: performance.now() - started, code: "INTERNAL", peakMiB: peak });
+      resolve({ ms: performance.now() - started, code: "INTERNAL", peakMiB: peak, simultaneousPeakMiB: simultaneousPeak });
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
     child.on("close", () => {
@@ -96,7 +108,7 @@ function attempt(url) {
       } catch {
         code = "INTERNAL";
       }
-      resolve({ ms: performance.now() - started, code, peakMiB: peak });
+      resolve({ ms: performance.now() - started, code, peakMiB: peak, simultaneousPeakMiB: simultaneousPeak });
     });
     child.stdin.write(
       `${JSON.stringify({
@@ -164,6 +176,7 @@ console.log(
     attempts: rows.length,
     outcomes: byCode,
     bridgePeakMiBMax: Math.max(...rows.map((r) => r.peakMiB)),
+    simultaneousPeakMiBMax: Math.max(...rows.map((r) => r.simultaneousPeakMiB ?? 0)),
     nodeParentVmHwmMiB: myPeak,
     latencyAllMs: { p50: q(sorted(allMs), 0.5), p95: q(sorted(allMs), 0.95), p99: q(sorted(allMs), 0.99) },
     latencyOkMs: { n: okMs.length, p50: q(sorted(okMs), 0.5), p95: q(sorted(okMs), 0.95), p99: q(sorted(okMs), 0.99) },

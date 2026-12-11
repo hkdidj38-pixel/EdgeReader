@@ -120,6 +120,20 @@ jobs:
           grep -q '"code": "INVALID_INPUT"' ci-out2/datasets/default/000000001.json
           grep -q '"fallbackAttempted": false' ci-out2/datasets/default/000000001.json
           echo "512m hybrid-denial dataset:" && cat ci-out2/datasets/default/000000001.json
+      - name: Static-only image excludes browser binary and runs static Actor
+        run: |
+          set -euo pipefail
+          docker build --target runtime-static -f apify/Dockerfile -t edgereader-static-only:test .
+          docker run --rm --entrypoint node edgereader-static-only:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in static image'); process.exit(1); } console.log('no browser binary in static image');"
+          mkdir -p ci-out3
+          chmod 777 ci-out3
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT3.json
+          docker run --rm --memory=256m \
+            -v "$PWD/ci-INPUT3.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out3:/app/storage" \
+            edgereader-static-only:test
+          grep -q '"code": "INVALID_INPUT"' ci-out3/datasets/default/000000001.json
+          echo "static-only image dataset:" && cat ci-out3/datasets/default/000000001.json
       - name: Cgroup benchmark 256 MiB (100 attempts, in-container fixture)
         run: |
           set -euo pipefail

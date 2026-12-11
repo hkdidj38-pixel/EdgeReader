@@ -156,6 +156,22 @@ Base S5 head `8dc10f03e530fa99f88417a4a870e289cb75f136` (PR #19). Branch `fix/s5
 
 **Static readiness:** unchanged and green (271/271, 87/87, transport/policy/node lanes, static mode never spawns browser — counter-proven; Actor 1 MiB profile owner-approved in S5). **Hybrid readiness: NO-GO** for arbitrary URLs (WS residual + upstream path coverage). Upstream contribution: the proxy + classifier port is bridge-local (no upstream patch prepared); a future upstream `resolve`/connector hook proposal is documented in the S5.1 PR body — not submitted (no authorization to publish). Rollback: revert S5.1 commits (bridge returns to allowlist-only fixture mode; static Actor unaffected).
 
+## S5.2 complete browser containment (stacked fix branch)
+
+Base S5.1 head `2954f1ce30d064766a2305af2ce5f6c61c277e19` (PR #20). Branch `fix/s5-complete-browser-containment`; code commits `58023af`, `d2f23b7`. CI run **48789827023: all four lanes SUCCESS** (after two diagnosed failures: biome import order in the new vectors test, and `apify/.gitignore`'s `storage/` pattern swallowing vendored `src/storage/` — anchored to `/storage/` + files added).
+
+**WebSocket containment — RESOLVED at the native boundary.** Audit confirmed boa resolves `WebSocket` intrinsically (global-object replacement via init script does not intercept the identifier — probed: delete/assign/defineProperty all leave the native constructor reachable, TCP still connects). No upstream toggle exists. Selected remediation: minimal vendored patch (`apify/browser/VENDOR-PATCH.md`): `BrowserConfig.disable_websocket` (serde-defaulted, default false) skips constructor registration and the bridge thread/channel in vendored `oxibrowser-core` at the same pinned rev `b6a591ef…` (de-workspaced manifests; `[patch]` wiring; rollback = remove patch section + vendor dir). Bridge always sets it. Acceptance (real binary): fixture WS server sees **zero** TCP connections and page JS takes the `ws-threw` path — the S5.1 sentinel is now a genuine security test (58/58 apify suite).
+
+**HTTPS request policy — partial by construction:** CONNECT pinning + classifier apply, but method/cookie/header/robots policy *inside* TLS is not observable or enforceable without TLS interception (explicitly not introduced). Plain-http tier enforces GET/HEAD + strips credentials (fixture-verified: POST zero-hit). Arbitrary-URL hybrid therefore remains NO-GO; fixture mode is unaffected.
+
+**Policy drift closed:** canonical matrix `docs/security/ip-classification-vectors.json` (108 cases: every range first/last/just-outside + publics) enforced in CI by both the TS suite (`classifyAddress`) and Rust suite (`is_blocked_ip`, include_str) — 272 worker tests, 9 Rust tests, all green.
+
+**Static-only packaging:** new `runtime-static` Docker target (no bridge binary, no fontconfig libs, gate env unset → hybrid impossible) verified in CI (binary absent assertion + static dataset run). Default target remains the full hybrid image.
+
+**Cgroup benchmarks (CI run 48789827023, identical 100-attempt workload, in-container fixture server via the bench harness):** 256 MiB → `memory.peak` 196,149,248 B (187.1 MiB), oom 0; 512 MiB → 196,165,632 B, oom 0. Outcomes deterministic ok 70 / limit 10 / navfail 10 / timeout 10 in both profiles and locally (untuned+tuned; simultaneous sampled peak 268–271 MiB locally vs cgroup 187 MiB — methodologies differ, cgroup is authoritative for container limits). 187 MiB peaks leave 27% headroom under 256 MiB in this workload. **Recommendation: 256 MiB** for the tested envelope (owner decision to lock).
+
+**Readiness:** Static-only commercial preparation **GO** (local validation scope). Fixture-gated hybrid engineering **GO**. Arbitrary-URL hybrid commercial preparation **NO-GO** (TLS-internal request policy unenforceable without interception; future-path coverage). Rollback: revert S5.2 commits (bridge returns to S5.1 proxy + stub-attempt state; static unaffected).
+
 ## Experimental static and billing behavior
 
 - Pure core typechecked with Node 24 and Web types. Existing orchestration does not: [configuration](../../src/config.ts) and [snapshot storage](../../src/storage/snapshots.ts) use Worker D1, and the current fetch pipeline includes a stream type mismatch on the Node-only lane.

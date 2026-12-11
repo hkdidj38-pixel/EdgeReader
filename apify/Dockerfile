@@ -33,6 +33,23 @@ RUN npm --prefix apify run build
 # Debian trixie-slim (glibc) runtime matching the rust:1.96-slim builder:
 # an Alpine/musl runtime cannot execute the glibc-linked bridge (S5 CI
 # finding), and bookworm's older glibc/libpng names mismatch the builder.
+# Static-only runtime: identical Actor bundle WITHOUT the browser binary or
+# its system libraries. The gate defaults off and binary path env is unset,
+# so hybrid mode in this image can never launch a browser (S5.2 isolation).
+FROM node:24-alpine AS runtime-static
+WORKDIR /app
+COPY apify/package.json apify/package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=builder /repo/apify/dist ./dist
+COPY apify/.actor ./.actor
+RUN mkdir -p /app/storage && chown -R node:node /app
+USER node
+ENV NODE_ENV=production \
+    NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4 \
+    MALLOC_ARENA_MAX=2 \
+    APIFY_LOCAL_STORAGE_DIR=/app/storage
+CMD ["node", "dist/main.js"]
+
 FROM node:24-trixie-slim AS runtime
 # Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
 # (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
