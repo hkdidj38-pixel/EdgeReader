@@ -136,6 +136,29 @@ jobs:
             edgereader-static-only:test
           grep -q '"code": "INVALID_INPUT"' ci-out3/datasets/default/000000001.json
           echo "static-only image dataset:" && cat ci-out3/datasets/default/000000001.json
+      - name: Server-mode container under 256 MiB (health, probe, capabilities auth)
+        run: |
+          set -euo pipefail
+          HASH="$(printf 'ci-server-key' | sha256sum | cut -d' ' -f1)"
+          docker run -d --name er-server-ci --memory=256m \
+            -p 127.0.0.1:4321:4321 \
+            -e EDGE_READER_MODE=server \
+            -e ACTOR_WEB_SERVER_PORT=4321 \
+            -e SERVER_SECRET=ci-ephemeral-secret \
+            -e API_KEYS_HASHED="$HASH" \
+            edgereader-static-only:test
+          trap 'docker logs er-server-ci || true; docker rm -f er-server-ci || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4321/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:4321/health | grep -q '"status":"ok"'
+          curl -fsS -H 'x-apify-container-server-readiness-probe: 1' http://127.0.0.1:4321/ | grep -q 'ok'
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4321/v1/capabilities)"
+          test "$code" = "403"
+          curl -fsS -H 'X-Api-Key: ci-server-key' http://127.0.0.1:4321/v1/capabilities | grep -q '"post_forms":"disabled"'
+          curl -fsS http://127.0.0.1:4321/openapi.json | grep -q '"/v1/open"'
+          echo "server-mode container OK under 256m"
       - name: Cgroup benchmark 256 MiB (100 attempts, in-container fixture)
         run: |
           set -euo pipefail

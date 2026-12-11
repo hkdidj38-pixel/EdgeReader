@@ -22,6 +22,9 @@ check("dockerfile points at apify/Dockerfile", actor.dockerfile === "../Dockerfi
 check("dataset schema linked", actor.storages?.dataset === "./dataset_schema.json");
 check("no gate env forced on", actor.environmentVariables?.EDGEREADER_BROWSER_ENABLED === undefined);
 
+check("server interface enabled (usesStandbyMode)", actor.usesStandbyMode === true);
+check("webServerMcpPath is /mcp", actor.webServerMcpPath === "/mcp");
+
 const input = readJson("apify/.actor/input_schema.json");
 check("input additionalProperties false", input.additionalProperties === false);
 check("input urls bounded 1..100", input.properties?.urls?.minItems === 1 && input.properties?.urls?.maxItems === 100);

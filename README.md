@@ -336,15 +336,19 @@ Rate limiting is isolate-local and best-effort (no Durable Objects in v1): per-k
 ### Pending v1.0.0 gaps — documented, not claimed live
 
 - **EDR-003** — per-principal rate limiting + structured request logging for `/mcp*` (auth + anonymous throttle already apply).
-- **EDR-004** — unified atomic POST-token consumption across REST and MCP (REST is atomic; MCP currently uses a two-step check).
+- **EDR-004** — ~~unified atomic POST-token consumption across REST and MCP~~ **resolved by the S7 pure-Apify consolidation**: both surfaces now consume tokens through the single atomic store operation.
 - **EDR-005** — per-hop `checkHost()` destination limiting wired into `core/fetcher.ts`.
-- **Phase 6** — OpenAPI 3.1 spec, `/docs`, measured benchmarks (`benchmarks/results.md`).
+- **Phase 6** — full OpenAPI 3.1 spec, `/docs`, measured benchmarks (`benchmarks/results.md`). (A basic static `/openapi.json` now ships with the S7 consolidation.)
 
 See [`reports/remediation-baseline.md`](reports/remediation-baseline.md) for the full evidence-backed findings list.
 
 ### Reporting vulnerabilities
 
 See [SECURITY.md](SECURITY.md).
+
+## Pure Apify runtime (S7 consolidation, draft)
+
+The same codebase also runs as a standalone Apify Actor (`apify/`) with two execution interfaces sharing one extraction/security core: **batch** (input `urls` → Dataset items, unchanged) and **server** (Server Actor standby mode serving `/v1/open`, `/v1/act`, `/v1/extract`, `/v1/capabilities`, `/health`, `/openapi.json`, and MCP at `/mcp`). Snapshots use a local `node:sqlite` store mirrored to the Apify Key-Value Store (authorization tokens stay process-local and fail closed after restart); the 1 MiB Actor fetch profile and 256 MiB memory lock apply. The Cloudflare Worker deployment remains available unchanged until an owner-approved decommissioning. Full inventory, migration matrix, and measured evidence: [`docs/pure-apify-consolidation.md`](docs/pure-apify-consolidation.md).
 
 ## Configuration Reference
 

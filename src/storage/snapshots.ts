@@ -1,122 +1,139 @@
 /**
- * Responsibility: The ONLY module that reads or writes the snapshots table. D1 CRUD with
- * owner filtering on every read, lazy expiry, TTL from config, and bounded serialization.
+ * Responsibility: Cloudflare D1 implementation of the SnapshotStore port
+ * (store.ts) — the Worker-side ONLY reader/writer of the snapshots and
+ * authorization_tokens tables. The Apify Node.js runtime provides its own
+ * implementation (apify/src/sqlite-store.ts) over the same SQL schema. This
+ * module is reached only when a Worker D1 binding is present in env (the
+ * Node.js runtime sets STORE instead and never touches it at runtime); it
+ * contains no Cloudflare runtime imports. Legacy function signatures are
+ * kept as thin delegates for existing callers.
  */
 
-import { MAX_CONTENT_HTML_BYTES } from "../core/document";
-import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
+import {
+  type AuthorizationTokenRow,
+  CONSUME_AUTHORIZATION_TOKEN_SQL,
+  type ConsumeAuthorizationInput,
+  type D1DatabaseLike,
+  DELETE_EXPIRED_SNAPSHOTS_SQL,
+  DELETE_SNAPSHOT_SQL,
+  INSERT_AUTHORIZATION_TOKEN_SQL,
+  INSERT_SNAPSHOT_SQL,
+  type InsertSnapshotInput,
+  rowToSnapshot,
+  SELECT_SNAPSHOT_SQL,
+  type SnapshotRow,
+  type SnapshotStore,
+  snapshotRowForInsert,
+} from "./store";
 
-// Canonical serialization limit lives with the document core (./core/document);
-// storage imports it as the single source of truth and re-exports it so
-// existing storage importers are unchanged.
-export { MAX_CONTENT_HTML_BYTES };
+export {
+  type AuthorizationTokenRow,
+  type ConsumeAuthorizationInput,
+  type InsertSnapshotInput,
+  MAX_CONTENT_HTML_BYTES,
+  rowToSnapshot,
+  type SnapshotRow,
+  type SnapshotStore,
+} from "./store";
 
-export interface SnapshotRow {
-  id: string;
-  owner_hash: string;
-  source_url: string;
-  fetched_at: string;
-  expires_at: string;
-  markdown: string;
-  metadata_json: string;
-  actions_json: string;
-  limitations_json: string;
-  truncated: number;
-  content_html: string;
-}
-
-export interface InsertSnapshotInput {
-  snapshot: Snapshot;
-  contentHtml: string;
-  ttlSeconds: number;
-}
-
-function parseJson<T>(raw: string, fallback: T): T {
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function rowToSnapshot(row: SnapshotRow): Snapshot {
+export function createD1SnapshotStore(db: D1DatabaseLike): SnapshotStore {
   return {
-    id: row.id,
-    owner_hash: row.owner_hash,
-    source_url: row.source_url,
-    fetched_at: row.fetched_at,
-    expires_at: row.expires_at,
-    markdown: row.markdown,
-    metadata: parseJson<PageMetadata>(row.metadata_json, {
-      trust_level: "untrusted",
-      source_url: row.source_url,
-      encoding_used: "utf-8",
-    }),
-    actions: parseJson<ActionRef[]>(row.actions_json, []),
-    limitations: parseJson<Limitation[]>(row.limitations_json, []),
-    truncated: row.truncated === 1,
+    async insertSnapshot(input: InsertSnapshotInput): Promise<void> {
+      const row = snapshotRowForInsert(input, new Date());
+      await db
+        .prepare(INSERT_SNAPSHOT_SQL)
+        .bind(
+          row.id,
+          row.owner_hash,
+          row.source_url,
+          row.fetched_at,
+          row.expires_at,
+          row.markdown,
+          row.metadata_json,
+          row.actions_json,
+          row.limitations_json,
+          row.truncated,
+          row.content_html,
+        )
+        .run();
+    },
+
+    async getSnapshotRow(id: string, ownerHash: string): Promise<SnapshotRow | null> {
+      const row = await db.prepare(SELECT_SNAPSHOT_SQL).bind(id, ownerHash).first<SnapshotRow>();
+      if (!row) return null;
+      if (new Date(row.expires_at).getTime() <= Date.now()) {
+        await db.prepare(DELETE_SNAPSHOT_SQL).bind(id).run();
+        return null;
+      }
+      return row;
+    },
+
+    async deleteExpired(): Promise<number> {
+      const nowIso = new Date().toISOString();
+      const res = await db.prepare(DELETE_EXPIRED_SNAPSHOTS_SQL).bind(nowIso).run();
+      return res.meta?.changes ?? 0;
+    },
+
+    async insertAuthorizationToken(row: AuthorizationTokenRow): Promise<void> {
+      await db
+        .prepare(INSERT_AUTHORIZATION_TOKEN_SQL)
+        .bind(
+          row.token_hash,
+          row.snapshot_id,
+          row.action_ref,
+          row.target_origin,
+          row.method,
+          row.fields_hash,
+          row.principal_hash,
+          row.expires_at,
+        )
+        .run();
+    },
+
+    async consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean> {
+      const consumed = await db
+        .prepare(CONSUME_AUTHORIZATION_TOKEN_SQL)
+        .bind(
+          input.tokenHash,
+          input.nowIso,
+          input.snapshotId,
+          input.actionRef,
+          input.targetOrigin,
+          input.fieldsHash,
+          input.principalHash,
+        )
+        .run();
+      return (consumed.meta?.changes ?? 0) === 1;
+    },
   };
 }
 
-export async function insertSnapshot(db: D1Database, input: InsertSnapshotInput): Promise<void> {
-  const { snapshot, ttlSeconds } = input;
-  const now = new Date();
-  const expires = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
-  const contentHtml = input.contentHtml.slice(0, MAX_CONTENT_HTML_BYTES);
-  await db
-    .prepare(
-      `INSERT INTO snapshots
-        (id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    )
-    .bind(
-      snapshot.id,
-      snapshot.owner_hash,
-      snapshot.source_url,
-      now.toISOString(),
-      expires,
-      snapshot.markdown,
-      JSON.stringify(snapshot.metadata),
-      JSON.stringify(snapshot.actions),
-      JSON.stringify(snapshot.limitations),
-      snapshot.truncated ? 1 : 0,
-      contentHtml,
-    )
-    .run();
+/* ------------------------- legacy delegates ------------------------- */
+
+export async function insertSnapshot(
+  db: D1DatabaseLike,
+  input: InsertSnapshotInput,
+): Promise<void> {
+  await createD1SnapshotStore(db).insertSnapshot(input);
 }
 
-/** Fetch a snapshot row scoped to owner; lazily deletes and returns null if expired. */
 export async function getSnapshotRow(
-  db: D1Database,
+  db: D1DatabaseLike,
   id: string,
   ownerHash: string,
 ): Promise<SnapshotRow | null> {
-  const row = await db
-    .prepare(
-      "SELECT id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html FROM snapshots WHERE id=? AND owner_hash=?",
-    )
-    .bind(id, ownerHash)
-    .first<SnapshotRow>();
-  if (!row) return null;
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
-    await db.prepare("DELETE FROM snapshots WHERE id=?").bind(id).run();
-    return null;
-  }
-  return row;
+  return createD1SnapshotStore(db).getSnapshotRow(id, ownerHash);
+}
+
+export async function deleteExpired(db: D1DatabaseLike): Promise<number> {
+  return createD1SnapshotStore(db).deleteExpired();
 }
 
 export async function getSnapshot(
-  db: D1Database,
+  db: D1DatabaseLike,
   id: string,
   ownerHash: string,
-): Promise<Snapshot | null> {
+): Promise<import("../types/index").Snapshot | null> {
   const row = await getSnapshotRow(db, id, ownerHash);
   return row ? rowToSnapshot(row) : null;
-}
-
-/** Delete all expired snapshots; returns number of rows removed. */
-export async function deleteExpired(db: D1Database): Promise<number> {
-  const nowIso = new Date().toISOString();
-  const res = await db.prepare("DELETE FROM snapshots WHERE expires_at <= ?").bind(nowIso).run();
-  return res.meta?.changes ?? 0;
 }
