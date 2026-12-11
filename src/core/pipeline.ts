@@ -7,19 +7,18 @@
 
 import { type Config, type Env, loadConfig } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
-import { wrapUntrusted } from "../security/prompt-boundary";
 import { fetchRobots } from "../security/robots";
 import type { SsrfDecision } from "../security/ssrf";
-import { insertSnapshot, MAX_CONTENT_HTML_BYTES } from "../storage/snapshots";
-import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
-import { buildActionMap } from "./action-map";
+import { insertSnapshot } from "../storage/snapshots";
+import type { Snapshot } from "../types/index";
+import { type DocumentOutputs, processDocument } from "./document";
 import { ApiError, type ErrorCode } from "./errors";
 import { type FetchErrorCode, fetchPage } from "./fetcher";
-import { toMarkdown } from "./markdown";
-import { extractMetadata } from "./metadata";
-import { parseHtml } from "./parser";
-import { selectMain } from "./readability";
 import { canonicalize } from "./url-policy";
+
+// Compatibility re-exports: the runtime-independent document core now lives in
+// ./document; existing pipeline importers (routes, MCP) keep working unchanged.
+export { type DocumentOutputs, processDocument } from "./document";
 
 export interface PipelineDeps {
   fetchFn?: typeof fetch;
@@ -30,15 +29,6 @@ export interface PipelineDeps {
 export interface OpenPipelineResult {
   snapshot: Snapshot;
   snapshotToken: string;
-}
-
-export interface DocumentOutputs {
-  markdown: string;
-  metadata: PageMetadata;
-  actions: ActionRef[];
-  limitations: Limitation[];
-  truncated: boolean;
-  contentHtml: string;
 }
 
 const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
@@ -83,46 +73,6 @@ export async function persistSignedSnapshot(input: {
     exp: expiresAt,
   });
   return { snapshot, snapshotToken };
-}
-
-/** Parse and derive all outputs from one DOM parse. */
-export function processDocument(
-  html: string,
-  finalUrl: string,
-  encodingDeclared: string | null,
-  fetchedAt: string,
-): DocumentOutputs {
-  const parsed = parseHtml(html);
-  if ("error" in parsed) {
-    throw new ApiError(parsed.error.code as ErrorCode, "Document too complex or empty.");
-  }
-  const $ = parsed.root;
-  const metadata = extractMetadata($, finalUrl, encodingDeclared);
-  const actionMap = buildActionMap($, finalUrl);
-  const readable = selectMain($);
-  const contentNode = readable.content[0];
-  const md = toMarkdown($, contentNode, finalUrl);
-  const contentHtml = contentNode ? $.html(contentNode).slice(0, MAX_CONTENT_HTML_BYTES) : "";
-
-  const limitations: Limitation[] = [...actionMap.limitations];
-  if (md.truncated) {
-    limitations.push({ code: "TRUNCATED", message: "Markdown output truncated at size cap." });
-  }
-  if (readable.confidence === "low") {
-    limitations.push({
-      code: "LOW_CONFIDENCE",
-      message: "Low main-content confidence; using fallback extraction.",
-    });
-  }
-
-  return {
-    markdown: wrapUntrusted(md.markdown, finalUrl, fetchedAt),
-    metadata,
-    actions: actionMap.actions,
-    limitations,
-    truncated: md.truncated,
-    contentHtml,
-  };
 }
 
 async function assertRobotsAllowed(url: URL, config: Config, deps: PipelineDeps): Promise<void> {
