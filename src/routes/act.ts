@@ -11,9 +11,9 @@ import { persistSignedSnapshot, processDocument, transportDepsFromEnv } from "..
 import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
-import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
+
 import { createDestinationPolicy } from "../security/destination-policy";
-import { resolveSnapshotRow } from "../storage/snapshot-access";
+import { consumeBoundAuthorization, resolveSnapshotRow } from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/store";
 import type { ActionRef } from "../types/index";
 
@@ -73,29 +73,15 @@ export function actRoute(env: Env) {
       if (config.postForms !== "authorized_only" || !body.authorization_token) {
         throw new ApiError("AUTHORIZATION_REQUIRED", "POST requires a valid authorization token.");
       }
-      const verified = await verifyAuthorization(body.authorization_token, env.SERVER_SECRET);
-      if (!verified.valid || !verified.payload) {
-        throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
-      }
-      const tokenHash = await sha256Hex(body.authorization_token);
-      const fieldsHash = await hashFields(fields);
-      const nowIso = new Date().toISOString();
-      // Atomic validation + consumption: all bindings checked in WHERE, only consumed if all match.
-      const consumed = await store.consumeAuthorizationToken({
-        tokenHash,
-        nowIso,
-        snapshotId: body.snapshot_id,
-        actionRef: action.ref,
-        targetOrigin: action.target_origin,
-        fieldsHash,
-        principalHash: ownerHash,
-      });
-      if (!consumed) {
-        throw new ApiError(
-          "AUTHORIZATION_INVALID",
-          "Authorization binding mismatch or already used.",
-        );
-      }
+      await consumeBoundAuthorization(
+        store,
+        env.SERVER_SECRET,
+        body.authorization_token,
+        body.snapshot_id,
+        action,
+        fields,
+        ownerHash,
+      );
       method = "POST";
       targetUrl = action.target_url;
       requestBody = new URLSearchParams(fields).toString();

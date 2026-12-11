@@ -24,15 +24,13 @@ import {
 } from "../core/pipeline";
 import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
-import {
-  AUTHORIZATION_TTL_MS,
-  hashFields,
-  mintAuthorization,
-  sha256Hex,
-  verifyAuthorization,
-} from "../security/authorization";
+import { AUTHORIZATION_TTL_MS, hashFields } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
-import { resolveSnapshotRow } from "../storage/snapshot-access";
+import {
+  consumeBoundAuthorization,
+  mintAndPersistAuthorization,
+  resolveSnapshotRow,
+} from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/store";
 
 const OpenArgsSchema = z.object({ url: z.string().max(8192) });
@@ -137,27 +135,15 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
     if (config.postForms !== "authorized_only" || !args.authorization_token) {
       throw new ApiError("AUTHORIZATION_REQUIRED", "POST requires a valid authorization token.");
     }
-    const verified = await verifyAuthorization(args.authorization_token, env.SERVER_SECRET);
-    if (!verified.valid || !verified.payload)
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
-    const tokenHash = await sha256Hex(args.authorization_token);
-    const fieldsHash = await hashFields(fields);
-    // Single atomic conditional consume (REST /v1/act parity): bindings,
-    // expiry, and unused are all checked in the same UPDATE.
-    const consumed = await store.consumeAuthorizationToken({
-      tokenHash,
-      nowIso: new Date().toISOString(),
-      snapshotId: args.snapshot_id,
-      actionRef: action.ref,
-      targetOrigin: action.target_origin,
-      fieldsHash,
-      principalHash: ownerHash,
-    });
-    if (!consumed)
-      throw new ApiError(
-        "AUTHORIZATION_INVALID",
-        "Authorization binding mismatch or already used.",
-      );
+    await consumeBoundAuthorization(
+      store,
+      env.SERVER_SECRET,
+      args.authorization_token,
+      args.snapshot_id,
+      action,
+      fields,
+      ownerHash,
+    );
     method = "POST";
     targetUrl = action.target_url;
     requestBody = new URLSearchParams(fields).toString();
@@ -236,7 +222,7 @@ async function handleAuthorize(
 
   const fieldsHash = await hashFields(args.fields);
   const expiresAt = new Date(Date.now() + AUTHORIZATION_TTL_MS).toISOString();
-  const minted = await mintAuthorization(env.SERVER_SECRET, {
+  const minted = await mintAndPersistAuthorization(store, env.SERVER_SECRET, {
     snapshot_id: args.snapshot_id,
     action_ref: action.ref,
     target_origin: action.target_origin,
@@ -245,17 +231,6 @@ async function handleAuthorize(
     principal_hash: ownerHash,
     nonce: crypto.randomUUID(),
     expires_at: expiresAt,
-  });
-
-  await store.insertAuthorizationToken({
-    token_hash: minted.tokenHash,
-    snapshot_id: minted.payload.snapshot_id,
-    action_ref: minted.payload.action_ref,
-    target_origin: minted.payload.target_origin,
-    method: minted.payload.method,
-    fields_hash: minted.payload.fields_hash,
-    principal_hash: minted.payload.principal_hash,
-    expires_at: minted.payload.expires_at,
   });
 
   return makeResult({ authorization_token: minted.token, expires_at: expiresAt });

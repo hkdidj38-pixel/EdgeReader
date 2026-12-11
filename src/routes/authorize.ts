@@ -11,8 +11,8 @@ import {
   AUTHORIZATION_TTL_MS,
   type AuthorizationPayload,
   hashFields,
-  mintAuthorization,
 } from "../security/authorization";
+import { mintAndPersistAuthorization } from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/store";
 
 export function authorizeRoute(env: Env) {
@@ -45,18 +45,7 @@ export function authorizeRoute(env: Env) {
       nonce: crypto.randomUUID(),
       expires_at: expiresAt,
     };
-    const minted = await mintAuthorization(env.SERVER_SECRET, payload);
-
-    await store.insertAuthorizationToken({
-      token_hash: minted.tokenHash,
-      snapshot_id: payload.snapshot_id,
-      action_ref: payload.action_ref,
-      target_origin: payload.target_origin,
-      method: payload.method,
-      fields_hash: payload.fields_hash,
-      principal_hash: payload.principal_hash,
-      expires_at: payload.expires_at,
-    });
+    const minted = await mintAndPersistAuthorization(store, env.SERVER_SECRET, payload);
 
     return c.json({ authorization_token: minted.token, expires_at: expiresAt });
   };
