@@ -26,7 +26,7 @@ describe("DurableSnapshotStore", () => {
     expect(await restarted.getSnapshotRow("s1", "other-owner")).toBeNull();
   });
 
-  it("KV write failure rolls back SQLite and throws", async () => {
+  it("KV write failure throws and leaves no SQLite row (KV-first ordering)", async () => {
     const kv = new MapKv();
     kv.failSet = true;
     const sqlite = SqliteSnapshotStore.open(":memory:");
@@ -52,8 +52,14 @@ describe("DurableSnapshotStore", () => {
     await store.insertSnapshot({ snapshot: snapshot("live"), contentHtml: "", ttlSeconds: 900 });
     const expiredRow: SnapshotRow = {
       id: "gone", owner_hash: OWNER, source_url: "http://93.184.216.34/a",
-      fetched_at: new Date().toISOString(), expires_at: new Date(Date.now() - 1000).toISOString(),
-      markdown: "m", metadata_json: "{}", actions_json: "[]", limitations_json: "[]",
+      fetched_at: new Date(Date.now() - 2000).toISOString(), expires_at: new Date(Date.now() - 1000).toISOString(),
+      markdown: "m",
+      metadata_json: JSON.stringify({
+        trust_level: "untrusted",
+        source_url: "http://93.184.216.34/a",
+        encoding_used: "utf-8",
+      }),
+      actions_json: "[]", limitations_json: "[]",
       truncated: 0, content_html: "",
     };
     await kv.set(snapshotKvKey("gone"), expiredRow);
@@ -69,6 +75,99 @@ describe("DurableSnapshotStore", () => {
     expect(kv.map.has(snapshotKvKey("gone"))).toBe(false);
     sqlite2.close();
     void store;
+  });
+
+  // F3: malformed expiry must fail closed — a NaN expiry previously compared
+  // as "not expired" forever.
+  it("KV record with malformed expiry fails closed", async () => {
+    const kv = new MapKv();
+    const row = {
+      id: "badexp", owner_hash: OWNER, source_url: "http://93.184.216.34/a",
+      fetched_at: new Date().toISOString(), expires_at: "not-a-date",
+      markdown: "m",
+      metadata_json: JSON.stringify({ trust_level: "untrusted", source_url: "http://93.184.216.34/a", encoding_used: "utf-8" }),
+      actions_json: "[]", limitations_json: "[]", truncated: 0, content_html: "",
+    };
+    await kv.set(snapshotKvKey("badexp"), row);
+    const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), kv);
+    expect(await store.getSnapshotRow("badexp", OWNER)).toBeNull();
+  });
+
+  it("KV record with corrupt JSON fields or impossible TTL window fails closed", async () => {
+    const kv = new MapKv();
+    const base = {
+      owner_hash: OWNER, source_url: "http://93.184.216.34/a",
+      fetched_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 900_000).toISOString(),
+      markdown: "m", actions_json: "[]", limitations_json: "[]", truncated: 0, content_html: "",
+    };
+    await kv.set(snapshotKvKey("badjson"), { id: "badjson", ...base, metadata_json: "{corrupt" });
+    await kv.set(snapshotKvKey("badwrap"), {
+      id: "badwrap", ...base, metadata_json: JSON.stringify({ trust_level: "trusted", source_url: base.source_url }),
+    });
+    await kv.set(snapshotKvKey("badttl"), {
+      id: "badttl", ...base,
+      fetched_at: new Date(Date.now() - 7_200_000).toISOString(),
+      expires_at: new Date(Date.now() + 900_000).toISOString(),
+      metadata_json: JSON.stringify({ trust_level: "untrusted", source_url: base.source_url, encoding_used: "utf-8" }),
+    });
+    const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), kv);
+    expect(await store.getSnapshotRow("badjson", OWNER)).toBeNull();
+    expect(await store.getSnapshotRow("badwrap", OWNER)).toBeNull();
+    expect(await store.getSnapshotRow("badttl", OWNER)).toBeNull();
+  });
+
+  // F4: a snapshot must not be readable while its durable write is pending.
+  it("concurrent read during pending KV write fails closed; readable after", async () => {
+    const kv = new MapKv();
+    kv.setDelayMs = 150;
+    const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), kv);
+    const pending = store.insertSnapshot({
+      snapshot: snapshot("inflight"), contentHtml: "<p>x</p>", ttlSeconds: 900,
+    });
+    expect(await store.getSnapshotRow("inflight", OWNER)).toBeNull();
+    await pending;
+    expect((await store.getSnapshotRow("inflight", OWNER))?.id).toBe("inflight");
+  });
+
+  // F4: ambiguous write (record landed, caller saw an error): insert throws,
+  // nothing is acknowledged locally; the KV orphan is unreachable via the API
+  // because no snapshot token is ever minted for it.
+  it("ambiguous KV write throws and acknowledges nothing locally", async () => {
+    const kv = new MapKv();
+    kv.failSetAfterWrite = true;
+    const sqlite = SqliteSnapshotStore.open(":memory:");
+    const store = new DurableSnapshotStore(sqlite, kv);
+    await expect(
+      store.insertSnapshot({ snapshot: snapshot("ambig"), contentHtml: "", ttlSeconds: 900 }),
+    ).rejects.toThrow("outcome unknown");
+    expect(await sqlite.getSnapshotRow("ambig", OWNER)).toBeNull();
+    sqlite.close();
+  });
+
+  // F4: failed KV deletions are discoverable (deleteExpired throws) and
+  // retryable on the next sweep without losing track of the ids.
+  it("failed KV delete in deleteExpired throws, then retries successfully", async () => {
+    const kv = new MapKv();
+    const sqlite = SqliteSnapshotStore.open(":memory:");
+    const store = new DurableSnapshotStore(sqlite, kv);
+    sqlite.insertSnapshotRow({
+      id: "exp1", owner_hash: OWNER, source_url: "http://93.184.216.34/a",
+      fetched_at: new Date(Date.now() - 2000).toISOString(),
+      expires_at: new Date(Date.now() - 1000).toISOString(),
+      markdown: "m",
+      metadata_json: JSON.stringify({ trust_level: "untrusted", source_url: "http://93.184.216.34/a", encoding_used: "utf-8" }),
+      actions_json: "[]", limitations_json: "[]", truncated: 0, content_html: "",
+    });
+    await kv.set(snapshotKvKey("exp1"), { id: "exp1" });
+    kv.failDelete = true;
+    await expect(store.deleteExpired()).rejects.toThrow("cleanup incomplete");
+    expect(store.pendingKvDeleteCount()).toBe(1);
+    kv.failDelete = false;
+    await store.deleteExpired();
+    expect(store.pendingKvDeleteCount()).toBe(0);
+    expect(kv.map.has(snapshotKvKey("exp1"))).toBe(false);
+    sqlite.close();
   });
 
   it("authorization tokens do not survive restart (fail closed, no replay)", async () => {

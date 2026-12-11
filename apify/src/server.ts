@@ -2,9 +2,11 @@
  * Responsibility: Apify Server Actor (standby) HTTP runtime. Serves the one
  * shared Hono app (REST + MCP) over Node.js 24 via @hono/node-server on the
  * Apify-assigned container port, with the pinned Node transport, the 1 MiB
- * Actor fetch profile, SQLite+KV durable snapshots, an hourly expired-
- * snapshot sweeper (the supported replacement for the Worker cron), the
- * platform readiness-probe short-circuit, and graceful shutdown.
+ * Actor fetch profile, SQLite + NAMED-KV durable snapshots (operator sets
+ * EDGE_READER_KV_STORE; the per-run default KV store does not persist across
+ * runs and is never used here), an hourly expired-snapshot sweeper (the
+ * supported replacement for the Worker cron), the platform readiness-probe
+ * short-circuit (GET / only), and bounded graceful shutdown.
  *
  * AUTH ON HOSTED APIPY: the platform authenticates the caller's Apify token
  * (Authorization: Bearer, removed before forwarding) and sets
@@ -52,26 +54,87 @@ export function resolveExecutionMode(
 }
 
 export const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+/** Bounds for EDGE_READER_CLEANUP_INTERVAL_MS. The ceiling matters: values
+ * above 2^31-1 overflow setInterval (Node clamps to ~1ms), which would turn
+ * the hourly sweep into a tight deleteExpired loop. */
+export const MIN_CLEANUP_INTERVAL_MS = 1_000;
+export const MAX_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export function cleanupIntervalFromEnv(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = Number(env.EDGE_READER_CLEANUP_INTERVAL_MS ?? "");
-  return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_CLEANUP_INTERVAL_MS;
+  const raw = env.EDGE_READER_CLEANUP_INTERVAL_MS;
+  if (raw === undefined) return DEFAULT_CLEANUP_INTERVAL_MS;
+  const numeric = Number(raw.trim());
+  if (!Number.isInteger(numeric) || numeric <= 0) return DEFAULT_CLEANUP_INTERVAL_MS;
+  return Math.min(Math.max(numeric, MIN_CLEANUP_INTERVAL_MS), MAX_CLEANUP_INTERVAL_MS);
 }
 
-/** Hourly sweeper replacement for the Worker cron trigger. Returns a stop function. */
+/**
+ * Hourly sweeper replacement for the Worker cron trigger. Returns an async
+ * stop function: it clears the interval and resolves once any in-flight
+ * sweep has settled, so shutdown can close SQLite deterministically instead
+ * of racing a pending cleanup.
+ */
 export function startCleanupTimer(
   store: SnapshotStore,
   intervalMs: number = DEFAULT_CLEANUP_INTERVAL_MS,
-): () => void {
-  const run = (): void => {
-    void store.deleteExpired().catch(() => {
-      console.error(JSON.stringify({ event: "snapshot-cleanup-failed" }));
-    });
+): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  const run = (): Promise<void> => {
+    if (inFlight) return inFlight;
+    inFlight = store
+      .deleteExpired()
+      .then(() => undefined)
+      .catch(() => {
+        console.error(JSON.stringify({ event: "snapshot-cleanup-failed" }));
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
   };
-  run();
-  const timer = setInterval(run, intervalMs);
+  void run();
+  const bounded = Math.min(Math.max(intervalMs, MIN_CLEANUP_INTERVAL_MS), MAX_CLEANUP_INTERVAL_MS);
+  const timer = setInterval(run, bounded);
   timer.unref();
-  return () => clearInterval(timer);
+  return async (): Promise<void> => {
+    clearInterval(timer);
+    if (inFlight) await inFlight;
+  };
+}
+
+/**
+ * Resolve the explicitly configured persistent KV store (F2). The Apify
+ * SDK's default store is scoped to the current run and does not persist
+ * across replacement runs, so cross-run snapshot recovery REQUIRES a named
+ * store (name or id) chosen by the operator. Throws when absent/invalid —
+ * server mode must fail clearly rather than silently lose durability.
+ */
+export const KV_STORE_ENV_VAR = "EDGE_READER_KV_STORE";
+
+export function resolveKvStoreIdentifier(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env[KV_STORE_ENV_VAR]?.trim() ?? "";
+  if (raw === "" || raw.length > 128 || /[\s\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error(
+      `${KV_STORE_ENV_VAR} is required (named Apify Key-Value Store name or id); ` +
+        "the per-run default KV store does not persist across runs",
+    );
+  }
+  return raw;
+}
+
+/**
+ * Resolve the local SQLite directory: explicit env wins, else the Apify
+ * storage dir, else ".". Empty/whitespace values fall through rather than
+ * producing a relative-path surprise; NUL bytes fail closed.
+ */
+export function resolveStorageDir(env: NodeJS.ProcessEnv = process.env): string {
+  for (const candidate of [env.EDGE_READER_SQLITE_DIR, env.APIFY_LOCAL_STORAGE_DIR]) {
+    const value = candidate?.trim() ?? "";
+    if (value === "") continue;
+    if (value.includes("\0")) throw new Error("Invalid storage directory (NUL byte).");
+    return value;
+  }
+  return ".";
 }
 
 /** Adapt an SDK KeyValueStore (Actor.openKeyValueStore()) to the KvPort. setValue(key, null) deletes. */
@@ -132,32 +195,65 @@ export interface StartedServer {
 }
 
 /**
- * Socket remote address injected by @hono/node-server as c.env.server.incoming
- * (the same source its conninfo helper reads). Read structurally here to avoid
- * a second copy of hono types in the apify package graph.
+ * Socket remote address from the Node adapter bindings: @hono/node-server passes
+ * `{ incoming, outgoing }` as the Hono env (its conninfo helper reads
+ * `c.env.server ?? c.env`, then `.incoming.socket`). Accept both shapes
+ * structurally. There is deliberately NO header fallback: on Node the
+ * caller controls headers, so cf-connecting-ip / x-forwarded-for must never
+ * influence rate-limit identity (F1). Caveat: a hosted platform proxy may
+ * make every socket appear to come from the same platform address; the
+ * anonymous per-IP bucket then throttles collectively, while authenticated
+ * per-key buckets remain distinct (key is checked first).
  */
-function nodeClientIp(c: Context): string {
-  const server = (c.env as { server?: { incoming?: { socket?: { remoteAddress?: string } } } } | undefined)
-    ?.server;
-  return server?.incoming?.socket?.remoteAddress ?? c.req.header("cf-connecting-ip") ?? "unknown";
+export function nodeClientIp(c: Context): string {
+  const env = c.env as
+    | {
+        server?: { incoming?: { socket?: { remoteAddress?: unknown } } };
+        incoming?: { socket?: { remoteAddress?: unknown } };
+      }
+    | undefined;
+  const incoming = env?.server?.incoming ?? env?.incoming;
+  const addr = incoming?.socket?.remoteAddress;
+  return typeof addr === "string" && addr !== "" ? addr : "unknown";
 }
+
+/** Apify readiness probe: ONLY `GET /` carrying the platform probe header (F9). */
+export function isApifyReadinessProbe(request: Request): boolean {
+  if (request.method !== "GET") return false;
+  if (!request.headers.get("x-apify-container-server-readiness-probe")) return false;
+  try {
+    return new URL(request.url).pathname === "/";
+  } catch {
+    return false;
+  }
+}
+
+export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 
 /**
  * Start the HTTP server on `port` (0 = ephemeral, tests). The readiness
  * probe (GET / with x-apify-container-server-readiness-probe) is answered
  * before the app so platform checks never consume auth/rate-limit budget.
+ * Any other method/path carrying that header goes through normal app
+ * handling (auth included) — the shortcut is probe-only (F9).
+ *
+ * The Node adapter env ({ incoming, outgoing }) is forwarded into Hono so
+ * rate limiting can key on the real socket address (F1); dropping it made
+ * the client-IP resolver fall back to caller-controlled headers.
  */
 export async function startEdgeReaderServer(options: {
   env: Env;
   port: number;
   hostname?: string;
+  /** Bounded drain window on close before connections are forced (tests). */
+  shutdownGraceMs?: number;
 }): Promise<StartedServer> {
   const app = createApp(options.env, { clientIpResolver: nodeClientIp });
-  const listener = getRequestListener(async (request: Request) => {
-    if (request.headers.get("x-apify-container-server-readiness-probe")) {
+  const listener = getRequestListener(async (request, nodeEnv) => {
+    if (isApifyReadinessProbe(request)) {
       return new Response("ok\n", { status: 200, headers: { "content-type": "text/plain" } });
     }
-    return app.fetch(request);
+    return app.fetch(request, nodeEnv);
   });
   const server = createServer(listener);
   await new Promise<void>((resolve, reject) => {
@@ -166,6 +262,7 @@ export async function startEdgeReaderServer(options: {
   });
   const address = server.address();
   const port = typeof address === "object" && address !== null ? address.port : options.port;
+  const graceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   let closed = false;
   return {
     server,
@@ -173,8 +270,23 @@ export async function startEdgeReaderServer(options: {
     close: async (): Promise<void> => {
       if (closed) return;
       closed = true;
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      // Bounded graceful drain: stop accepting, let in-flight requests
+      // finish within the grace window, then force-close whatever remains.
+      // (closeAllConnections() unconditionally would kill in-flight work.)
+      const drained = new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const graceElapsed = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          server.closeAllConnections();
+          resolve();
+        }, graceMs);
+        timer.unref();
+      });
+      await Promise.race([drained, graceElapsed]);
+      if (timer) clearTimeout(timer);
+      await drained;
     },
   };
 }

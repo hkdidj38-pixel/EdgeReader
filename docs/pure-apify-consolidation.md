@@ -57,11 +57,14 @@ Verified 2026-12-11 against GitHub (`gh pr view`) and local ancestry
   access, pre-prepared parameterized statements, no extra dependency. The
   file is **never shared or synchronized between runs**.
 - **Durable tier — Apify Key-Value Store:** each acknowledged snapshot row is
-  written to `snapshot_<id>` in the default KV store after the SQLite insert;
-  KV failure deletes the SQLite row and throws (no acknowledged snapshot
-  without a durable copy; writes idempotent by key). Reads fall back
-  SQLite → KV with shape validation, owner check, and expiry check before
-  hydration. Corrupt/expired KV records fail closed and are purged.
+  written to `snapshot_<id>` in the operator-configured **named** store
+  (`EDGE_READER_KV_STORE`, required in server mode; see the 2026-12-11 audit
+  corrections below — the SDK's per-run default store does NOT persist across
+  replacement runs and is never used here). The KV write happens FIRST; the
+  SQLite row follows, so nothing is acknowledged before its durable copy
+  exists. Reads fall back SQLite → KV with strict validation (F3), owner
+  check, and expiry check before hydration. Corrupt/expired KV records fail
+  closed and are purged.
 - **Batch results — Apify Dataset** (unchanged): one structured item per URL.
 - **Guarantee gaps vs D1 (explicit, not silent):**
   1. *Authorization tokens are process-local.* They are not mirrored to KV:
@@ -156,8 +159,66 @@ extraction implementation), Apify-specific runtime under `apify/src/`
 Worker entry/config/D1 adapter retained as the legacy deployment until
 owner-approved decommissioning. No new frameworks, ORM, or services. The only
 new production dependency is `@hono/node-server` (Apify package) plus
-`@types/node` (dev). Rollback = revert this PR's commits; Worker deployment
-capability is untouched throughout.
+`@types/node` (dev). Rollback = revert this PR's commits (see the
+2026-12-11 audit corrections below for the limits of that statement);
+Worker deployment capability is untouched throughout.
+
+## 10. Audit corrections (2026-12-11)
+
+The 2026-12-11 audit verified the following defects in the S7 consolidation
+as originally written. Each is fixed on `fix/apify-server-audit-2026-12-11`
+(draft PR based on this branch, `feature/pure-apify-consolidation` @
+8e3680a); the corrections below supersede the earlier text where they conflict.
+
+- **F2 (durability premise was wrong):** §3 originally claimed snapshots were
+  written to "the default KV store". Per the installed Apify SDK v4 types
+  (`Actor.openKeyValueStore()` JSDoc), the no-argument default store is
+  "associated with the current Actor run" — it does not survive a replacement
+  run, so the restart-recovery claim in §8 was only ever exercised against a
+  shared in-test port, not the real wiring. Server mode now REQUIRES
+  `EDGE_READER_KV_STORE` (named store name/id) and fails closed at startup
+  when it is absent. Local SQLite files are still never shared across runs.
+- **F1 (rate-limit identity spoofable):** the Node listener dropped
+  `@hono/node-server`'s `{ incoming, outgoing }` env, and the IP resolver
+  expected a shape the adapter never sends — so it fell back to the
+  caller-controlled `cf-connecting-ip` header. The env is now forwarded,
+  both env shapes are read, and there is no header fallback on Node.
+  Hosted-proxy caveat: if the platform fronts the Actor with a proxy, every
+  socket may share one platform address; anonymous throttling then applies
+  collectively while per-key buckets remain distinct.
+- **F3 (validation gaps):** KV hydration previously accepted rows with
+  unparseable expiry timestamps (NaN compares "not expired" forever),
+  corrupt JSON fields, and unbounded sizes. `isValidSnapshotRow` now
+  enforces strict ISO timestamps, a ≤3600s fetched→expires window, parseable
+  JSON with untrusted metadata bound to `source_url`, and field/total size
+  caps, at both the KV and SQLite-insert boundaries.
+- **F4 (write visibility/rollback):** snapshots were locally readable after
+  the SQLite insert but before the KV write completed, and a failed
+  compensating delete could leave an acknowledged-but-undurable row. Writes
+  are now KV-first with an in-process pending-write guard; ambiguous-write
+  and failed-delete paths are explicit (see `durable-store.ts` header).
+  Failed KV deletions in the sweep are recorded, retried next sweep, and
+  thrown (discoverable) instead of swallowed; the SQLite purge is atomic.
+- **F9/F11/F12 (server surface):** the readiness shortcut answered 200 to any
+  method/path carrying the probe header — now `GET /` only. Cleanup interval
+  env values are clamped (a >2^31ms value previously overflowed `setInterval`
+  into a ~1ms loop); shutdown drains HTTP within a bounded grace, awaits
+  in-flight cleanup, and only then closes SQLite. OpenAPI operations now
+  carry `responses`, public routes opt out of global security, and
+  `/v1/authorize` documents its body + conditional mount.
+- **F14 (this section):** two earlier claims were inaccurate. (a) "Rollback =
+  revert this PR's commits" holds only while #24 remains a clean stacked
+  diff on #22 (`release/s6-static-actor-preparation` @ d4c8679): if the
+  #14–#22 stack is squash-merged, retargeted, or the browser stages are
+  dropped first, the revert unit changes and may conflict. Reverting code
+  also does not erase `snapshot_<id>` records already written to the named
+  KV store (they remain inert and fail closed after their TTLs) nor a
+  deployed Actor revision. (b) §1's baseline omitted parallel candidate #23
+  (`integration/static-release-candidate-v0.1` @ 01a82c1), which duplicates
+  the S1–S4.1 components of this stack: **#23 and the #14–#22+#24 stack must
+  not both be merged**; the owner picks one integration line (see the audit
+  report's merge order). #24 continues to depend on the #19–#22 browser
+  stack by ancestry — this branch does not retarget or drop it.
 
 ## 8. Verification summary (Phase 11)
 

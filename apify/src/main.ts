@@ -28,7 +28,10 @@ import {
   buildNodeEnv,
   cleanupIntervalFromEnv,
   createApifyKvPort,
+  KV_STORE_ENV_VAR,
   resolveExecutionMode,
+  resolveKvStoreIdentifier,
+  resolveStorageDir,
   startCleanupTimer,
   startEdgeReaderServer,
 } from "./server";
@@ -55,14 +58,14 @@ async function runBatch(): Promise<void> {
   const input = validateActorInput(rawInput ?? {});
   const dataset = await Actor.openDataset();
   const gate = input.mode === "hybrid" ? browserGateFromEnv() : null;
-  const { processed } = await runHybridBatch(
+  const { processed, skipped } = await runHybridBatch(
     input,
     { ...createDefaultRouterDeps(), browserGate: gate },
     async (item) => {
       await dataset.pushData(item);
     },
   );
-  console.log(JSON.stringify({ event: "actor-batch-complete", processed }));
+  console.log(JSON.stringify({ event: "actor-batch-complete", processed, skipped }));
 }
 
 async function runServer(): Promise<void> {
@@ -71,10 +74,27 @@ async function runServer(): Promise<void> {
   if (!Number.isInteger(port) || port <= 0) {
     throw new Error("Invalid container port.");
   }
-  const storageDir = process.env.APIFY_LOCAL_STORAGE_DIR ?? process.env.EDGE_READER_SQLITE_DIR ?? ".";
+  const storageDir = resolveStorageDir();
   mkdirSync(storageDir, { recursive: true });
   const sqlite = SqliteSnapshotStore.open(join(storageDir, "edgereader.sqlite"));
-  const kvStore = await Actor.openKeyValueStore();
+  // Cross-run durability REQUIRES the operator-configured named KV store:
+  // Actor.openKeyValueStore() with no argument returns the per-run default
+  // store, which is discarded with the run and silently breaks restart
+  // recovery. Fail clearly (naming the variable, never values) when absent.
+  let kvStoreIdentifier: string;
+  try {
+    kvStoreIdentifier = resolveKvStoreIdentifier();
+  } catch {
+    console.error(
+      JSON.stringify({
+        event: "actor-server-config-error",
+        message: `${KV_STORE_ENV_VAR} is required (named Apify Key-Value Store name or id).`,
+      }),
+    );
+    sqlite.close();
+    throw new Error("Server mode requires a persistent KV store configuration.");
+  }
+  const kvStore = await Actor.openKeyValueStore(kvStoreIdentifier);
   const store = new DurableSnapshotStore(sqlite, createApifyKvPort(kvStore));
   const env = buildNodeEnv({ store });
   const stopCleanup = startCleanupTimer(store, cleanupIntervalFromEnv());
@@ -82,14 +102,15 @@ async function runServer(): Promise<void> {
   console.log(JSON.stringify({ event: "actor-server-listening", port: started.port }));
   await new Promise<void>((resolve) => {
     const shutdown = (): void => {
-      stopCleanup();
-      void started
-        .close()
-        .catch(() => undefined)
-        .finally(() => {
-          sqlite.close();
-          resolve();
-        });
+      // Ordered, bounded shutdown: stop the sweeper and await any in-flight
+      // cleanup, drain HTTP (bounded grace inside close()), and only then
+      // close SQLite — never while a sweep or request may still need it.
+      void (async () => {
+        await stopCleanup().catch(() => undefined);
+        await started.close().catch(() => undefined);
+        sqlite.close();
+        resolve();
+      })();
     };
     process.once("SIGTERM", shutdown);
     process.once("SIGINT", shutdown);

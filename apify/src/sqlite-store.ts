@@ -32,6 +32,7 @@ import {
   DELETE_SNAPSHOT_SQL,
   INSERT_AUTHORIZATION_TOKEN_SQL,
   INSERT_SNAPSHOT_SQL,
+  isValidSnapshotRow,
   SELECT_SNAPSHOT_SQL,
   snapshotRowForInsert,
 } from "../../src/storage/store";
@@ -93,7 +94,12 @@ export class SqliteSnapshotStore implements SnapshotStore {
     return new SqliteSnapshotStore(new DatabaseSync(path));
   }
 
+  private closed = false;
+
+  /** Idempotent: shutdown paths may race; closing twice is not an error. */
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -120,8 +126,15 @@ export class SqliteSnapshotStore implements SnapshotStore {
     }
   }
 
-  /** Insert a fully-formed row (used for KV hydration). Throws on duplicate id. */
+  /**
+   * Insert a fully-formed row (used for KV hydration). Throws on duplicate id
+   * and on any row failing strict validation — invalid rows never enter
+   * local storage (fail closed at the same boundary as KV hydration).
+   */
   insertSnapshotRow(row: SnapshotRow): SnapshotRow {
+    if (!isValidSnapshotRow(row, row.id)) {
+      throw new Error("invalid snapshot row refused");
+    }
     this.db.prepare(INSERT_SNAPSHOT_SQL).run(
         row.id,
         row.owner_hash,
@@ -152,7 +165,9 @@ export class SqliteSnapshotStore implements SnapshotStore {
       .prepare(SELECT_SNAPSHOT_SQL)
       .get(id, ownerHash) as SnapshotRow | undefined;
     if (!row) return null;
-    if (new Date(row.expires_at).getTime() <= Date.now()) {
+    const expiresMs = Date.parse(row.expires_at);
+    // Unparseable expiry (NaN) must fail closed, never read as "never expires".
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
       this.db.prepare("DELETE FROM authorization_tokens WHERE snapshot_id=?").run(id);
       this.deleteSnapshotRow(id);
       return null;
@@ -170,17 +185,28 @@ export class SqliteSnapshotStore implements SnapshotStore {
 
   async deleteExpired(): Promise<number> {
     const nowIso = new Date().toISOString();
-    // FK order: tokens referencing expired snapshots must go first, then the
-    // snapshots, then any remaining expired tokens (local GC only).
-    this.db
-      .prepare(
-        `DELETE FROM authorization_tokens WHERE snapshot_id IN
-           (SELECT id FROM snapshots WHERE expires_at <= ?)`,
-      )
-      .run(nowIso);
-    const res = this.db.prepare(DELETE_EXPIRED_SNAPSHOTS_SQL).run(nowIso);
-    this.deleteExpiredAuthorizationTokens(nowIso);
-    return Number(res.changes);
+    // FK order inside ONE transaction: tokens referencing expired snapshots
+    // first, then the snapshots, then any remaining expired tokens (local
+    // GC only). A failure mid-purge rolls the whole sweep back instead of
+    // leaving a half-purged state.
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `DELETE FROM authorization_tokens WHERE snapshot_id IN
+             (SELECT id FROM snapshots WHERE expires_at <= ?)`,
+        )
+        .run(nowIso);
+      const res = this.db.prepare(DELETE_EXPIRED_SNAPSHOTS_SQL).run(nowIso);
+      this.db
+        .prepare("DELETE FROM authorization_tokens WHERE expires_at <= ?")
+        .run(nowIso);
+      this.db.exec("COMMIT");
+      return Number(res.changes);
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   /** Purge expired authorization tokens (local GC; snapshot rows are the security boundary). */

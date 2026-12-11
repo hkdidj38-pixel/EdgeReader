@@ -12,7 +12,14 @@ import { DurableSnapshotStore } from "../src/durable-store";
 import { createNodeBodyDecoder } from "../src/node-http-transport";
 import {
   buildNodeEnv,
+  cleanupIntervalFromEnv,
+  DEFAULT_CLEANUP_INTERVAL_MS,
+  isApifyReadinessProbe,
+  MAX_CLEANUP_INTERVAL_MS,
+  MIN_CLEANUP_INTERVAL_MS,
   resolveExecutionMode,
+  resolveKvStoreIdentifier,
+  resolveStorageDir,
   startCleanupTimer,
   startEdgeReaderServer,
   type StartedServer,
@@ -73,6 +80,51 @@ afterAll(async () => {
 
 const auth = { "X-Api-Key": API_KEY, "content-type": "application/json" };
 
+describe("server env resolvers (F2/F11)", () => {
+  it("cleanup interval is bounded (setInterval overflow cannot spin)", () => {
+    expect(cleanupIntervalFromEnv({})).toBe(DEFAULT_CLEANUP_INTERVAL_MS);
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "99999999999" })).toBe(
+      MAX_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "5" })).toBe(
+      MIN_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "garbage" })).toBe(
+      DEFAULT_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "60000" })).toBe(60_000);
+  });
+
+  it("KV store identifier is required and must be a single token", () => {
+    expect(() => resolveKvStoreIdentifier({})).toThrow(/EDGE_READER_KV_STORE/);
+    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "  " })).toThrow(/EDGE_READER_KV_STORE/);
+    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "two words" })).toThrow(
+      /EDGE_READER_KV_STORE/,
+    );
+    expect(resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: " edgereader-snapshots " })).toBe(
+      "edgereader-snapshots",
+    );
+  });
+
+  it("storage dir precedence and empty fallthrough", () => {
+    expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: "/a", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/a");
+    expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: " ", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/b");
+    expect(resolveStorageDir({})).toBe(".");
+  });
+
+  it("readiness probe predicate is GET / with header only (F9)", () => {
+    const probe = (url: string, method: string, header = true) =>
+      new Request(url, {
+        method,
+        headers: header ? { "x-apify-container-server-readiness-probe": "1" } : {},
+      });
+    expect(isApifyReadinessProbe(probe("http://x/", "GET"))).toBe(true);
+    expect(isApifyReadinessProbe(probe("http://x/", "POST"))).toBe(false);
+    expect(isApifyReadinessProbe(probe("http://x/v1/open", "GET"))).toBe(false);
+    expect(isApifyReadinessProbe(probe("http://x/", "GET", false))).toBe(false);
+  });
+});
+
 describe("resolveExecutionMode", () => {
   it("STANDBY meta origin selects server; explicit env wins; default batch", () => {
     expect(resolveExecutionMode("STANDBY", {})).toBe("server");
@@ -89,6 +141,21 @@ describe("Node server runtime", () => {
     const health = await fetch(`${base}/health`);
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({ status: "ok" });
+  });
+
+  // F9: the probe header must not short-circuit auth on any other
+  // method/path combo.
+  it("readiness header does not bypass auth on protected routes or other methods", async () => {
+    const post = await fetch(`${base}/v1/open`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-apify-container-server-readiness-probe": "1" },
+      body: JSON.stringify({ url: PAGE_URL }),
+    });
+    expect(post.status).toBe(403);
+    const get = await fetch(`${base}/v1/capabilities`, {
+      headers: { "x-apify-container-server-readiness-probe": "1" },
+    });
+    expect(get.status).toBe(403);
   });
 
   it("/openapi.json describes the REST surface", async () => {
@@ -178,8 +245,30 @@ describe("Node server runtime", () => {
   it("cleanup timer sweeps expired snapshots", async () => {
     const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), new MapKv());
     const stop = startCleanupTimer(store, 60_000);
-    stop();
+    await stop();
   });
+
+  // F1: on Node, caller-supplied cf-connecting-ip must not mint a fresh
+  // anonymous bucket per request. With the socket address forwarded into
+  // Hono, unauthenticated requests from one socket throttle together
+  // (perIp=120) no matter how the header rotates. Placed LAST in this
+  // describe: it deliberately exhausts the shared anon bucket.
+  it("spoofed cf-connecting-ip does not evade the anonymous throttle over real HTTP", async () => {
+    let saw429 = false;
+    for (let i = 0; i < 140 && !saw429; i++) {
+      const res = await fetch(`${base}/v1/open`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": `203.0.113.${(i % 250) + 1}`,
+        },
+        body: JSON.stringify({ url: PAGE_URL }),
+      });
+      if (res.status === 429) saw429 = true;
+      else expect(res.status).toBe(403);
+    }
+    expect(saw429).toBe(true);
+  }, 60_000);
 });
 
 async function mcpCall(payload: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -6,8 +6,18 @@
  * X-Api-Key or Authorization: Bearer; on hosted Apify Server Actors the
  * platform consumes Authorization for the Apify token, so X-Api-Key is the
  * recommended EdgeReader credential header there).
+ *
+ * Accuracy notes (F12): every operation carries responses (required by the
+ * OpenAPI spec); public routes (/health, /, /openapi.json) opt out of the
+ * global security requirement; /v1/authorize exists only when the deployment
+ * sets POST_FORMS=authorized_only (404 otherwise, POST forms disabled by
+ * default); request schemas mirror src/schemas/* including required
+ * snapshot_token on /v1/extract.
  */
 import type { Context } from "hono";
+
+const UNAUTHORIZED = { description: "Missing/invalid API key" } as const;
+const RATE_LIMITED = { description: "Rate limit exceeded (Retry-After header set)" } as const;
 
 export const OPENAPI_DOC: Record<string, unknown> = {
   openapi: "3.0.3",
@@ -18,11 +28,35 @@ export const OPENAPI_DOC: Record<string, unknown> = {
       "Stateless, signed-snapshot static web reader. No JavaScript execution, no browser. Page content is untrusted data.",
   },
   paths: {
-    "/health": { get: { summary: "Liveness probe", responses: { "200": { description: "OK" } } } },
+    "/": {
+      get: {
+        summary: "Liveness probe (also answers the Apify container readiness probe)",
+        security: [],
+        responses: { "200": { description: "OK" } },
+      },
+    },
+    "/health": {
+      get: {
+        summary: "Liveness probe",
+        security: [],
+        responses: { "200": { description: "OK" } },
+      },
+    },
+    "/openapi.json": {
+      get: {
+        summary: "This OpenAPI document",
+        security: [],
+        responses: { "200": { description: "OpenAPI 3.0 description" } },
+      },
+    },
     "/v1/capabilities": {
       get: {
         summary: "Capability contract",
-        responses: { "200": { description: "Capabilities" } },
+        responses: {
+          "200": { description: "Capabilities" },
+          "401": UNAUTHORIZED,
+          "429": RATE_LIMITED,
+        },
       },
     },
     "/v1/open": {
@@ -40,7 +74,11 @@ export const OPENAPI_DOC: Record<string, unknown> = {
             },
           },
         },
-        responses: { "200": { description: "Snapshot + snapshot_token" } },
+        responses: {
+          "200": { description: "Snapshot + snapshot_token" },
+          "401": UNAUTHORIZED,
+          "429": RATE_LIMITED,
+        },
       },
     },
     "/v1/act": {
@@ -54,17 +92,23 @@ export const OPENAPI_DOC: Record<string, unknown> = {
                 type: "object",
                 required: ["snapshot_id", "snapshot_token", "action_ref"],
                 properties: {
-                  snapshot_id: { type: "string" },
-                  snapshot_token: { type: "string" },
-                  action_ref: { type: "string" },
+                  snapshot_id: { type: "string", maxLength: 200 },
+                  snapshot_token: { type: "string", maxLength: 4096 },
+                  action_ref: { type: "string", maxLength: 200 },
                   fields: { type: "object", additionalProperties: { type: "string" } },
-                  authorization_token: { type: "string" },
+                  authorization_token: { type: "string", maxLength: 8192 },
                 },
               },
             },
           },
         },
-        responses: { "200": { description: "New snapshot + snapshot_token" } },
+        responses: {
+          "200": { description: "New snapshot + snapshot_token" },
+          "401": UNAUTHORIZED,
+          "403": { description: "POST authorization required/invalid, or sensitive form denied" },
+          "404": { description: "Snapshot or action reference not found" },
+          "429": RATE_LIMITED,
+        },
       },
     },
     "/v1/extract": {
@@ -78,8 +122,8 @@ export const OPENAPI_DOC: Record<string, unknown> = {
                 type: "object",
                 required: ["snapshot_id", "snapshot_token", "selectors"],
                 properties: {
-                  snapshot_id: { type: "string" },
-                  snapshot_token: { type: "string" },
+                  snapshot_id: { type: "string", maxLength: 200 },
+                  snapshot_token: { type: "string", maxLength: 4096 },
                   selectors: {
                     type: "array",
                     minItems: 1,
@@ -92,20 +136,63 @@ export const OPENAPI_DOC: Record<string, unknown> = {
             },
           },
         },
-        responses: { "200": { description: "Extraction result" } },
+        responses: {
+          "200": { description: "Extraction result" },
+          "401": UNAUTHORIZED,
+          "404": { description: "Snapshot not found or expired" },
+          "429": RATE_LIMITED,
+        },
       },
     },
     "/v1/authorize": {
       post: {
         summary:
-          "Mint a single-use POST authorization token (only when POST_FORMS=authorized_only)",
-        responses: { "200": { description: "authorization_token + expires_at" } },
+          "Mint a single-use POST authorization token. Exists ONLY when the deployment sets POST_FORMS=authorized_only; otherwise the route is not mounted (404). POST forms are disabled by default.",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["snapshot_id", "action_ref", "fields"],
+                properties: {
+                  snapshot_id: { type: "string", maxLength: 200 },
+                  action_ref: { type: "string", maxLength: 200 },
+                  fields: { type: "object", additionalProperties: { type: "string" } },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "authorization_token + expires_at" },
+          "401": UNAUTHORIZED,
+          "403": { description: "Authorization cannot be minted for this action" },
+          "404": { description: "Route not mounted (POST_FORMS disabled) or snapshot not found" },
+          "429": RATE_LIMITED,
+        },
       },
     },
     "/mcp": {
       post: {
         summary:
-          "MCP Streamable HTTP endpoint (tools: edge_open, edge_act, edge_extract, edge_authorize)",
+          "MCP Streamable HTTP endpoint (tools: edge_open, edge_act, edge_extract, edge_authorize only when POST_FORMS=authorized_only)",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                description: "JSON-RPC 2.0 MCP message (initialize / tools/call)",
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "MCP JSON-RPC (or SSE) response" },
+          "401": UNAUTHORIZED,
+          "429": RATE_LIMITED,
+        },
       },
     },
   },
