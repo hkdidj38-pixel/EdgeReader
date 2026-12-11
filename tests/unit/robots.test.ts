@@ -5,6 +5,8 @@ import {
   fetchRobots,
   isPathAllowed,
   parseRobots,
+  ROBOTS_MAX_CACHE_ENTRIES,
+  robotsCacheSize,
   selectGroup,
 } from "../../src/security/robots";
 
@@ -151,6 +153,51 @@ describe("robots fetch policy", () => {
       fetchOptions: { ssrfCheckFn: allowSsrf },
     });
     expect(calls).toBe(1);
+    clearRobotsCache();
+  });
+
+  // F10: robots transfer is capped at the fetcher (500 KiB decompressed),
+  // not sampled after a page-profile download; oversize fails closed.
+  it("oversized robots body fails closed at the fetcher cap", async () => {
+    const big = `User-agent: *\nDisallow: /\n#${"x".repeat(600 * 1024)}`;
+    const r = await fetchRobots("http://big.example", {
+      fetchFn: robotsFetch(big),
+      fetchOptions: { ssrfCheckFn: allowSsrf },
+      useCache: false,
+    });
+    expect(r.allowed).toBe(false);
+    expect(r.status).toBe("unreachable");
+  });
+
+  // F10: a tighter caller profile (Actor 1 MiB, threaded via
+  // destination-policy) bounds robots too — it can only tighten the cap.
+  it("caller profile limits tighten the robots cap", async () => {
+    const body = `User-agent: *\nAllow: /\n#${"x".repeat(4096)}`;
+    const denied = await fetchRobots("http://tight.example", {
+      fetchFn: robotsFetch(body),
+      fetchOptions: { ssrfCheckFn: allowSsrf, limits: { maxDecompressedBytes: 1024 } },
+      useCache: false,
+    });
+    expect(denied.allowed).toBe(false);
+    const allowed = await fetchRobots("http://tight.example", {
+      fetchFn: robotsFetch(body),
+      fetchOptions: { ssrfCheckFn: allowSsrf },
+      useCache: false,
+    });
+    expect(allowed.allowed).toBe(true);
+  });
+
+  // F10: cache is hard-bounded; inserting past the bound evicts oldest-first.
+  it("cache never exceeds ROBOTS_MAX_CACHE_ENTRIES", async () => {
+    clearRobotsCache();
+    const fetchFn = robotsFetch("", 404);
+    for (let i = 0; i < ROBOTS_MAX_CACHE_ENTRIES + 25; i++) {
+      await fetchRobots(`http://h${i}.example`, {
+        fetchFn,
+        fetchOptions: { ssrfCheckFn: allowSsrf },
+      });
+    }
+    expect(robotsCacheSize()).toBeLessThanOrEqual(ROBOTS_MAX_CACHE_ENTRIES);
     clearRobotsCache();
   });
 });

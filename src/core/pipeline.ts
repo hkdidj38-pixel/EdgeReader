@@ -8,6 +8,7 @@
 import { type Config, type Env, loadConfig } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
+import { isolateRateLimiter } from "../security/rate-limit";
 import type { SsrfDecision } from "../security/ssrf";
 import { insertSnapshot } from "../storage/snapshots";
 import type { Snapshot } from "../types/index";
@@ -27,6 +28,8 @@ export interface PipelineDeps {
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
   now?: () => number;
+  /** Test-only per-host rate-check override; production uses the isolate limiter. */
+  hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
 }
 
 export interface OpenPipelineResult {
@@ -42,6 +45,7 @@ const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
   RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
   ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
   ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
+  RATE_LIMITED: "RATE_LIMITED",
 };
 
 /** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
@@ -101,6 +105,9 @@ export async function openUrl(
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
     ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
     ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    // Per-host destination limiting (EDR-005): shared isolate limiter, one
+    // check per page-mode hop inside the fetcher. Isolate-local best-effort.
+    hostRateCheck: deps.hostRateCheck ?? ((host) => isolateRateLimiter().checkHost(host)),
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {

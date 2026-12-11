@@ -250,6 +250,20 @@ describe("document core (S1 extraction)", () => {
     expect(skipped.truncated).toBe(full.truncated);
   });
 
+  // F6: 5,000-deep nesting is under the element cap but previously threw a
+  // raw RangeError out of processDocument (500-class crash, not structured).
+  it("deep nesting throws ApiError RESOURCE_LIMIT_EXCEEDED, not RangeError", () => {
+    const html = `<html><body>${"<div>".repeat(5000)}deep${"</div>".repeat(5000)}</body></html>`;
+    let caught: unknown;
+    try {
+      processDocument(html, URL0, "utf-8", TS);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).code).toBe("RESOURCE_LIMIT_EXCEEDED");
+  });
+
   it("element cap throws ApiError RESOURCE_LIMIT_EXCEEDED (413)", () => {
     let html = "<html><body>";
     for (let i = 0; i < 12000; i++) html += `<div><span>${i}</span></div>`;

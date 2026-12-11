@@ -18,7 +18,7 @@
  */
 
 import type { BodyDecoder } from "../core/body-codec";
-import type { DestinationPolicyFn, TransportFn } from "../core/fetcher";
+import type { DestinationPolicyFn, FetchLimits, TransportFn } from "../core/fetcher";
 import { fetchRobots } from "./robots";
 import type { SsrfDecision } from "./ssrf";
 
@@ -31,6 +31,13 @@ export interface DestinationPolicyDeps {
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
+  /**
+   * Runtime fetch profile (e.g. the Actor's 1 MiB caps) threaded into the
+   * robots fetch so robots retrieval obeys the same profile — robots.ts
+   * additionally clamps decompressed size to its own 500 KiB rules cap.
+   * Server-defined only; never caller-supplied.
+   */
+  fetchLimits?: Partial<FetchLimits>;
 }
 
 /** Build the shared destination policy consulted before every page request hop. */
@@ -54,6 +61,7 @@ export function createDestinationPolicy(
           ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
           ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
           ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+          ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
         },
       });
       if (robots.allowed) return { allowed: true };
