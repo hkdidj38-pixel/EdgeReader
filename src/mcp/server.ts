@@ -18,14 +18,13 @@ import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
 import {
   openUrl,
+  pageFetchOptionsFromEnv,
   persistSignedSnapshot,
   processDocument,
-  transportDepsFromEnv,
 } from "../core/pipeline";
 import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { AUTHORIZATION_TTL_MS, hashFields } from "../security/authorization";
-import { createDestinationPolicy } from "../security/destination-policy";
 import {
   consumeBoundAuthorization,
   mintAndPersistAuthorization,
@@ -156,21 +155,10 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
 
   // Shared destination policy (robots) evaluated by the fetcher before the
   // initial request and every redirect destination — identical to REST /v1/act.
-  const envDeps = transportDepsFromEnv(env);
-  const fetched = await fetchPage(target.toString(), {
-    method,
-    body: requestBody ?? "",
-    ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
-    ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
-    ...(envDeps.fetchLimits ? { limits: envDeps.fetchLimits } : {}),
-    destinationPolicy: createDestinationPolicy(
-      { robotsPolicy: config.robotsPolicy },
-      {
-        ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
-        ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
-      },
-    ),
-  });
+  const fetched = await fetchPage(
+    target.toString(),
+    pageFetchOptionsFromEnv(env, { method, body: requestBody ?? "" }),
+  );
   if (!fetched.ok) {
     const map: Record<string, ApiError["code"]> = {
       INVALID_INPUT: "INVALID_INPUT",

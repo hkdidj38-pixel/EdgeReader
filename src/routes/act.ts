@@ -7,12 +7,11 @@ import type { Context } from "hono";
 import { type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
-import { persistSignedSnapshot, processDocument, transportDepsFromEnv } from "../core/pipeline";
+import { pageFetchOptionsFromEnv, persistSignedSnapshot, processDocument } from "../core/pipeline";
 import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 
-import { createDestinationPolicy } from "../security/destination-policy";
 import { consumeBoundAuthorization, resolveSnapshotRow } from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/store";
 import type { ActionRef } from "../types/index";
@@ -96,22 +95,13 @@ export function actRoute(env: Env) {
     }
     const target = canonical.url;
 
-    const envDeps = transportDepsFromEnv(env);
-    const fetchOptions: Parameters<typeof fetchPage>[1] = {
-      method,
-      ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
-      ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
-      ...(envDeps.fetchLimits ? { limits: envDeps.fetchLimits } : {}),
-      destinationPolicy: createDestinationPolicy(
-        { robotsPolicy: config.robotsPolicy },
-        {
-          ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
-          ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
-        },
-      ),
-    };
-    if (requestBody !== undefined) fetchOptions.body = requestBody;
-    const fetched = await fetchPage(target.toString(), fetchOptions);
+    const fetched = await fetchPage(
+      target.toString(),
+      pageFetchOptionsFromEnv(env, {
+        method,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
+      }),
+    );
     if (!fetched.ok) {
       const map: Record<string, ApiError["code"]> = {
         INVALID_INPUT: "INVALID_INPUT",
