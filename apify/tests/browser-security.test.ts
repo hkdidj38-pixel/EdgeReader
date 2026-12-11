@@ -1,0 +1,225 @@
+/**
+ * Real-bridge security/capability tests against controlled localhost fixtures.
+ * Requires the built Rust bridge (EDGEREADER_BROWSER_BINARY or the default
+ * target/release path); fails loudly when absent (CI builds it first).
+ *
+ * These tests prove fixture-mode behavior only: allowlist enforcement at the
+ * bridge boundary, bounded serialization, TLS verification, deadlines, and
+ * redirect-escape rejection. They do NOT prove connection-time enforcement
+ * for arbitrary hosts (upstream precheck-only SSRF — see EVIDENCE S5).
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { attemptBrowserRender } from "../src/browser-adapter";
+import { createNodeHttpTransport } from "../src/node-http-transport";
+
+const BRIDGE =
+  process.env.EDGEREADER_BROWSER_BINARY ??
+  new URL("../browser/target/release/edgereader-browser", import.meta.url).pathname;
+
+const LOW_STATIC = "<html><body><p>shell only</p></body></html>";
+
+let server: Server;
+let port = 0;
+let hits: string[] = [];
+let tlsServer: Server | null = null;
+let tlsPort = 0;
+let tmp = "";
+
+function pageWithScript(script: string, staticBody = ""): string {
+  return `<html><body><main><p>${staticBody}</p><script>${script}</script></main></body></html>`;
+}
+
+beforeAll(async () => {
+  if (!existsSync(BRIDGE)) {
+    throw new Error(
+      `browser bridge binary not found at ${BRIDGE}; build with: cargo build --release --locked --manifest-path apify/browser/Cargo.toml`,
+    );
+  }
+  server = createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://fixture.local").pathname;
+    hits.push(path);
+    const send = (body: string, type = "text/html") => {
+      res.writeHead(200, { "content-type": type });
+      res.end(body);
+    };
+    switch (path) {
+      case "/hydrated":
+        // Short script source (loop-built text) so the static shell itself
+        // stays LOW_CONFIDENCE; hydration produces the long article text.
+        return send(
+          pageWithScript(
+            `document.addEventListener("DOMContentLoaded",()=>{let t="";for(let i=0;i<30;i++)t+="Hydrated marker text injected by script at runtime. ";const a=document.createElement("article");a.textContent=t;document.querySelector("main").appendChild(a);});`,
+            "shell only",
+          ),
+        );
+      case "/static-low":
+        return send(LOW_STATIC);
+      case "/unicode":
+        return send(
+          pageWithScript(
+            `const a=document.createElement("article");a.textContent="日本語テキスト😀é ".repeat(60);document.querySelector("main").appendChild(a);`,
+            "shell",
+          ),
+        );
+      case "/bigdom":
+        return send(
+          pageWithScript(
+            `for(let i=0;i<30000;i++){const d=document.createElement("div");d.textContent="x"+i;document.body.appendChild(d);}`,
+            "shell",
+          ),
+        );
+      case "/hang":
+        return send(pageWithScript(`while(true){}`, "hanging"));
+      case "/redirect-away":
+        res.writeHead(302, { location: "http://fixture.invalid/escaped" });
+        res.end();
+        return;
+      default:
+        res.writeHead(404);
+        res.end();
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  port = (server.address() as { port: number }).port;
+
+  // Self-signed TLS fixture (SAN IP:127.0.0.1) for verification-preservation.
+  try {
+    tmp = mkdtempSync(join(tmpdir(), "edgereader-tls-"));
+    const key = join(tmp, "key.pem");
+    const cert = join(tmp, "cert.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+        "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+        "-addext", "subjectAltName=IP:127.0.0.1",
+      ],
+      { stdio: "ignore" },
+    );
+    tlsServer = createHttpsServer(
+      { key: readFileSync(key), cert: readFileSync(cert) },
+      (_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body>tls</body></html>");
+      },
+    );
+    await new Promise<void>((r) => tlsServer?.listen(0, "127.0.0.1", r));
+    tlsPort = (tlsServer.address() as { port: number }).port;
+  } catch {
+    tlsServer = null;
+  }
+});
+
+afterAll(async () => {
+  server.closeAllConnections?.();
+  await new Promise<void>((r) => server.close(() => r()));
+  if (tlsServer) {
+    tlsServer.closeAllConnections?.();
+    await new Promise<void>((r) => tlsServer?.close(() => r()));
+  }
+  if (tmp) rmSync(tmp, { recursive: true, force: true });
+});
+
+const gate = () => ({ binaryPath: BRIDGE, allowedHosts: ["127.0.0.1"] });
+const LIMITS = { timeoutMs: 15_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 };
+const local = (path: string) => `http://127.0.0.1:${port}${path}`;
+
+describe("real bridge: allowlist boundary", () => {
+  it("refuses non-allowlisted hosts without any fixture hit", async () => {
+    hits = [];
+    const out = await attemptBrowserRender("http://93.184.216.34/page", gate(), LIMITS);
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.code).toBe("POLICY_DENIED");
+    expect(hits).toHaveLength(0);
+  });
+
+  it("refuses non-http(s) schemes", async () => {
+    const out = await attemptBrowserRender("file:///etc/passwd", gate(), LIMITS);
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(["POLICY_DENIED", "INVALID_URL"]).toContain(out.code);
+  });
+});
+
+describe("real bridge: live DOM serialization", () => {
+  it("captures script-inserted hydrated content", async () => {
+    const out = await attemptBrowserRender(local("/hydrated"), gate(), LIMITS);
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.html).toContain("Hydrated marker text");
+      expect(out.finalUrl).toContain("/hydrated");
+    }
+  }, 30_000);
+
+  it("preserves unicode through serialization", async () => {
+    const out = await attemptBrowserRender(local("/unicode"), gate(), LIMITS);
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.html).toContain("日本語テキスト");
+  }, 30_000);
+
+  it("enforces the serialized-size ceiling as a structured error", async () => {
+    const out = await attemptBrowserRender(local("/bigdom"), gate(), {
+      ...LIMITS,
+      maxSerializedBytes: 64 * 1024,
+    });
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+  }, 60_000);
+
+  it("redirect escape to a non-allowlisted host yields no HTML", async () => {
+    const out = await attemptBrowserRender(local("/redirect-away"), gate(), LIMITS);
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(["POLICY_DENIED", "NAVIGATION_FAILED"]).toContain(out.code);
+  }, 30_000);
+
+  it("nonterminating script hits the deadline with a structured outcome", async () => {
+    const started = Date.now();
+    const out = await attemptBrowserRender(local("/hang"), gate(), { ...LIMITS, timeoutMs: 3_000 });
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(["TIMEOUT", "NAVIGATION_FAILED"]).toContain(out.code);
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
+
+  it(
+    "rejects self-signed TLS despite allowlisting (verification preserved)",
+    async ({ skip }) => {
+      if (!tlsServer) skip();
+      const out = await attemptBrowserRender(`https://127.0.0.1:${tlsPort}/`, gate(), LIMITS);
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.code).toBe("NAVIGATION_FAILED");
+    },
+    30_000,
+  );
+});
+
+describe("real bridge improves a static LOW_CONFIDENCE shell", () => {
+  it("low-confidence static shell is improved by real browser rendering", async () => {
+    // The static pipeline rates this shell LOW_CONFIDENCE; the real bridge
+    // renders the hydrated DOM, which the same shared processor rates high.
+    const { processDocument } = await import("../../src/core/document");
+    const staticClient = createNodeHttpTransport({ isAddressAllowed: (a) => a === "127.0.0.1" });
+    const res = await staticClient(local("/hydrated"), {
+      method: "GET",
+      headers: {},
+      signal: new AbortController().signal,
+    });
+    const raw = await new Response(res.body).text();
+    const before = processDocument(raw, local("/hydrated"), "utf-8", "2026-12-11T00:00:00.000Z", {
+      includeContentHtml: false,
+    });
+    const out = await attemptBrowserRender(local("/hydrated"), gate(), LIMITS);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    const after = processDocument(out.html, out.finalUrl, null, "2026-12-11T00:00:00.000Z", {
+      includeContentHtml: false,
+    });
+    expect(before.limitations.some((l) => l.code === "LOW_CONFIDENCE")).toBe(true);
+    expect(after.limitations.some((l) => l.code === "LOW_CONFIDENCE")).toBe(false);
+    expect(after.markdown).toContain("Hydrated marker text");
+  }, 60_000);
+});
