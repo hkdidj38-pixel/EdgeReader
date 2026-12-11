@@ -38,6 +38,7 @@ describe("EDR-006: honest EGRESS_MODE", () => {
       "canonical_url_validation",
       "dns_precheck",
       "redirect_revalidation",
+      "redirect_destination_robots_enforcement",
     ]);
     expect(body.ssrf.mitigations).not.toContain("egress_allowlist_if_configured");
     expect(body.ssrf.guarantee).toBe("none");

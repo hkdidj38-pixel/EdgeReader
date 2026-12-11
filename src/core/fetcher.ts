@@ -68,7 +68,27 @@ export type FetchErrorCode =
   | "UNSUPPORTED_CONTENT_TYPE"
   | "UPSTREAM_FAILURE"
   | "TIMEOUT"
-  | "RESOURCE_LIMIT_EXCEEDED";
+  | "RESOURCE_LIMIT_EXCEEDED"
+  | "ROBOTS_DISALLOWED"
+  | "ROBOTS_UNREACHABLE";
+
+/**
+ * Shared destination-policy verdict, evaluated by the fetcher AFTER
+ * canonicalization + SSRF classification and BEFORE any network request for
+ * that hop (initial destination and every redirect destination alike).
+ * Denials are structured FetchFailures; a throwing policy fails closed.
+ */
+export interface DestinationVerdict {
+  allowed: boolean;
+  code?: FetchErrorCode;
+  reason?: string;
+}
+
+export type DestinationPolicyFn = (
+  canonicalUrl: URL,
+  hop: number,
+  mode: FetchMode,
+) => Promise<DestinationVerdict>;
 
 export interface FetchSuccess {
   ok: true;
@@ -103,6 +123,12 @@ export interface FetchOptions {
   /** Single-pass body decoder; defaults to the Worker DecompressionStream decoder. */
   decodeBody?: BodyDecoder;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
+  /**
+   * Canonical destination policy (security/destination-policy). Invoked once per
+   * hop before the transport request; skipped in "robots" mode so robots.txt
+   * retrieval itself never recurses into policy evaluation.
+   */
+  destinationPolicy?: DestinationPolicyFn;
   /** Optional callback to validate redirect authority. Return false to reject cross-authority redirects. */
   onRedirect?: (currentUrl: string, location: string) => boolean;
 }
@@ -267,6 +293,24 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         }
       } else if (classifyAddress(url.hostname) === "blocked") {
         return fail("INVALID_INPUT", hop, "ssrf:blocked-literal");
+      }
+
+      // Shared destination policy gate: after canonicalization + SSRF, before
+      // this hop's network request. Robots-mode retrieval is exempt (it is the
+      // policy's own bounded fetch path and must not recurse).
+      if (mode !== "robots" && options.destinationPolicy) {
+        let verdict: DestinationVerdict;
+        try {
+          verdict = await options.destinationPolicy(url, hop, mode);
+        } catch {
+          return fail("INVALID_INPUT", hop, "policy-error");
+        }
+        if (!verdict.allowed) {
+          return fail(verdict.code ?? "INVALID_INPUT", hop, verdict.reason ?? "policy-denied");
+        }
+        if (controller.signal.aborted) {
+          return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
+        }
       }
 
       perHopTimer = setTimeout(() => {

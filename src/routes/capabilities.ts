@@ -48,7 +48,12 @@ export function capabilitiesRoute(env: Env) {
         guarantee: "none",
         // EDR-006: "egress_allowlist_if_configured" removed — no allowlist source exists
         // and core/fetcher.ts enforces none. Advertise only what is actually enforced.
-        mitigations: ["canonical_url_validation", "dns_precheck", "redirect_revalidation"],
+        mitigations: [
+          "canonical_url_validation",
+          "dns_precheck",
+          "redirect_revalidation",
+          "redirect_destination_robots_enforcement",
+        ],
         residual_risk:
           "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone",
       },

@@ -26,7 +26,7 @@ import {
   sha256Hex,
   verifyAuthorization,
 } from "../security/authorization";
-import { fetchRobots } from "../security/robots";
+import { createDestinationPolicy } from "../security/destination-policy";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
 import { getSnapshotRow, rowToSnapshot } from "../storage/snapshots";
 
@@ -170,18 +170,13 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
     throw new ApiError("INVALID_INPUT", "Resolved action target is invalid.");
   const target = canonical.url;
 
-  const robots = await fetchRobots(target.origin, {
-    config: { robotsPolicy: config.robotsPolicy },
-    path: `${target.pathname}${target.search}`,
+  // Shared destination policy (robots) evaluated by the fetcher before the
+  // initial request and every redirect destination — identical to REST /v1/act.
+  const fetched = await fetchPage(target.toString(), {
+    method,
+    body: requestBody ?? "",
+    destinationPolicy: createDestinationPolicy({ robotsPolicy: config.robotsPolicy }),
   });
-  if (!robots.allowed) {
-    throw new ApiError(
-      robots.status === "unreachable" ? "ROBOTS_UNREACHABLE" : "ROBOTS_DISALLOWED",
-      "robots.txt blocks the resolved target.",
-    );
-  }
-
-  const fetched = await fetchPage(target.toString(), { method, body: requestBody ?? "" });
   if (!fetched.ok) {
     const map: Record<string, ApiError["code"]> = {
       INVALID_INPUT: "INVALID_INPUT",
@@ -189,6 +184,8 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
       UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
       TIMEOUT: "TIMEOUT",
       RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
+      ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
+      ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
     };
     throw new ApiError(
       map[fetched.code] ?? "UPSTREAM_FAILURE",

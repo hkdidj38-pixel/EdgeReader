@@ -7,13 +7,14 @@
 
 import { type Config, type Env, loadConfig } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
-import { fetchRobots } from "../security/robots";
+import { createDestinationPolicy } from "../security/destination-policy";
 import type { SsrfDecision } from "../security/ssrf";
 import { insertSnapshot } from "../storage/snapshots";
 import type { Snapshot } from "../types/index";
+import type { BodyDecoder } from "./body-codec";
 import { type DocumentOutputs, processDocument } from "./document";
 import { ApiError, type ErrorCode } from "./errors";
-import { type FetchErrorCode, fetchPage } from "./fetcher";
+import { type FetchErrorCode, fetchPage, type TransportFn } from "./fetcher";
 import { canonicalize } from "./url-policy";
 
 // Compatibility re-exports: the runtime-independent document core now lives in
@@ -23,6 +24,8 @@ export { type DocumentOutputs, processDocument } from "./document";
 export interface PipelineDeps {
   fetchFn?: typeof fetch;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
+  transportFn?: TransportFn;
+  decodeBody?: BodyDecoder;
   now?: () => number;
 }
 
@@ -37,6 +40,8 @@ const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
   UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
   TIMEOUT: "TIMEOUT",
   RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
+  ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
+  ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
 };
 
 /** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
@@ -75,23 +80,6 @@ export async function persistSignedSnapshot(input: {
   return { snapshot, snapshotToken };
 }
 
-async function assertRobotsAllowed(url: URL, config: Config, deps: PipelineDeps): Promise<void> {
-  const origin = url.origin;
-  const path = `${url.pathname}${url.search}`;
-  const robots = await fetchRobots(origin, {
-    config: { robotsPolicy: config.robotsPolicy },
-    path,
-    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-    ...(deps.ssrfCheckFn ? { fetchOptions: { ssrfCheckFn: deps.ssrfCheckFn } } : {}),
-  });
-  if (!robots.allowed) {
-    if (robots.status === "unreachable") {
-      throw new ApiError("ROBOTS_UNREACHABLE", "robots.txt unavailable; failing closed.");
-    }
-    throw new ApiError("ROBOTS_DISALLOWED", "robots.txt disallows this path for EdgeReader.");
-  }
-}
-
 export async function openUrl(
   rawUrl: string,
   ownerHash: string,
@@ -105,11 +93,23 @@ export async function openUrl(
   }
   const url = canonical.url;
 
-  await assertRobotsAllowed(url, config, deps);
-
+  // Shared destination policy: the fetcher evaluates it before the initial
+  // request AND before every redirect destination (robots included), after
+  // canonicalization + SSRF classification. No separate pre-check here.
   const fetched = await fetchPage(url.toString(), {
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
+    ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+    ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    destinationPolicy: createDestinationPolicy(
+      { robotsPolicy: config.robotsPolicy },
+      {
+        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
+        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+      },
+    ),
   });
   if (!fetched.ok) {
     throw new ApiError(

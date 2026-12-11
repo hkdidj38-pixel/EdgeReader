@@ -12,7 +12,7 @@ import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
-import { fetchRobots } from "../security/robots";
+import { createDestinationPolicy } from "../security/destination-policy";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/snapshots";
 import type { ActionRef } from "../types/index";
@@ -114,24 +114,19 @@ export function actRoute(env: Env) {
       requestBody = new URLSearchParams(fields).toString();
     }
 
-    // Destination security: re-canonicalize + robots for the resolved target.
+    // Destination security: re-canonicalize here; the shared destination policy
+    // (robots) is evaluated by the fetcher before the initial request and every
+    // redirect destination. Same policy path as /v1/open and MCP edge_act.
     const canonical = canonicalize(targetUrl, config.allowSingleLabelHosts);
     if (canonical.error || !canonical.url) {
       throw new ApiError("INVALID_INPUT", "Resolved action target is invalid.");
     }
     const target = canonical.url;
-    const robots = await fetchRobots(target.origin, {
-      config: { robotsPolicy: config.robotsPolicy },
-      path: `${target.pathname}${target.search}`,
-    });
-    if (!robots.allowed) {
-      throw new ApiError(
-        robots.status === "unreachable" ? "ROBOTS_UNREACHABLE" : "ROBOTS_DISALLOWED",
-        "robots.txt blocks the resolved target.",
-      );
-    }
 
-    const fetchOptions: Parameters<typeof fetchPage>[1] = { method };
+    const fetchOptions: Parameters<typeof fetchPage>[1] = {
+      method,
+      destinationPolicy: createDestinationPolicy({ robotsPolicy: config.robotsPolicy }),
+    };
     if (requestBody !== undefined) fetchOptions.body = requestBody;
     const fetched = await fetchPage(target.toString(), fetchOptions);
     if (!fetched.ok) {
@@ -141,6 +136,8 @@ export function actRoute(env: Env) {
         UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
         TIMEOUT: "TIMEOUT",
         RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
+        ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
+        ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
       };
       throw new ApiError(
         map[fetched.code] ?? "UPSTREAM_FAILURE",

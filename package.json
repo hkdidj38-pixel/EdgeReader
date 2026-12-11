@@ -16,6 +16,7 @@
     "test:node": "node scripts/node-document-check.mjs",
     "typecheck:transport": "tsc -p apify/tsconfig.json",
     "test:transport": "node scripts/node-transport-check.mjs",
+    "test:policy": "node scripts/node-policy-check.mjs",
     "test": "vitest run",
     "test:security": "vitest run tests/security/",
     "test:coverage": "vitest run --config vitest.coverage.config.ts"

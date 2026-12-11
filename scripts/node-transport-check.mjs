@@ -151,10 +151,16 @@ async function readAll(stream) {
   return Buffer.concat(chunks);
 }
 
+// S3 note: the default transport now denies loopback via the shared classifier,
+// so fixtures inject an explicit loopback-only predicate. Production callers
+// must use the default transport (no predicate override).
+const fixtureTransport = createNodeHttpTransport({
+  isAddressAllowed: (address) => address === "127.0.0.1",
+});
 // Fixture dialer: canonical public-IP URL -> localhost fixture server (above).
 const dialLocal = (url, init) => {
   const u = new URL(url);
-  return nodeHttpTransport(localBase + u.pathname + u.search, init);
+  return fixtureTransport(localBase + u.pathname + u.search, init);
 };
 const nodeDecode = createNodeBodyDecoder();
 function fetchViaNode(path, limits = {}) {
@@ -180,7 +186,7 @@ try {
     ["brotli-raw", br, "/brotli"],
   ]) {
     const beforeHits = hits.get(path) ?? 0;
-    const res = await nodeHttpTransport(`${localBase}${path}`, directInit());
+    const res = await fixtureTransport(`${localBase}${path}`, directInit());
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8");
     assert.deepEqual(await readAll(res.body), Buffer.from(expected), name);
@@ -190,7 +196,7 @@ try {
 
   // Header filtering: credentials/custom headers never reach the wire.
   {
-    const res = await nodeHttpTransport(`${localBase}/identity`, {
+    const res = await fixtureTransport(`${localBase}/identity`, {
       method: "GET",
       headers: {
         "User-Agent": "EdgeReader/1.0 (+https://edgereader.example/operator)",
@@ -211,7 +217,7 @@ try {
   // 16 (direct). Redirect response returned as-is; transport does not follow.
   {
     const beforeHits = hits.get("/redirect") ?? 0;
-    const res = await nodeHttpTransport(`${localBase}/redirect`, directInit());
+    const res = await fixtureTransport(`${localBase}/redirect`, directInit());
     assert.equal(res.status, 302);
     assert.equal(res.headers.get("location"), "/identity");
     await readAll(res.body);
@@ -221,7 +227,7 @@ try {
 
   // 13. Stream cancellation tears down the socket.
   {
-    const res = await nodeHttpTransport(`${localBase}/hang`, directInit());
+    const res = await fixtureTransport(`${localBase}/hang`, directInit());
     const reader = res.body.getReader();
     const first = await reader.read();
     assert.equal(first.done, false);
@@ -233,7 +239,7 @@ try {
   // 14 (direct). AbortSignal propagation rejects and releases the socket.
   {
     const controller = new AbortController();
-    const pending = nodeHttpTransport(
+    const pending = fixtureTransport(
       `${localBase}/hang-headers`,
       directInit({ signal: controller.signal }),
     );
@@ -245,7 +251,10 @@ try {
 
   // 15 (direct). Socket timeout rejects and releases the socket.
   {
-    const timed = createNodeHttpTransport({ timeoutMs: 80 });
+    const timed = createNodeHttpTransport({
+      timeoutMs: 80,
+      isAddressAllowed: (address) => address === "127.0.0.1",
+    });
     await assert.rejects(
       timed(`${localBase}/hang-headers`, directInit()),
       (err) => err && (err.name === "TimeoutError" || err.code === "ECONNRESET"),
