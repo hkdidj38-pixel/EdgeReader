@@ -17,9 +17,9 @@
     },
     "mode": {
       "title": "Execution mode",
-      "description": "Only static extraction is available.",
+      "description": "static (default): shared static pipeline only. hybrid: static first, with server-gated browser fallback for low-confidence results (fixture hosts only; availability is server-controlled, not guaranteed by this field).",
       "type": "string",
-      "enum": ["static"],
+      "enum": ["static", "hybrid"],
       "default": "static"
     },
     "outputFields": {

@@ -59,7 +59,18 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix apify
       - run: npm --prefix apify run typecheck
-      - run: npm --prefix apify test
+      - name: Install Rust 1.96 toolchain and build providers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build golang-go libfontconfig1-dev libclang-dev clang
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build browser bridge (locked)
+        run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
+      - name: Actor tests (real bridge binary)
+        run: npm --prefix apify test
+        env:
+          EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
       - run: npm --prefix apify run build
 
   actor-image:
@@ -88,3 +99,24 @@ jobs:
           grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
           grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
           echo "container dataset written under 256m limit:" && cat ci-out/datasets/default/000000001.json
+      - name: Bridge binary present and allowlist-denying inside image
+        run: |
+          set -euo pipefail
+          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-static:test)"
+          echo "$out"
+          grep -q 'POLICY_DENIED' <<<"$out"
+      - name: Hybrid-mode container run under 512 MiB (static denial, no browser attempt)
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out2
+          chmod 777 ci-out2
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"],"mode":"hybrid"}' > ci-INPUT2.json
+          docker run --rm --memory=512m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
+            -v "$PWD/ci-INPUT2.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out2:/app/storage" \
+            edgereader-static:test
+          grep -q '"code": "INVALID_INPUT"' ci-out2/datasets/default/000000001.json
+          grep -q '"fallbackAttempted": false' ci-out2/datasets/default/000000001.json
+          echo "512m hybrid-denial dataset:" && cat ci-out2/datasets/default/000000001.json

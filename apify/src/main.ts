@@ -8,12 +8,9 @@
 
 import { pathToFileURL } from "node:url";
 import { Actor } from "apify";
-import {
-  ActorInputError,
-  createDefaultRouterDeps,
-  runStaticBatch,
-  validateActorInput,
-} from "./router";
+import { browserGateFromEnv } from "./browser-adapter";
+import { runHybridBatch } from "./hybrid-router";
+import { ActorInputError, createDefaultRouterDeps, validateActorInput } from "./router";
 
 function sanitizedMessage(err: unknown): string {
   if (err instanceof ActorInputError) return err.message;
@@ -37,9 +34,14 @@ export async function main(): Promise<void> {
     }
     const input = validateActorInput(rawInput ?? {});
     const dataset = await Actor.openDataset();
-    const { processed } = await runStaticBatch(input, createDefaultRouterDeps(), async (item) => {
-      await dataset.pushData(item);
-    });
+    const gate = input.mode === "hybrid" ? browserGateFromEnv() : null;
+    const { processed } = await runHybridBatch(
+      input,
+      { ...createDefaultRouterDeps(), browserGate: gate },
+      async (item) => {
+        await dataset.pushData(item);
+      },
+    );
     console.log(JSON.stringify({ event: "actor-batch-complete", processed }));
   } catch (err) {
     console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));

@@ -1,0 +1,21 @@
+[package]
+name = "edgereader-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+description = "Bounded one-shot OxiBrowser bridge for the EdgeReader static Actor (fixture-gated; see ../src/browser-adapter.ts)"
+
+[[bin]]
+name = "edgereader-browser"
+path = "src/main.rs"
+
+[dependencies]
+oxibrowser-core = { git = "https://github.com/project-oxi/oxibrowser", rev = "b6a591efb3f66eff0343dcb7bc460d0206a05388" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.release]
+opt-level = 3

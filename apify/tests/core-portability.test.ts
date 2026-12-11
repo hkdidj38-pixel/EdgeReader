@@ -156,6 +156,6 @@ describe("input validation", () => {
     expect(schema.additionalProperties).toBe(false);
     expect(schema.properties.urls.maxItems).toBe(100);
     expect(schema.properties.urls.minItems).toBe(1);
-    expect(schema.properties.mode.enum).toEqual(["static"]);
+    expect(schema.properties.mode.enum).toEqual(["static", "hybrid"]);
   });
 });

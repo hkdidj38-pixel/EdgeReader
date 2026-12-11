@@ -4,6 +4,18 @@
 # production dependencies only at runtime, non-root user, no browser/Rust/
 # Wrangler/Cloudflare bindings in the final image.
 
+# Rust bridge builder: pinned OxiBrowser rev via Cargo.lock (git dependency).
+# Build-only toolchain; nothing from this stage reaches the runtime except
+# the release binary and the upstream license notice.
+FROM rust:1.96-slim AS rust-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc g++ make cmake ninja-build golang-go perl pkg-config \
+      libfontconfig1-dev libclang-dev clang python3 git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY apify/browser ./browser
+RUN cargo build --release --locked --manifest-path browser/Cargo.toml
+
 FROM node:24-alpine AS builder
 WORKDIR /repo
 # Root lockfile first: shared src/ resolves canonical deps (cheerio, hono
@@ -23,6 +35,8 @@ WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
 COPY --from=builder /repo/apify/dist ./dist
+COPY --from=rust-builder /build/browser/target/release/edgereader-browser /usr/local/bin/edgereader-browser
+COPY apify/browser/UPSTREAM-LICENSE ./licenses/oxibrowser-LICENSE
 COPY apify/.actor ./.actor
 RUN mkdir -p /app/storage && chown -R node:node /app
 USER node
@@ -34,5 +48,6 @@ USER node
 ENV NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4 \
     MALLOC_ARENA_MAX=2 \
+    EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
     APIFY_LOCAL_STORAGE_DIR=/app/storage
 CMD ["node", "dist/main.js"]
