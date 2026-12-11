@@ -246,6 +246,10 @@ struct ProxyPolicy {
     allowed_hosts: Vec<String>,
     pinned: bool,
     max_response_bytes: usize,
+    /// Destination ports the proxy will dial. Production construction sets
+    /// this to [80, 443] (never request-controlled); fixtures may list their
+    /// ephemeral listener port explicitly (F7).
+    allowed_ports: Vec<u16>,
 }
 
 /// Resolve once, classify every address (pinned tier), dial the first validated.
@@ -258,6 +262,16 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
         .allowed_hosts
         .iter()
         .any(|h| h.trim().to_ascii_lowercase() == lower);
+    // Port gate (F7): for non-allowlisted hosts (the pinned tier that can
+    // reach arbitrary public IPs) both CONNECT tunnels and plain-http
+    // proxying dial only allowlisted ports ([80, 443] in production).
+    // Previously any port on a public IP was dialable (CONNECT host:22).
+    // Operator-allowlisted fixture hosts are exempt: fixture servers bind
+    // ephemeral ports and the allowlist itself is operator-controlled env
+    // (gate defaults off; see browser-adapter.ts).
+    if !fixture_tier && !policy.allowed_ports.contains(&port) {
+        return None;
+    }
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
     } else {
@@ -718,6 +732,11 @@ async fn run(req: Request) -> String {
             .collect(),
         pinned,
         max_response_bytes: req.max_response_bytes,
+        // Production port policy (F7): web ports only for pinned-tier
+        // destinations, fixed here — never derived from the request.
+        // Operator-allowlisted fixture hosts are exempt inside
+        // resolve_and_pin (ephemeral fixture listeners).
+        allowed_ports: vec![80, 443],
     })
     .await;
     let Some(proxy_port) = proxy_port else {
@@ -1038,6 +1057,7 @@ mod tests {
             allowed_hosts: vec![],
             pinned: true,
             max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![origin_port],
         };
         let port = start_proxy(policy).await.unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1077,6 +1097,7 @@ mod tests {
             allowed_hosts: vec!["127.0.0.1".to_string()],
             pinned: false,
             max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![origin_port],
         };
         let port = start_proxy(policy).await.unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1105,6 +1126,103 @@ mod tests {
             .unwrap();
         assert_eq!(&echo, b"PING");
         server_task.abort();
+    }
+
+    // F7 (isolated): the port gate itself refuses non-allowlisted ports for
+    // pinned-tier (public) destinations before any dialing; 443 passes the
+    // gate and classification then admits the public address.
+    #[tokio::test]
+    async fn port_gate_refuses_non_web_ports_for_pinned_hosts() {
+        let policy = ProxyPolicy {
+            allowed_hosts: vec![],
+            pinned: true,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![80, 443],
+        };
+        assert!(resolve_and_pin("93.184.216.34", 22, &policy).await.is_none());
+        assert!(resolve_and_pin("93.184.216.34", 8443, &policy).await.is_none());
+        assert_eq!(
+            resolve_and_pin("93.184.216.34", 443, &policy).await,
+            Some("93.184.216.34:443".parse().unwrap())
+        );
+        // Operator-allowlisted fixture hosts keep any-port access (ephemeral
+        // fixture listeners); this is the tier the TS fixture suite uses.
+        let fixture = ProxyPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            pinned: false,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![443],
+        };
+        assert!(resolve_and_pin("127.0.0.1", 54321, &fixture).await.is_some());
+    }
+
+    // F7: the proxy must refuse to dial non-allowlisted ports (production:
+    // [80, 443]) in the pinned tier — for CONNECT tunnels and plain-http
+    // requests alike — and must never contact the origin.
+    #[tokio::test]
+    async fn proxy_denies_non_allowlisted_ports_without_dialing() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits_clone = hits.clone();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                match origin.accept().await {
+                    Ok(_) => hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    Err(_) => break,
+                };
+            }
+        });
+        let policy = ProxyPolicy {
+            allowed_hosts: vec![],
+            pinned: true,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![443],
+        };
+        let port = start_proxy(policy).await.unwrap();
+
+        // CONNECT to the ephemeral origin port: denied (port gate).
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    origin_port, origin_port
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+        assert!(text.contains("403"), "expected 403 for CONNECT port, got: {text}");
+
+        // Plain-http GET via the proxy to the same non-allowlisted port: denied.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    origin_port, origin_port
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+        assert!(text.contains("403"), "expected 403 for http port, got: {text}");
+
+        origin_task.abort();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

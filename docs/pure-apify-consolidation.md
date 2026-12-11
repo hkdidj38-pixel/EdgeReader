@@ -213,7 +213,22 @@ as originally written. Each is fixed on `fix/apify-server-audit-2026-12-11`
   dropped first, the revert unit changes and may conflict. Reverting code
   also does not erase `snapshot_<id>` records already written to the named
   KV store (they remain inert and fail closed after their TTLs) nor a
-  deployed Actor revision. (b) §1's baseline omitted parallel candidate #23
+  deployed Actor revision.
+- **F7/F8 (browser/release):** the in-bridge proxy previously dialed ANY
+  port on public IPs via CONNECT. It now enforces `allowed_ports` ([80, 443]
+  in production construction, never request-derived) for pinned-tier
+  destinations in both CONNECT and plain-http paths; operator-allowlisted
+  fixture hosts remain any-port (ephemeral fixture listeners — the allowlist
+  is operator env, gate default-off). HTTPS tunnel contents remain
+  cryptographically opaque: methods/cookies/headers/robots inside CONNECT
+  tunnels are NOT policy-enforced and no doc claims otherwise
+  (`docs/engineering/EVIDENCE.md`, `BOUNDARIES.md`). Arbitrary-URL browser
+  execution remains NO-GO. The Dockerfile's last (default) stage is now
+  `runtime-static`; the browser `runtime` stage is explicit opt-in via
+  `--target runtime`, and CI asserts the default build contains no browser
+  binary. Vendored OxiBrowser code remains as-is (no broader redesign);
+  its review limitation is unchanged.
+- **F14 (continued):** §1's baseline omitted parallel candidate #23
   (`integration/static-release-candidate-v0.1` @ 01a82c1), which duplicates
   the S1–S4.1 components of this stack: **#23 and the #14–#22+#24 stack must
   not both be merged**; the owner picks one integration line (see the audit
