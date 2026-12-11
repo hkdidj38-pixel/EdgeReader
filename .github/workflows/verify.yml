@@ -1,0 +1,67 @@
+name: Verify
+
+# Independent verification lanes: Worker, document core, Node transport/policy,
+# static Apify Actor. No deployment, publication, or remote migrations anywhere.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: Worker (Cloudflare)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:security
+      - run: npm run dry-run
+
+  core-and-transport-node:
+    name: Document core + Node transport/policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run typecheck:node
+      - run: npm run typecheck:transport
+      - run: npm run test:node
+      - run: npm run test:transport
+      - run: npm run test:policy
+
+  actor:
+    name: Static Apify Actor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apify/package-lock.json
+      - run: npm ci --prefix apify
+      - run: npm --prefix apify run typecheck
+      - run: npm --prefix apify test
+      - run: npm --prefix apify run build
+
+  actor-image:
+    name: Actor container build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f apify/Dockerfile .

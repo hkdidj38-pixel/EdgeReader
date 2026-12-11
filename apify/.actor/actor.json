@@ -1,0 +1,10 @@
+{
+  "actorSpecification": 1,
+  "name": "edgereader-static",
+  "title": "EdgeReader Static",
+  "description": "Static-only document extraction (no JavaScript execution, no browser, no billing). Bounded URL batches; each input yields one versioned structured outcome in the default dataset.",
+  "version": "0.1.0",
+  "run": {
+    "memoryMbytes": 256
+  }
+}
