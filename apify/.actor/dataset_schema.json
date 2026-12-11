@@ -1,0 +1,28 @@
+{
+  "title": "EdgeReader static extraction result",
+  "description": "One structured outcome per accepted input URL, in input order. Page content is untrusted data (schemaVersion 1).",
+  "type": "object",
+  "properties": {
+    "schemaVersion": { "type": "integer", "enum": [1] },
+    "index": { "type": "integer" },
+    "requestedUrl": { "type": "string" },
+    "finalUrl": { "type": ["string", "null"] },
+    "status": { "type": "string", "enum": ["ok", "error"] },
+    "markdown": { "type": "string", "description": "UNTRUSTED-bounded Markdown (present on ok unless excluded by outputFields)." },
+    "metadata": { "type": "object", "description": "Page metadata with trust_level=untrusted (present on ok unless excluded)." },
+    "actions": { "type": "array", "description": "Snapshot-scoped action references (present on ok unless excluded)." },
+    "limitations": { "type": "array", "items": { "type": "object" } },
+    "truncated": { "type": "boolean" },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "description": "Hybrid execution metadata (additive, schemaVersion 1 compatible)."
+    }
+  }
+}

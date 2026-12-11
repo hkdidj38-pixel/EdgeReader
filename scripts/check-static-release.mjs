@@ -1,0 +1,49 @@
+// Static release configuration check (S6-A): validates the Apify Actor
+// packaging contract for the static release candidate. Pure file checks —
+// no network, no credentials. Exit 1 with a message per failed assertion.
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const failures = [];
+const check = (name, ok) => {
+  if (!ok) failures.push(name);
+};
+
+const readJson = (rel) => JSON.parse(readFileSync(root + rel, "utf8"));
+
+const actor = readJson("apify/.actor/actor.json");
+check("actorSpecification is 1", actor.actorSpecification === 1);
+check("actor name", actor.name === "edgereader-static");
+check("actor version shape", /^\d+\.\d+$/.test(actor.version ?? ""));
+check("memory locked at 256 MiB", actor.defaultMemoryMbytes === 256 && actor.minMemoryMbytes === 256 && actor.maxMemoryMbytes === 256);
+check("dockerContextDir is repo root (..)", actor.dockerContextDir === "..");
+check("dockerfile points at apify/Dockerfile", actor.dockerfile === "../Dockerfile");
+check("dataset schema linked", actor.storages?.dataset === "./dataset_schema.json");
+check("no gate env forced on", actor.environmentVariables?.EDGEREADER_BROWSER_ENABLED === undefined);
+
+const input = readJson("apify/.actor/input_schema.json");
+check("input additionalProperties false", input.additionalProperties === false);
+check("input urls bounded 1..100", input.properties?.urls?.minItems === 1 && input.properties?.urls?.maxItems === 100);
+check("input mode enum static+hybrid", JSON.stringify(input.properties?.mode?.enum) === JSON.stringify(["static", "hybrid"]));
+
+const dataset = readJson("apify/.actor/dataset_schema.json");
+for (const field of ["schemaVersion", "index", "requestedUrl", "finalUrl", "status", "markdown", "metadata", "actions", "limitations", "truncated", "error"]) {
+  check(`dataset schema has ${field}`, field in (dataset.properties ?? {}));
+}
+
+const dockerfile = readFileSync(root + "apify/Dockerfile", "utf8");
+check("Dockerfile has runtime-static stage", /^FROM .* AS runtime-static$/m.test(dockerfile));
+const staticStage = dockerfile.split(/FROM .* AS runtime-static/)[1]?.split(/\nFROM /)[0] ?? "";
+check("static stage does not copy browser binary", !/edgereader-browser/.test(staticStage));
+check("static stage does not install fontconfig", !/fontconfig/.test(staticStage));
+check("full runtime stage installs bridge binary", /COPY --from=rust-builder .*edgereader-browser/.test(dockerfile));
+check("ACTOR.md exists", existsSync(root + "apify/ACTOR.md"));
+check("release contract doc exists", existsSync(root + "docs/release/STATIC-ACTOR.md"));
+
+if (failures.length > 0) {
+  console.error(`static release check FAILED (${failures.length}):`);
+  for (const f of failures) console.error(`- ${f}`);
+  process.exit(1);
+}
+console.log("static release check: ok");
