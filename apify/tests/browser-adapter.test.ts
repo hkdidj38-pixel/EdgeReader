@@ -85,6 +85,35 @@ describe("attemptBrowserRender", () => {
     if (!out.ok) expect(out.code).toBe("POLICY_DENIED");
   });
 
+  it("pinned gate with empty allowlist still spawns (proxy classifier governs)", async () => {
+    const bin = fakeBinary("pinned.mjs", `
+      let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
+        const req=JSON.parse(d);
+        console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>pinned:"+String(req.enforcePinned)+"</html>",elements:1}));
+      });`);
+    const out = await attemptBrowserRender(
+      "http://93.184.216.34/x",
+      { binaryPath: bin, allowedHosts: [], pinned: true },
+      LIMITS,
+    );
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.html).toContain("pinned:true");
+  });
+
+  it("browserGateFromEnv parses pinned flag", () => {
+    const gate = browserGateFromEnv({
+      EDGEREADER_BROWSER_ENABLED: "1",
+      EDGEREADER_BROWSER_BINARY: "/bin/true",
+      EDGEREADER_BROWSER_PINNED: "1",
+    });
+    expect(gate?.pinned).toBe(true);
+    const unpinned = browserGateFromEnv({
+      EDGEREADER_BROWSER_ENABLED: "1",
+      EDGEREADER_BROWSER_BINARY: "/bin/true",
+    });
+    expect(unpinned?.pinned).toBeUndefined();
+  });
+
   it("maps bridge errors to sanitized fixed messages", async () => {
     const bin = fakeBinary("err.mjs", `
       process.stdin.resume(); process.stdin.on("end",()=>{

@@ -58,7 +58,7 @@ export async function processUrlHybrid(
 
   if (mode !== "hybrid") return withExecution(staticItem);
   const gate = deps.browserGate ?? null;
-  if (!gate || gate.allowedHosts.length === 0) {
+  if (!gate || (!gate.pinned && gate.allowedHosts.length === 0)) {
     execution.fallbackError = "BROWSER_DISABLED";
     return withExecution(staticItem);
   }

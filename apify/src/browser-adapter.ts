@@ -19,6 +19,13 @@ import { spawn } from "node:child_process";
 export interface BrowserGateConfig {
   binaryPath: string;
   allowedHosts: string[];
+  /**
+   * Pinned-enforcement mode (server env EDGEREADER_BROWSER_PINNED=1): the
+   * bridge proxy resolves once, classifies every address with the shared
+   * classifier table, and dials validated IPs for non-allowlisted hosts.
+   * Fixture tier (default) bypasses classification for allowlisted hosts.
+   */
+  pinned?: boolean;
 }
 
 export interface BrowserRenderLimits {
@@ -62,7 +69,11 @@ export function browserGateFromEnv(
     .split(",")
     .map((h) => h.trim().toLowerCase())
     .filter((h) => h !== "");
-  return { binaryPath, allowedHosts };
+  return {
+    binaryPath,
+    allowedHosts,
+    ...(env.EDGEREADER_BROWSER_PINNED === "1" ? { pinned: true } : {}),
+  };
 }
 
 interface BridgeOk {
@@ -81,7 +92,7 @@ export async function attemptBrowserRender(
   limits: BrowserRenderLimits,
   signal?: AbortSignal,
 ): Promise<BrowserRenderOutcome> {
-  if (gate.allowedHosts.length === 0) return fail("POLICY_DENIED");
+  if (!gate.pinned && gate.allowedHosts.length === 0) return fail("POLICY_DENIED");
   // Cheap pre-check mirroring the bridge's own (defense in depth, not the boundary).
   let host = "";
   try {
@@ -89,7 +100,7 @@ export async function attemptBrowserRender(
   } catch {
     return fail("INVALID_URL");
   }
-  if (!gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
+  if (!gate.pinned && !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
 
   const request = {
     version: 1,
@@ -100,6 +111,7 @@ export async function attemptBrowserRender(
     maxDomNodes: 20_000,
     maxDepth: 512,
     allowedHosts: gate.allowedHosts,
+    enforcePinned: gate.pinned === true,
   };
   // JSON overhead over the serialized HTML is bounded by fixed fields.
   const stdoutCap = limits.maxSerializedBytes + 256 * 1024;
