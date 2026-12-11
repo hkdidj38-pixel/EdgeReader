@@ -225,16 +225,15 @@ describe("real bridge: proxy enforcement (pinned tier)", () => {
     expect(postHits).toBe(0);
   }, 30_000);
 
-  it("KNOWN RESIDUAL: WebSocket bypasses proxy (native dial reaches fixture ws server)", async () => {
-    // S5.1 audit finding: boa resolves its intrinsic WebSocket constructor;
-    // the init-script stub does not reliably block the native tungstenite
-    // dial. This test pins the CURRENT (unsafe-for-arbitrary-URL) behavior so
-    // a future upstream fix that blocks it fails loudly here and docs update.
+  it("WebSocket is natively disabled (vendored patch): zero TCP connections, constructor unavailable", async () => {
+    // S5.2: bridge sets disable_websocket (vendored oxibrowser-core patch):
+    // no constructor registration and no bridge thread exist, so page JS
+    // cannot dial. Acceptance = zero connections at the fixture ws server.
     wsConnections = 0;
     const out = await attemptBrowserRender(local("/ws-page"), gate(), LIMITS);
     expect(out.ok).toBe(true);
-    if (out.ok) expect(out.html).toMatch(/ws-created|ws-threw/);
-    expect(wsConnections).toBeGreaterThanOrEqual(1);
+    if (out.ok) expect(out.html).toContain("ws-threw");
+    expect(wsConnections).toBe(0);
   }, 30_000);
 });
 

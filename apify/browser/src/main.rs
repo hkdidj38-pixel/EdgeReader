@@ -21,14 +21,14 @@
 //! requests all traverse this proxy per hop. Fixture hosts (server-supplied
 //! allowlist, loopback in tests) bypass the classifier tier by explicit
 //! operator configuration; all other hosts get classifier+pinned dialing.
-//! Known residual paths NOT covered by the proxy: JS WebSocket (upstream
-//! dials via tungstenite directly; an init-script stub is attempted but boa
-//! resolves its intrinsic constructor, so the stub is NOT a reliable block —
-//! verified by probe + security test), cookies inside TLS tunnels (fresh
-//! per-attempt jar), and any future upstream path that bypasses the HTTP
-//! client. Arbitrary-URL browser execution therefore remains **disabled by
-//! default and NO-GO** until those residuals are closed; fixture mode is
-//! for controlled hosts.
+//! JS WebSocket is disabled natively via the vendored S5.2 patch
+//! (vendor/oxibrowser-core: `disable_websocket` skips constructor
+//! registration and the bridge thread — no JS-level stub is relied upon).
+//! Remaining residuals: cookies inside TLS tunnels (fresh per-attempt jar;
+//! credential headers are stripped on plain-http proxy forwards), and any
+//! future upstream path that bypasses the HTTP client. Arbitrary-URL browser
+//! execution therefore remains **disabled by default and NO-GO**
+//! until those residuals are closed; fixture mode is for controlled hosts.
 //! No shell, no inherited secrets (adapter spawns a minimal env), no external
 //! listener (loopback proxy only), no daemon: one request, then exit.
 
@@ -702,8 +702,6 @@ fn map_core_error(err: &CoreError) -> &'static str {
     }
 }
 
-const WS_STUB_SCRIPT: &str = "try{Object.defineProperty(window,\"WebSocket\",{configurable:true,value:class{constructor(){throw new TypeError(\"WebSocket blocked by policy\");}}});}catch(e){}";
-
 async fn run(req: Request) -> String {
     let parsed = match validate_request(&req) {
         Ok(u) => u,
@@ -731,6 +729,8 @@ async fn run(req: Request) -> String {
     // Pinned tier: upstream precheck stays on as a second layer behind the
     // proxy's resolve-once/classify/dial-IP enforcement.
     let config = BrowserConfig {
+        // S5.2 vendored patch: no WebSocket constructor, no bridge thread.
+        disable_websocket: true,
         enable_ssrf_filter: pinned,
         accept_invalid_certs: false,
         proxy: Some(format!("http://127.0.0.1:{}", proxy_port)),
@@ -759,10 +759,6 @@ async fn run(req: Request) -> String {
             .map_err(|_| "NAVIGATION_FAILED")?;
         let result: Result<String, &'static str> = async {
             let mut guard = session.write().await;
-            // JS WebSocket dials bypass the HTTP proxy upstream (tungstenite).
-            // Attempt an in-page stub; boa may resolve its intrinsic
-            // constructor instead (probed) — documented residual, not a boundary.
-            guard.add_init_script(WS_STUB_SCRIPT.to_string());
             guard
                 .navigate(parsed.as_str())
                 .await
@@ -1109,6 +1105,36 @@ mod tests {
             .unwrap();
         assert_eq!(&echo, b"PING");
         server_task.abort();
+    }
+
+    #[test]
+    fn classifier_matches_shared_vectors() {
+        // Canonical matrix shared with the TypeScript classifier
+        // (docs/security/ip-classification-vectors.json; S5.2 drift guard).
+        #[derive(serde::Deserialize)]
+        struct VectorFile {
+            cases: Vec<VectorCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct VectorCase {
+            ip: String,
+            blocked: bool,
+        }
+        let raw = include_str!("../../../docs/security/ip-classification-vectors.json");
+        let parsed: VectorFile = serde_json::from_str(raw).expect("vectors JSON parses");
+        assert!(parsed.cases.len() > 80, "vector matrix too small");
+        for case in &parsed.cases {
+            let addr: IpAddr = case
+                .ip
+                .parse()
+                .unwrap_or_else(|_| panic!("bad vector ip {}", case.ip));
+            assert_eq!(
+                is_blocked_ip(addr),
+                case.blocked,
+                "classification mismatch for {}",
+                case.ip
+            );
+        }
     }
 
     #[test]

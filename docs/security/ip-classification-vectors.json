@@ -1,0 +1,437 @@
+{
+  "description": "Canonical IP classification conformance vectors (S5.2). Source of truth for expected blocked/public semantics mirrored by src/core/url-policy.ts (classifyAddress) and apify/browser/src/main.rs (is_blocked_ip). Regenerate by editing ranges in BOTH implementations and this file together; CI runs both conformance tests.",
+  "cases": [
+    {
+      "ip": "0.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "0.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "1.0.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "10.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "10.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "9.255.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "11.0.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "100.64.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "100.127.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "100.63.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "100.128.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "127.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "127.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "126.255.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "128.0.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "169.254.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "169.254.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "169.253.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "169.255.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "172.16.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "172.31.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "172.15.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "172.32.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "192.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "192.0.0.255",
+      "blocked": true
+    },
+    {
+      "ip": "191.255.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "192.0.1.0",
+      "blocked": false
+    },
+    {
+      "ip": "192.0.2.0",
+      "blocked": true
+    },
+    {
+      "ip": "192.0.2.255",
+      "blocked": true
+    },
+    {
+      "ip": "192.0.1.255",
+      "blocked": false
+    },
+    {
+      "ip": "192.0.3.0",
+      "blocked": false
+    },
+    {
+      "ip": "192.168.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "192.168.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "192.167.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "192.169.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "198.18.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "198.19.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "198.17.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "198.20.0.0",
+      "blocked": false
+    },
+    {
+      "ip": "198.51.100.0",
+      "blocked": true
+    },
+    {
+      "ip": "198.51.100.255",
+      "blocked": true
+    },
+    {
+      "ip": "198.51.99.255",
+      "blocked": false
+    },
+    {
+      "ip": "198.51.101.0",
+      "blocked": false
+    },
+    {
+      "ip": "203.0.113.0",
+      "blocked": true
+    },
+    {
+      "ip": "203.0.113.255",
+      "blocked": true
+    },
+    {
+      "ip": "203.0.112.255",
+      "blocked": false
+    },
+    {
+      "ip": "203.0.114.0",
+      "blocked": false
+    },
+    {
+      "ip": "224.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "239.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "223.255.255.255",
+      "blocked": false
+    },
+    {
+      "ip": "240.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "255.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "255.255.255.254",
+      "blocked": true
+    },
+    {
+      "ip": "::1",
+      "blocked": true
+    },
+    {
+      "ip": "0.0.0.2",
+      "blocked": true
+    },
+    {
+      "ip": "::",
+      "blocked": true
+    },
+    {
+      "ip": "0.0.0.1",
+      "blocked": true
+    },
+    {
+      "ip": "::ffff:0.0.0.0",
+      "blocked": true
+    },
+    {
+      "ip": "::ffff:255.255.255.255",
+      "blocked": true
+    },
+    {
+      "ip": "::fffe:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "::1:0:0:0",
+      "blocked": false
+    },
+    {
+      "ip": "100::",
+      "blocked": true
+    },
+    {
+      "ip": "100::ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "100:0:0:1::",
+      "blocked": false
+    },
+    {
+      "ip": "2001::",
+      "blocked": true
+    },
+    {
+      "ip": "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "2001:1::",
+      "blocked": false
+    },
+    {
+      "ip": "2001:2::",
+      "blocked": true
+    },
+    {
+      "ip": "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "2001:1:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "2001:2:1::",
+      "blocked": false
+    },
+    {
+      "ip": "2001:db8::",
+      "blocked": true
+    },
+    {
+      "ip": "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "2001:db9::",
+      "blocked": false
+    },
+    {
+      "ip": "2002::",
+      "blocked": true
+    },
+    {
+      "ip": "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "2003::",
+      "blocked": false
+    },
+    {
+      "ip": "fc00::",
+      "blocked": true
+    },
+    {
+      "ip": "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "fe00::",
+      "blocked": false
+    },
+    {
+      "ip": "fe80::",
+      "blocked": true
+    },
+    {
+      "ip": "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "fec0::",
+      "blocked": false
+    },
+    {
+      "ip": "ff00::",
+      "blocked": true
+    },
+    {
+      "ip": "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "64:ff9b::",
+      "blocked": true
+    },
+    {
+      "ip": "64:ff9b::ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "64:ff9b::1:0:0",
+      "blocked": false
+    },
+    {
+      "ip": "64:ff9b:1::",
+      "blocked": true
+    },
+    {
+      "ip": "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+      "blocked": true
+    },
+    {
+      "ip": "64:ff9b:0:ffff:ffff:ffff:ffff:ffff",
+      "blocked": false
+    },
+    {
+      "ip": "64:ff9b:2::",
+      "blocked": false
+    },
+    {
+      "ip": "8.8.8.8",
+      "blocked": false
+    },
+    {
+      "ip": "93.184.216.34",
+      "blocked": false
+    },
+    {
+      "ip": "1.1.1.1",
+      "blocked": false
+    },
+    {
+      "ip": "172.32.0.1",
+      "blocked": false
+    },
+    {
+      "ip": "192.169.0.1",
+      "blocked": false
+    },
+    {
+      "ip": "2001:4860:4860::8888",
+      "blocked": false
+    },
+    {
+      "ip": "2606:4700:4700::1111",
+      "blocked": false
+    },
+    {
+      "ip": "2001:4860:4860::8844",
+      "blocked": false
+    }
+  ]
+}

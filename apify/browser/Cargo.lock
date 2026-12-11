@@ -2966,7 +2966,6 @@ dependencies = [
 [[package]]
 name = "oxibrowser-core"
 version = "0.28.0"
-source = "git+https://github.com/project-oxi/oxibrowser?rev=b6a591efb3f66eff0343dcb7bc460d0206a05388#b6a591efb3f66eff0343dcb7bc460d0206a05388"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3008,7 +3007,6 @@ dependencies = [
 [[package]]
 name = "oxibrowser-render"
 version = "0.28.0"
-source = "git+https://github.com/project-oxi/oxibrowser?rev=b6a591efb3f66eff0343dcb7bc460d0206a05388#b6a591efb3f66eff0343dcb7bc460d0206a05388"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
