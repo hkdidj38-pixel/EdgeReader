@@ -1,6 +1,14 @@
 /**
  * Responsibility: Env parsing: limits, egress_mode, robots_policy, post_forms. Deployment config only; no per-request overrides.
+ * Also carries the runtime-neutral storage/transport wiring: the Worker sets
+ * `DB` (D1); the Apify Node.js runtime sets `STORE` plus an injected pinned
+ * transport/decoder and the 1 MiB fetch profile instead. Never request-derived.
  */
+
+import type { BodyDecoder } from "./core/body-codec";
+import type { FetchLimits, TransportFn } from "./core/fetcher";
+import { createD1SnapshotStore } from "./storage/snapshots";
+import type { D1DatabaseLike, SnapshotStore } from "./storage/store";
 
 export type PostFormsMode = "disabled" | "authorized_only";
 export type RobotsPolicy = "fail_closed" | "fail_open_on_unreachable";
@@ -14,9 +22,13 @@ export interface Config {
   snapshotTtlSeconds: number;
 }
 
-/** Worker bindings + vars (wrangler.toml [vars] + secrets + D1). */
+/** Deployment vars + runtime wiring. Worker: DB binding. Node.js: STORE + transportFn/decodeBody/fetchLimits. */
 export interface Env {
-  DB: D1Database;
+  DB?: D1DatabaseLike;
+  STORE?: SnapshotStore;
+  transportFn?: TransportFn;
+  decodeBody?: BodyDecoder;
+  fetchLimits?: Partial<FetchLimits>;
   API_KEYS_HASHED: string;
   SERVER_SECRET: string;
   POST_FORMS: string;
@@ -24,6 +36,13 @@ export interface Env {
   EGRESS_MODE: string;
   ALLOW_SINGLE_LABEL_HOSTS: string;
   SNAPSHOT_TTL_SECONDS: string;
+}
+
+/** Resolve the snapshot store: explicit Node.js STORE wins; otherwise wrap the Worker D1 binding. */
+export function resolveSnapshotStore(env: Env): SnapshotStore {
+  if (env.STORE) return env.STORE;
+  if (env.DB) return createD1SnapshotStore(env.DB);
+  throw new Error("Missing snapshot store: set STORE (Node.js) or DB (Worker D1).");
 }
 
 export function loadConfig(env: Env): Config {

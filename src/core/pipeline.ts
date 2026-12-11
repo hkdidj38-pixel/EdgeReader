@@ -5,11 +5,10 @@
  * core/fetcher; no DB write outside storage/snapshots.
  */
 
-import { type Config, type Env, loadConfig } from "../config";
+import { type Config, type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
 import type { SsrfDecision } from "../security/ssrf";
-import { insertSnapshot } from "../storage/snapshots";
 import type { Snapshot } from "../types/index";
 import type { BodyDecoder } from "./body-codec";
 import { type DocumentOutputs, processDocument } from "./document";
@@ -26,7 +25,17 @@ export interface PipelineDeps {
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
+  fetchLimits?: Partial<import("./fetcher").FetchLimits>;
   now?: () => number;
+}
+
+/** Transport/limit wiring from deployment env (Node.js runtime injects pinned transport + 1 MiB profile; Worker leaves these unset). */
+export function transportDepsFromEnv(env: Env): PipelineDeps {
+  const deps: PipelineDeps = {};
+  if (env.transportFn) deps.transportFn = env.transportFn;
+  if (env.decodeBody) deps.decodeBody = env.decodeBody;
+  if (env.fetchLimits) deps.fetchLimits = env.fetchLimits;
+  return deps;
 }
 
 export interface OpenPipelineResult {
@@ -67,7 +76,7 @@ export async function persistSignedSnapshot(input: {
     limitations: input.outputs.limitations,
     truncated: input.outputs.truncated,
   };
-  await insertSnapshot(input.env.DB, {
+  await resolveSnapshotStore(input.env).insertSnapshot({
     snapshot,
     contentHtml: input.outputs.contentHtml,
     ttlSeconds: input.config.snapshotTtlSeconds,
@@ -96,18 +105,22 @@ export async function openUrl(
   // Shared destination policy: the fetcher evaluates it before the initial
   // request AND before every redirect destination (robots included), after
   // canonicalization + SSRF classification. No separate pre-check here.
+  // Effective transport wiring: explicit deps win over deployment env wiring
+  // (Node.js runtime injects the pinned transport + 1 MiB profile via env).
+  const effective: PipelineDeps = { ...transportDepsFromEnv(env), ...deps };
   const fetched = await fetchPage(url.toString(), {
-    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-    ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-    ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-    ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
+    ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
+    ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
+    ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
+    ...(effective.fetchLimits ? { limits: effective.fetchLimits } : {}),
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {
-        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+        ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
+        ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
+        ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
+        ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
       },
     ),
   });

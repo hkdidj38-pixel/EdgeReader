@@ -4,17 +4,17 @@
  * security + robots, execute only the supported operation, and return a new snapshot.
  */
 import type { Context } from "hono";
-import { type Env, loadConfig } from "../config";
+import { type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
-import { persistSignedSnapshot, processDocument } from "../core/pipeline";
+import { persistSignedSnapshot, processDocument, transportDepsFromEnv } from "../core/pipeline";
 import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
 import { hashFields, sha256Hex, verifyAuthorization } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
-import { rowToSnapshot } from "../storage/snapshots";
+import { rowToSnapshot } from "../storage/store";
 import type { ActionRef } from "../types/index";
 
 function buildGetTarget(action: ActionRef, fields: Record<string, string>): string {
@@ -42,8 +42,9 @@ export function actRoute(env: Env) {
     const ownerHash = c.get("ownerHash" as never) as string;
     const fields = body.fields ?? {};
 
+    const store = resolveSnapshotStore(env);
     const row = await resolveSnapshotRow(
-      env.DB,
+      store,
       env.SERVER_SECRET,
       body.snapshot_id,
       body.snapshot_token,
@@ -80,30 +81,16 @@ export function actRoute(env: Env) {
       const fieldsHash = await hashFields(fields);
       const nowIso = new Date().toISOString();
       // Atomic validation + consumption: all bindings checked in WHERE, only consumed if all match.
-      const consumed = await env.DB.prepare(
-        `UPDATE authorization_tokens
-         SET used=1
-         WHERE token_hash=?
-           AND used=0
-           AND expires_at > ?
-           AND snapshot_id=?
-           AND action_ref=?
-           AND target_origin=?
-           AND method='POST'
-           AND fields_hash=?
-           AND principal_hash=?`,
-      )
-        .bind(
-          tokenHash,
-          nowIso,
-          body.snapshot_id,
-          action.ref,
-          action.target_origin,
-          fieldsHash,
-          ownerHash,
-        )
-        .run();
-      if ((consumed.meta?.changes ?? 0) !== 1) {
+      const consumed = await store.consumeAuthorizationToken({
+        tokenHash,
+        nowIso,
+        snapshotId: body.snapshot_id,
+        actionRef: action.ref,
+        targetOrigin: action.target_origin,
+        fieldsHash,
+        principalHash: ownerHash,
+      });
+      if (!consumed) {
         throw new ApiError(
           "AUTHORIZATION_INVALID",
           "Authorization binding mismatch or already used.",
@@ -123,9 +110,19 @@ export function actRoute(env: Env) {
     }
     const target = canonical.url;
 
+    const envDeps = transportDepsFromEnv(env);
     const fetchOptions: Parameters<typeof fetchPage>[1] = {
       method,
-      destinationPolicy: createDestinationPolicy({ robotsPolicy: config.robotsPolicy }),
+      ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
+      ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
+      ...(envDeps.fetchLimits ? { limits: envDeps.fetchLimits } : {}),
+      destinationPolicy: createDestinationPolicy(
+        { robotsPolicy: config.robotsPolicy },
+        {
+          ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
+          ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
+        },
+      ),
     };
     if (requestBody !== undefined) fetchOptions.body = requestBody;
     const fetched = await fetchPage(target.toString(), fetchOptions);

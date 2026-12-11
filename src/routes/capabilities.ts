@@ -37,7 +37,10 @@ export function capabilitiesRoute(env: Env) {
         cross_origin_post: false,
       },
       limits: {
-        max_decompressed_bytes: DEFAULT_FETCH_LIMITS.maxDecompressedBytes,
+        max_decompressed_bytes:
+          env.fetchLimits?.maxDecompressedBytes ?? DEFAULT_FETCH_LIMITS.maxDecompressedBytes,
+        max_compressed_bytes:
+          env.fetchLimits?.maxCompressedBytes ?? DEFAULT_FETCH_LIMITS.maxCompressedBytes,
         max_redirects: DEFAULT_FETCH_LIMITS.maxRedirects,
         total_timeout_ms: DEFAULT_FETCH_LIMITS.totalTimeoutMs,
         snapshot_ttl_seconds: config.snapshotTtlSeconds,

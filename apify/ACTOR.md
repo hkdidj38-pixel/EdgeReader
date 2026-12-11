@@ -52,3 +52,12 @@ Failed inputs produce `status: "error"` with a structured `error: { code, messag
 - Not a browser automation platform: no screenshots, interaction, sessions, cookies, or form submission.
 
 Full contract, limits, and error reference: see the repository's `docs/release/STATIC-ACTOR.md`.
+
+## Server interface (REST + MCP)
+
+The same Actor also serves HTTP requests (Server Actor / standby mode). The batch input above keeps working unchanged.
+
+- Endpoints: `POST /v1/open`, `POST /v1/act`, `POST /v1/extract`, `GET /v1/capabilities`, `GET /health`, `GET /openapi.json`, and MCP at `/mcp` (tools `edge_open`, `edge_act`, `edge_extract`; `edge_authorize` only in operator-enabled authorized POST mode, which is off by default).
+- Authentication: the platform validates your Apify token before requests reach the Actor. EdgeReader additionally requires its own API key — send it as the `X-Api-Key` header (the platform consumes `Authorization: Bearer` for the Apify token; if you use `Authorization` for EdgeReader, put the Apify token in `X-Apify-Authorization` instead). Snapshots are owner-scoped to that key with HMAC-signed tokens, exactly as on the Worker runtime.
+- Persistence: snapshots are stored in a local SQLite database mirrored to the Apify Key-Value Store, so they survive run restarts until their TTL expires. Single-use POST authorization tokens are intentionally process-local and fail closed after a restart.
+- Form submission stays disabled unless the operator enables `POST_FORMS=authorized_only` (single-use HMAC-bound tokens still apply; sensitive forms remain denied).

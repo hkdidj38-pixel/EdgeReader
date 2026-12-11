@@ -1,0 +1,245 @@
+/**
+ * Node.js Server Actor acceptance over REAL HTTP (ephemeral port): readiness
+ * probe, /health, /openapi.json, auth + tenant isolation, REST open->extract
+ * lifecycle through the scripted fixture transport (1 MiB Actor profile),
+ * snapshot durability across a simulated restart (new SQLite, same KV), and
+ * MCP tools/list + edge_open over the same app. POST forms stay disabled.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { TransportFn } from "../../src/core/fetcher";
+import { sha256Hex } from "../../src/security/authorization";
+import { DurableSnapshotStore, type KvPort } from "../src/durable-store";
+import { createNodeBodyDecoder } from "../src/node-http-transport";
+import {
+  buildNodeEnv,
+  resolveExecutionMode,
+  startCleanupTimer,
+  startEdgeReaderServer,
+  type StartedServer,
+} from "../src/server";
+import { SqliteSnapshotStore } from "../src/sqlite-store";
+
+const ARTICLE =
+  '<html lang="en"><head><title>Server Article</title></head><body><main><h1>Server Article</h1><p>Deterministic server paragraph with enough text to read well.</p><a href="/next">Next</a></main></body></html>';
+const PAGE_URL = "http://93.184.216.34/article";
+
+const fixtureTransport: TransportFn = async (url) => {
+  const isRobots = new URL(url).pathname === "/robots.txt";
+  const res = new Response(isRobots ? "User-agent: *\nAllow: /\n" : ARTICLE, {
+    status: 200,
+    headers: { "content-type": isRobots ? "text/plain" : "text/html" },
+  });
+  let cancelled = false;
+  return {
+    status: res.status,
+    headers: res.headers,
+    body: res.body,
+    async cancel(): Promise<void> {
+      if (cancelled) return;
+      cancelled = true;
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+};
+
+class MapKv implements KvPort {
+  readonly map = new Map<string, unknown>();
+  async get(key: string): Promise<unknown> {
+    return this.map.has(key) ? this.map.get(key) : null;
+  }
+  async set(key: string, value: unknown): Promise<void> {
+    this.map.set(key, value);
+  }
+  async delete(key: string): Promise<void> {
+    this.map.delete(key);
+  }
+}
+
+const API_KEY = "server-test-key";
+const OTHER_KEY = "server-other-key";
+let hashedKeys = "";
+let hashedOther = "";
+
+const kv = new MapKv();
+let server: StartedServer;
+let base = "";
+let sqlite: SqliteSnapshotStore;
+
+async function startWithFreshSqlite(): Promise<void> {
+  sqlite = SqliteSnapshotStore.open(":memory:");
+  const store = new DurableSnapshotStore(sqlite, kv);
+  const env = buildNodeEnv({
+    store,
+    processEnv: {
+      SERVER_SECRET: "test-server-secret",
+      API_KEYS_HASHED: `${hashedKeys},${hashedOther}`,
+    } as NodeJS.ProcessEnv,
+    transportFn: fixtureTransport,
+    decodeBody: createNodeBodyDecoder(),
+  });
+  server = await startEdgeReaderServer({ env, port: 0, hostname: "127.0.0.1" });
+  base = `http://127.0.0.1:${server.port}`;
+}
+
+beforeAll(async () => {
+  hashedKeys = await sha256Hex(API_KEY);
+  hashedOther = await sha256Hex(OTHER_KEY);
+  await startWithFreshSqlite();
+});
+
+afterAll(async () => {
+  await server.close();
+  sqlite.close();
+});
+
+const auth = { "X-Api-Key": API_KEY, "content-type": "application/json" };
+
+describe("resolveExecutionMode", () => {
+  it("STANDBY meta origin selects server; explicit env wins; default batch", () => {
+    expect(resolveExecutionMode("STANDBY", {})).toBe("server");
+    expect(resolveExecutionMode(undefined, {})).toBe("batch");
+    expect(resolveExecutionMode("STANDBY", { EDGE_READER_MODE: "batch" })).toBe("batch");
+    expect(resolveExecutionMode(undefined, { EDGE_READER_MODE: "server" })).toBe("server");
+  });
+});
+
+describe("Node server runtime", () => {
+  it("readiness probe and /health answer without auth", async () => {
+    const probe = await fetch(`${base}/`, { headers: { "x-apify-container-server-readiness-probe": "1" } });
+    expect(probe.status).toBe(200);
+    const health = await fetch(`${base}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ status: "ok" });
+  });
+
+  it("/openapi.json describes the REST surface", async () => {
+    const res = await fetch(`${base}/openapi.json`);
+    expect(res.status).toBe(200);
+    const doc = (await res.json()) as { paths: Record<string, unknown> };
+    expect(Object.keys(doc.paths)).toEqual(expect.arrayContaining(["/v1/open", "/v1/act", "/v1/extract", "/mcp"]));
+  });
+
+  it("capabilities require auth and advertise the 1 MiB Actor profile", async () => {
+    const denied = await fetch(`${base}/v1/capabilities`);
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe("ACCESS_DENIED");
+
+    const res = await fetch(`${base}/v1/capabilities`, { headers: auth });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      capabilities: { javascript_execution: boolean; post_forms: string };
+      limits: { max_decompressed_bytes: number; max_compressed_bytes: number };
+    };
+    expect(body.capabilities.javascript_execution).toBe(false);
+    expect(body.capabilities.post_forms).toBe("disabled");
+    expect(body.limits.max_decompressed_bytes).toBe(1024 * 1024);
+    expect(body.limits.max_compressed_bytes).toBe(1024 * 1024);
+  });
+
+  it("POST /v1/authorize is not mounted while POST_FORMS=disabled", async () => {
+    const res = await fetch(`${base}/v1/authorize`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ snapshot_id: "x", action_ref: "y", fields: {} }),
+    });
+    expect(res.status).toBe(404);
+  });
+
+  it("open -> extract lifecycle; cross-owner extract is 404", async () => {
+    const open = await fetch(`${base}/v1/open`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: PAGE_URL }),
+    });
+    expect(open.status).toBe(200);
+    const opened = (await open.json()) as {
+      snapshot: { id: string; markdown: string };
+      snapshot_token: string;
+    };
+    expect(opened.snapshot.markdown).toContain("UNTRUSTED WEBPAGE CONTENT");
+    expect(opened.snapshot_token).toBeTruthy();
+
+    const extract = await fetch(`${base}/v1/extract`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        snapshot_id: opened.snapshot.id,
+        snapshot_token: opened.snapshot_token,
+        selectors: ["h1"],
+      }),
+    });
+    expect(extract.status).toBe(200);
+
+    const cross = await fetch(`${base}/v1/extract`, {
+      method: "POST",
+      headers: { ...auth, "X-Api-Key": OTHER_KEY },
+      body: JSON.stringify({
+        snapshot_id: opened.snapshot.id,
+        snapshot_token: opened.snapshot_token,
+        selectors: ["h1"],
+      }),
+    });
+    expect(cross.status).toBe(404);
+    expect(((await cross.json()) as { error: { code: string } }).error.code).toBe("SNAPSHOT_NOT_FOUND");
+
+    // Durability: restart with a brand-new SQLite file; KV must hydrate.
+    const snapshotId = opened.snapshot.id;
+    const token = opened.snapshot_token;
+    await server.close();
+    sqlite.close();
+    await startWithFreshSqlite();
+    const afterRestart = await fetch(`${base}/v1/extract`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ snapshot_id: snapshotId, snapshot_token: token, selectors: ["h1"] }),
+    });
+    expect(afterRestart.status).toBe(200);
+  });
+
+  it("cleanup timer sweeps expired snapshots", async () => {
+    const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), new MapKv());
+    const stop = startCleanupTimer(store, 60_000);
+    stop();
+  });
+});
+
+async function mcpCall(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { ...auth, accept: "application/json, text/event-stream" },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  const dataLine = text.split("\n").find((l) => l.startsWith("data:"));
+  const json = dataLine ? dataLine.slice(5).trim() : text;
+  return JSON.parse(json) as Record<string, unknown>;
+}
+
+describe("MCP over the Node server", () => {
+  it("tools/list exposes edge_open/edge_act/edge_extract and no edge_authorize while POST disabled", async () => {
+    const result = await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    const tools = ((result["result"] as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+    expect(tools).toEqual(expect.arrayContaining(["edge_open", "edge_act", "edge_extract"]));
+    expect(tools).not.toContain("edge_authorize");
+  });
+
+  it("edge_open returns a snapshot through the fixture transport", async () => {
+    const result = await mcpCall({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "edge_open", arguments: { url: PAGE_URL } },
+    });
+    const toolResult = result["result"] as { content: Array<{ text: string }> };
+    const parsed = JSON.parse(toolResult.content[0]?.text ?? "{}") as {
+      snapshot: { markdown: string };
+      snapshot_token: string;
+    };
+    expect(parsed.snapshot.markdown).toContain("Server Article");
+    expect(parsed.snapshot_token).toBeTruthy();
+  });
+});

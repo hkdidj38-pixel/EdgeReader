@@ -12,11 +12,16 @@ import {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Env } from "../config";
-import { loadConfig } from "../config";
+import { loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
-import { openUrl, persistSignedSnapshot, processDocument } from "../core/pipeline";
+import {
+  openUrl,
+  persistSignedSnapshot,
+  processDocument,
+  transportDepsFromEnv,
+} from "../core/pipeline";
 import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import {
@@ -28,7 +33,7 @@ import {
 } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
-import { getSnapshotRow, rowToSnapshot } from "../storage/snapshots";
+import { rowToSnapshot } from "../storage/store";
 
 const OpenArgsSchema = z.object({ url: z.string().max(8192) });
 const ExtractArgsSchema = z.object({
@@ -71,7 +76,7 @@ async function handleOpen(env: Env, args: z.infer<typeof OpenArgsSchema>, ownerH
 
 async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, ownerHash: string) {
   const row = await resolveSnapshotRow(
-    env.DB,
+    resolveSnapshotStore(env),
     env.SERVER_SECRET,
     args.snapshot_id,
     args.snapshot_token,
@@ -87,8 +92,9 @@ async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, 
 
 async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHash: string) {
   const config = loadConfig(env);
+  const store = resolveSnapshotStore(env);
   const row = await resolveSnapshotRow(
-    env.DB,
+    store,
     env.SERVER_SECRET,
     args.snapshot_id,
     args.snapshot_token,
@@ -136,30 +142,22 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
       throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
     const tokenHash = await sha256Hex(args.authorization_token);
     const fieldsHash = await hashFields(fields);
-    const stored = await env.DB.prepare(
-      `SELECT snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used
-       FROM authorization_tokens WHERE token_hash=?`,
-    )
-      .bind(tokenHash)
-      .first<Record<string, unknown>>();
-    if (
-      !stored ||
-      stored.snapshot_id !== args.snapshot_id ||
-      stored.action_ref !== action.ref ||
-      stored.target_origin !== action.target_origin ||
-      stored.method !== "POST" ||
-      stored.fields_hash !== fieldsHash ||
-      stored.principal_hash !== ownerHash
-    ) {
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization binding mismatch.");
-    }
-    const consumed = await env.DB.prepare(
-      `UPDATE authorization_tokens SET used=1 WHERE token_hash=? AND used=0 AND expires_at > ?`,
-    )
-      .bind(tokenHash, new Date().toISOString())
-      .run();
-    if ((consumed.meta?.changes ?? 0) !== 1)
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization already used or expired.");
+    // Single atomic conditional consume (REST /v1/act parity): bindings,
+    // expiry, and unused are all checked in the same UPDATE.
+    const consumed = await store.consumeAuthorizationToken({
+      tokenHash,
+      nowIso: new Date().toISOString(),
+      snapshotId: args.snapshot_id,
+      actionRef: action.ref,
+      targetOrigin: action.target_origin,
+      fieldsHash,
+      principalHash: ownerHash,
+    });
+    if (!consumed)
+      throw new ApiError(
+        "AUTHORIZATION_INVALID",
+        "Authorization binding mismatch or already used.",
+      );
     method = "POST";
     targetUrl = action.target_url;
     requestBody = new URLSearchParams(fields).toString();
@@ -172,10 +170,20 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
 
   // Shared destination policy (robots) evaluated by the fetcher before the
   // initial request and every redirect destination — identical to REST /v1/act.
+  const envDeps = transportDepsFromEnv(env);
   const fetched = await fetchPage(target.toString(), {
     method,
     body: requestBody ?? "",
-    destinationPolicy: createDestinationPolicy({ robotsPolicy: config.robotsPolicy }),
+    ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
+    ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
+    ...(envDeps.fetchLimits ? { limits: envDeps.fetchLimits } : {}),
+    destinationPolicy: createDestinationPolicy(
+      { robotsPolicy: config.robotsPolicy },
+      {
+        ...(envDeps.transportFn ? { transportFn: envDeps.transportFn } : {}),
+        ...(envDeps.decodeBody ? { decodeBody: envDeps.decodeBody } : {}),
+      },
+    ),
   });
   if (!fetched.ok) {
     const map: Record<string, ApiError["code"]> = {
@@ -215,7 +223,8 @@ async function handleAuthorize(
   args: z.infer<typeof AuthorizeArgsSchema>,
   ownerHash: string,
 ) {
-  const row = await getSnapshotRow(env.DB, args.snapshot_id, ownerHash);
+  const store = resolveSnapshotStore(env);
+  const row = await store.getSnapshotRow(args.snapshot_id, ownerHash);
   if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
   const snapshot = rowToSnapshot(row);
   const action = snapshot.actions.find((a) => a.ref === args.action_ref);
@@ -238,21 +247,16 @@ async function handleAuthorize(
     expires_at: expiresAt,
   });
 
-  await env.DB.prepare(
-    `INSERT INTO authorization_tokens (token_hash, snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used)
-     VALUES (?,?,?,?,?,?,?,?,0)`,
-  )
-    .bind(
-      minted.tokenHash,
-      minted.payload.snapshot_id,
-      minted.payload.action_ref,
-      minted.payload.target_origin,
-      minted.payload.method,
-      minted.payload.fields_hash,
-      minted.payload.principal_hash,
-      minted.payload.expires_at,
-    )
-    .run();
+  await store.insertAuthorizationToken({
+    token_hash: minted.tokenHash,
+    snapshot_id: minted.payload.snapshot_id,
+    action_ref: minted.payload.action_ref,
+    target_origin: minted.payload.target_origin,
+    method: minted.payload.method,
+    fields_hash: minted.payload.fields_hash,
+    principal_hash: minted.payload.principal_hash,
+    expires_at: minted.payload.expires_at,
+  });
 
   return makeResult({ authorization_token: minted.token, expires_at: expiresAt });
 }
