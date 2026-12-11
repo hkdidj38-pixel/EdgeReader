@@ -33,6 +33,11 @@ RUN npm --prefix apify run build
 # Debian-slim (glibc) runtime: the Rust bridge binary is glibc-linked from
 # the slim builder; an Alpine/musl runtime cannot execute it (S5 CI finding).
 FROM node:24-slim AS runtime
+# Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
+# (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libfontconfig1 libfreetype6 libpng16-16t64 libbrotli1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
