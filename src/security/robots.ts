@@ -35,7 +35,36 @@ interface CacheEntry {
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const ROBOTS_MAX_BYTES = 500 * 1024;
+/** Compressed robots.txt transfer cap applied at the fetcher, before decompression. */
+export const ROBOTS_MAX_COMPRESSED_BYTES = 512 * 1024;
+/**
+ * Hard bound on cached origins. Without it the cache grows by one entry per
+ * distinct origin for the process lifetime (24 h TTLs are only reaped when
+ * the same origin is revisited). Insertion sweeps expired entries first,
+ * then evicts oldest-first (Map insertion order).
+ */
+export const ROBOTS_MAX_CACHE_ENTRIES = 512;
 const cache = new Map<string, CacheEntry>();
+
+function setCacheEntry(origin: string, entry: CacheEntry): void {
+  if (!cache.has(origin) && cache.size >= ROBOTS_MAX_CACHE_ENTRIES) {
+    const now = Date.now();
+    for (const [key, existing] of cache) {
+      if (existing.expiresAt <= now) cache.delete(key);
+    }
+    while (cache.size >= ROBOTS_MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next();
+      if (oldest.done) break;
+      cache.delete(oldest.value);
+    }
+  }
+  cache.set(origin, entry);
+}
+
+/** Test/observability helper: number of cached origins. */
+export function robotsCacheSize(): number {
+  return cache.size;
+}
 
 /** Decode %XX sequences safely; leaves malformed sequences untouched. */
 function normalizePercent(input: string): string {
@@ -218,6 +247,7 @@ export async function fetchRobots(
   if (cached && cached.expiresAt > Date.now()) {
     return decide(cached.groups, cached.status, cached.crawlDelay, userAgent, path);
   }
+  if (cached) cache.delete(origin); // expired: drop before refetch
 
   const robotsUrl = new URL("/robots.txt", origin).toString();
   const initialAuthority = new URL(origin).origin;
@@ -233,6 +263,23 @@ export async function fetchRobots(
   };
   if (options.fetchFn) opts.fetchFn = options.fetchFn;
   if (options.fetchOptions) Object.assign(opts, options.fetchOptions);
+  // Robots fetch bounds (F10): robots.txt is at most ROBOTS_MAX_BYTES of
+  // rules, so the transfer is capped AT THE FETCHER — never by downloading a
+  // page-profile body (Worker 2/3 MiB, Actor 1 MiB) and measuring afterwards.
+  // Caller-profile limits (e.g. the Actor's 1 MiB profile, threaded through
+  // destination-policy) can only tighten these caps, never loosen them.
+  const callerLimits = options.fetchOptions?.limits ?? {};
+  opts.limits = {
+    ...callerLimits,
+    maxCompressedBytes: Math.min(
+      callerLimits.maxCompressedBytes ?? Number.POSITIVE_INFINITY,
+      ROBOTS_MAX_COMPRESSED_BYTES,
+    ),
+    maxDecompressedBytes: Math.min(
+      callerLimits.maxDecompressedBytes ?? Number.POSITIVE_INFINITY,
+      ROBOTS_MAX_BYTES,
+    ),
+  };
   const outcome = await fetchPage(robotsUrl, opts);
 
   if (!outcome.ok) {
@@ -252,7 +299,7 @@ export async function fetchRobots(
       crawlDelay: null,
       expiresAt: Date.now() + CACHE_TTL_MS,
     };
-    if (useCache) cache.set(origin, entry);
+    if (useCache) setCacheEntry(origin, entry);
     return { status: "unavailable", allowed: true, matchedRule: null, crawlDelay: null };
   }
 
@@ -268,7 +315,7 @@ export async function fetchRobots(
     crawlDelay,
     expiresAt: Date.now() + CACHE_TTL_MS,
   };
-  if (useCache) cache.set(origin, entry);
+  if (useCache) setCacheEntry(origin, entry);
   return decide(groups, "ok", crawlDelay, userAgent, path);
 }
 

@@ -8,6 +8,7 @@
 import { type Config, type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
+import { isolateRateLimiter } from "../security/rate-limit";
 import type { SsrfDecision } from "../security/ssrf";
 import type { Snapshot } from "../types/index";
 import type { BodyDecoder } from "./body-codec";
@@ -27,6 +28,8 @@ export interface PipelineDeps {
   decodeBody?: BodyDecoder;
   fetchLimits?: Partial<import("./fetcher").FetchLimits>;
   now?: () => number;
+  /** Test-only per-host rate-check override; production uses the isolate limiter. */
+  hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
 }
 
 /**
@@ -78,6 +81,7 @@ const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
   RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
   ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
   ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
+  RATE_LIMITED: "RATE_LIMITED",
 };
 
 /** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
@@ -141,6 +145,9 @@ export async function openUrl(
     ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
     ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
     ...(effective.fetchLimits ? { limits: effective.fetchLimits } : {}),
+    // Per-host destination limiting (EDR-005): shared isolate limiter, one
+    // check per page-mode hop inside the fetcher. Isolate-local best-effort.
+    hostRateCheck: effective.hostRateCheck ?? ((host) => isolateRateLimiter().checkHost(host)),
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {
@@ -148,6 +155,7 @@ export async function openUrl(
         ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
         ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
         ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
+        ...(effective.fetchLimits ? { fetchLimits: effective.fetchLimits } : {}),
       },
     ),
   });

@@ -2,11 +2,11 @@
  * Responsibility: POST /v1/extract — verify snapshot token + ownership + expiry, then run
  * bounded CSS-selector extraction over the stored sanitized content.
  */
-import * as cheerio from "cheerio/slim";
 import type { Context } from "hono";
 import { type Env, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
+import { parseHtml } from "../core/parser";
 import { readJson } from "../core/request-body";
 import { ExtractRequestSchema } from "../schemas/extract";
 import { resolveSnapshotRow } from "../storage/snapshot-access";
@@ -25,8 +25,19 @@ export function extractRoute(env: Env) {
     );
     if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
 
-    const $ = cheerio.load(row.content_html);
-    const result = extractSelectors($, body.selectors, body.max_results ?? 100);
+    // Bounded parse (depth/element caps) even for stored content: snapshots
+    // only enter storage through the same bounded path, but extraction must
+    // never depend on that invariant alone.
+    const parsed = parseHtml(row.content_html);
+    if ("error" in parsed) {
+      throw new ApiError(
+        parsed.error.code === "RESOURCE_LIMIT_EXCEEDED"
+          ? "RESOURCE_LIMIT_EXCEEDED"
+          : "UPSTREAM_FAILURE",
+        "Stored content too complex.",
+      );
+    }
+    const result = extractSelectors(parsed.root, body.selectors, body.max_results ?? 100);
     return c.json(result);
   };
 }

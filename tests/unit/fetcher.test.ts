@@ -102,4 +102,75 @@ describe("fetcher", () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("UPSTREAM_FAILURE");
   });
+
+  // F13: per-host limiter is actually invoked per hop (was defined but never
+  // called anywhere). Denial must stop the hop before any network request.
+  it("invokes hostRateCheck with the canonical host and blocks when denied", async () => {
+    const seen: string[] = [];
+    const spy = vi.fn(async () => new Response("x", { status: 200 }));
+    const r = await fetchPage("https://93.184.216.34/page", {
+      fetchFn: spy,
+      hostRateCheck: (host) => {
+        seen.push(host);
+        return { allowed: false, retryAfterSec: 30 };
+      },
+    });
+    expect(seen).toEqual(["93.184.216.34"]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("RATE_LIMITED");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("checks the host on redirect hops too and allows when permitted", async () => {
+    const seen: string[] = [];
+    let calls = 0;
+    const r = await fetchPage("https://93.184.216.34/a", {
+      fetchFn: async () => {
+        calls++;
+        return calls === 1
+          ? new Response("", { status: 302, headers: { location: "https://93.184.216.34/b" } })
+          : new Response("<html><body>ok</body></html>", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            });
+      },
+      hostRateCheck: (host) => {
+        seen.push(host);
+        return { allowed: true, retryAfterSec: 0 };
+      },
+    });
+    expect(r.ok).toBe(true);
+    expect(seen).toEqual(["93.184.216.34", "93.184.216.34"]);
+  });
+
+  it("fails closed (RATE_LIMITED) when the host check throws", async () => {
+    const spy = vi.fn(async () => new Response("x", { status: 200 }));
+    const r = await fetchPage("https://93.184.216.34/", {
+      fetchFn: spy,
+      hostRateCheck: () => {
+        throw new Error("boom");
+      },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("RATE_LIMITED");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("does not invoke hostRateCheck in robots mode", async () => {
+    const seen: string[] = [];
+    const r = await fetchPage("https://93.184.216.34/robots.txt", {
+      mode: "robots",
+      fetchFn: async () =>
+        new Response("User-agent: *\nAllow: /\n", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }),
+      hostRateCheck: (host) => {
+        seen.push(host);
+        return { allowed: false, retryAfterSec: 30 };
+      },
+    });
+    expect(r.ok).toBe(true);
+    expect(seen).toEqual([]);
+  });
 });

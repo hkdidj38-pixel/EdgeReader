@@ -107,6 +107,7 @@ export async function main(): Promise<void> {
       await runBatch();
       await Actor.exit();
     }
+
   } catch (err) {
     console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
     await Actor.fail("Actor run failed.");

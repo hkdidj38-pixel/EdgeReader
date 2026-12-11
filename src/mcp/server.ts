@@ -81,9 +81,17 @@ async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, 
   );
   if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
 
-  const cheerio = await import("cheerio/slim");
-  const $ = cheerio.load(row.content_html);
-  const result = extractSelectors($, args.selectors, args.max_results);
+  const { parseHtml } = await import("../core/parser");
+  const parsed = parseHtml(row.content_html);
+  if ("error" in parsed) {
+    throw new ApiError(
+      parsed.error.code === "RESOURCE_LIMIT_EXCEEDED"
+        ? "RESOURCE_LIMIT_EXCEEDED"
+        : "UPSTREAM_FAILURE",
+      "Stored content too complex.",
+    );
+  }
+  const result = extractSelectors(parsed.root, args.selectors, args.max_results);
   return makeResult(result);
 }
 
