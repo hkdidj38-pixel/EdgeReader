@@ -30,7 +30,9 @@ COPY apify/src ./apify/src
 COPY apify/tsconfig.json ./apify/tsconfig.json
 RUN npm --prefix apify run build
 
-FROM node:24-alpine AS runtime
+# Debian-slim (glibc) runtime: the Rust bridge binary is glibc-linked from
+# the slim builder; an Alpine/musl runtime cannot execute it (S5 CI finding).
+FROM node:24-slim AS runtime
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
