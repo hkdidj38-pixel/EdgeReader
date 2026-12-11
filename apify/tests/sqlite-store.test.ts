@@ -9,27 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
-import type { Snapshot } from "../../src/types/index";
 import { type SqliteSnapshotStore, SQLITE_MIGRATIONS, SqliteSnapshotStore as Store } from "../src/sqlite-store";
+import { makeSnapshot } from "./test-helpers";
 
 const OWNER = "owner-a";
 const OTHER = "owner-b";
-
-function snapshot(id: string, owner: string): Snapshot {
-  const now = new Date().toISOString();
-  return {
-    id,
-    owner_hash: owner,
-    source_url: "http://93.184.216.34/article",
-    fetched_at: now,
-    expires_at: new Date(Date.now() + 900_000).toISOString(),
-    markdown: "md",
-    metadata: { trust_level: "untrusted", source_url: "http://93.184.216.34/article", encoding_used: "utf-8" },
-    actions: [],
-    limitations: [],
-    truncated: false,
-  };
-}
+const snapshot = (id: string, owner: string) => makeSnapshot(id, owner);
 
 function tokenRow(overrides: Partial<import("../../src/storage/store").AuthorizationTokenRow> = {}) {
   return {

@@ -26,7 +26,15 @@ import type {
   SnapshotRow,
   SnapshotStore,
 } from "../../src/storage/store";
-import { snapshotRowForInsert } from "../../src/storage/store";
+import {
+  CONSUME_AUTHORIZATION_TOKEN_SQL,
+  DELETE_EXPIRED_SNAPSHOTS_SQL,
+  DELETE_SNAPSHOT_SQL,
+  INSERT_AUTHORIZATION_TOKEN_SQL,
+  INSERT_SNAPSHOT_SQL,
+  SELECT_SNAPSHOT_SQL,
+  snapshotRowForInsert,
+} from "../../src/storage/store";
 
 export const SQLITE_MIGRATIONS: ReadonlyArray<{ name: string; sql: string }> = [
   {
@@ -71,9 +79,6 @@ CREATE INDEX IF NOT EXISTS idx_auth_tokens_snapshot ON authorization_tokens(snap
   },
 ];
 
-const SELECT_COLS =
-  "id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html";
-
 export class SqliteSnapshotStore implements SnapshotStore {
   readonly db: DatabaseSync;
 
@@ -117,11 +122,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
 
   /** Insert a fully-formed row (used for KV hydration). Throws on duplicate id. */
   insertSnapshotRow(row: SnapshotRow): SnapshotRow {
-    this.db
-      .prepare(
-        `INSERT INTO snapshots (${SELECT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      )
-      .run(
+    this.db.prepare(INSERT_SNAPSHOT_SQL).run(
         row.id,
         row.owner_hash,
         row.source_url,
@@ -143,12 +144,12 @@ export class SqliteSnapshotStore implements SnapshotStore {
 
   /** Delete one snapshot row by id (compensating rollback for durable writes). */
   deleteSnapshotRow(id: string): void {
-    this.db.prepare("DELETE FROM snapshots WHERE id=?").run(id);
+    this.db.prepare(DELETE_SNAPSHOT_SQL).run(id);
   }
 
   async getSnapshotRow(id: string, ownerHash: string): Promise<SnapshotRow | null> {
     const row = this.db
-      .prepare(`SELECT ${SELECT_COLS} FROM snapshots WHERE id=? AND owner_hash=?`)
+      .prepare(SELECT_SNAPSHOT_SQL)
       .get(id, ownerHash) as SnapshotRow | undefined;
     if (!row) return null;
     if (new Date(row.expires_at).getTime() <= Date.now()) {
@@ -177,7 +178,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
            (SELECT id FROM snapshots WHERE expires_at <= ?)`,
       )
       .run(nowIso);
-    const res = this.db.prepare("DELETE FROM snapshots WHERE expires_at <= ?").run(nowIso);
+    const res = this.db.prepare(DELETE_EXPIRED_SNAPSHOTS_SQL).run(nowIso);
     this.deleteExpiredAuthorizationTokens(nowIso);
     return Number(res.changes);
   }
@@ -191,13 +192,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
   }
 
   async insertAuthorizationToken(row: AuthorizationTokenRow): Promise<void> {
-    this.db
-      .prepare(
-        `INSERT INTO authorization_tokens
-          (token_hash, snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used)
-         VALUES (?,?,?,?,?,?,?,?,0)`,
-      )
-      .run(
+    this.db.prepare(INSERT_AUTHORIZATION_TOKEN_SQL).run(
         row.token_hash,
         row.snapshot_id,
         row.action_ref,
@@ -210,21 +205,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
   }
 
   async consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean> {
-    const res = this.db
-      .prepare(
-        `UPDATE authorization_tokens
-         SET used=1
-         WHERE token_hash=?
-           AND used=0
-           AND expires_at > ?
-           AND snapshot_id=?
-           AND action_ref=?
-           AND target_origin=?
-           AND method='POST'
-           AND fields_hash=?
-           AND principal_hash=?`,
-      )
-      .run(
+    const res = this.db.prepare(CONSUME_AUTHORIZATION_TOKEN_SQL).run(
         input.tokenHash,
         input.nowIso,
         input.snapshotId,

@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
 import { sha256Hex } from "../../src/security/authorization";
-import { DurableSnapshotStore, type KvPort } from "../src/durable-store";
+import { DurableSnapshotStore } from "../src/durable-store";
 import { createNodeBodyDecoder } from "../src/node-http-transport";
 import {
   buildNodeEnv,
@@ -18,6 +18,7 @@ import {
   type StartedServer,
 } from "../src/server";
 import { SqliteSnapshotStore } from "../src/sqlite-store";
+import { MapKvPort as MapKv, webResponseToTransport } from "./test-helpers";
 
 const ARTICLE =
   '<html lang="en"><head><title>Server Article</title></head><body><main><h1>Server Article</h1><p>Deterministic server paragraph with enough text to read well.</p><a href="/next">Next</a></main></body></html>';
@@ -25,39 +26,13 @@ const PAGE_URL = "http://93.184.216.34/article";
 
 const fixtureTransport: TransportFn = async (url) => {
   const isRobots = new URL(url).pathname === "/robots.txt";
-  const res = new Response(isRobots ? "User-agent: *\nAllow: /\n" : ARTICLE, {
-    status: 200,
-    headers: { "content-type": isRobots ? "text/plain" : "text/html" },
-  });
-  let cancelled = false;
-  return {
-    status: res.status,
-    headers: res.headers,
-    body: res.body,
-    async cancel(): Promise<void> {
-      if (cancelled) return;
-      cancelled = true;
-      try {
-        await res.body?.cancel();
-      } catch {
-        /* ignore */
-      }
-    },
-  };
+  return webResponseToTransport(
+    new Response(isRobots ? "User-agent: *\nAllow: /\n" : ARTICLE, {
+      status: 200,
+      headers: { "content-type": isRobots ? "text/plain" : "text/html" },
+    }),
+  );
 };
-
-class MapKv implements KvPort {
-  readonly map = new Map<string, unknown>();
-  async get(key: string): Promise<unknown> {
-    return this.map.has(key) ? this.map.get(key) : null;
-  }
-  async set(key: string, value: unknown): Promise<void> {
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key);
-  }
-}
 
 const API_KEY = "server-test-key";
 const OTHER_KEY = "server-other-key";

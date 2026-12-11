@@ -11,10 +11,16 @@
 
 import {
   type AuthorizationTokenRow,
+  CONSUME_AUTHORIZATION_TOKEN_SQL,
   type ConsumeAuthorizationInput,
   type D1DatabaseLike,
+  DELETE_EXPIRED_SNAPSHOTS_SQL,
+  DELETE_SNAPSHOT_SQL,
+  INSERT_AUTHORIZATION_TOKEN_SQL,
+  INSERT_SNAPSHOT_SQL,
   type InsertSnapshotInput,
   rowToSnapshot,
+  SELECT_SNAPSHOT_SQL,
   type SnapshotRow,
   type SnapshotStore,
   snapshotRowForInsert,
@@ -29,13 +35,6 @@ export {
   type SnapshotRow,
   type SnapshotStore,
 } from "./store";
-
-const INSERT_SNAPSHOT_SQL = `INSERT INTO snapshots
-  (id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html)
- VALUES (?,?,?,?,?,?,?,?,?,?,?)`;
-
-const SELECT_SNAPSHOT_SQL =
-  "SELECT id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html FROM snapshots WHERE id=? AND owner_hash=?";
 
 export function createD1SnapshotStore(db: D1DatabaseLike): SnapshotStore {
   return {
@@ -63,7 +62,7 @@ export function createD1SnapshotStore(db: D1DatabaseLike): SnapshotStore {
       const row = await db.prepare(SELECT_SNAPSHOT_SQL).bind(id, ownerHash).first<SnapshotRow>();
       if (!row) return null;
       if (new Date(row.expires_at).getTime() <= Date.now()) {
-        await db.prepare("DELETE FROM snapshots WHERE id=?").bind(id).run();
+        await db.prepare(DELETE_SNAPSHOT_SQL).bind(id).run();
         return null;
       }
       return row;
@@ -71,20 +70,13 @@ export function createD1SnapshotStore(db: D1DatabaseLike): SnapshotStore {
 
     async deleteExpired(): Promise<number> {
       const nowIso = new Date().toISOString();
-      const res = await db
-        .prepare("DELETE FROM snapshots WHERE expires_at <= ?")
-        .bind(nowIso)
-        .run();
+      const res = await db.prepare(DELETE_EXPIRED_SNAPSHOTS_SQL).bind(nowIso).run();
       return res.meta?.changes ?? 0;
     },
 
     async insertAuthorizationToken(row: AuthorizationTokenRow): Promise<void> {
       await db
-        .prepare(
-          `INSERT INTO authorization_tokens
-            (token_hash, snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used)
-           VALUES (?,?,?,?,?,?,?,?,0)`,
-        )
+        .prepare(INSERT_AUTHORIZATION_TOKEN_SQL)
         .bind(
           row.token_hash,
           row.snapshot_id,
@@ -100,19 +92,7 @@ export function createD1SnapshotStore(db: D1DatabaseLike): SnapshotStore {
 
     async consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean> {
       const consumed = await db
-        .prepare(
-          `UPDATE authorization_tokens
-           SET used=1
-           WHERE token_hash=?
-             AND used=0
-             AND expires_at > ?
-             AND snapshot_id=?
-             AND action_ref=?
-             AND target_origin=?
-             AND method='POST'
-             AND fields_hash=?
-             AND principal_hash=?`,
-        )
+        .prepare(CONSUME_AUTHORIZATION_TOKEN_SQL)
         .bind(
           input.tokenHash,
           input.nowIso,

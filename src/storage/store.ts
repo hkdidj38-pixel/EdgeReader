@@ -78,6 +78,30 @@ export interface SnapshotStore {
   consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean>;
 }
 
+/* Shared SQL (single source for the D1 and node:sqlite implementations). */
+export const SNAPSHOT_COLUMNS =
+  "id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html";
+export const INSERT_SNAPSHOT_SQL = `INSERT INTO snapshots
+  (${SNAPSHOT_COLUMNS})
+ VALUES (?,?,?,?,?,?,?,?,?,?,?)`;
+export const SELECT_SNAPSHOT_SQL = `SELECT ${SNAPSHOT_COLUMNS} FROM snapshots WHERE id=? AND owner_hash=?`;
+export const DELETE_SNAPSHOT_SQL = "DELETE FROM snapshots WHERE id=?";
+export const DELETE_EXPIRED_SNAPSHOTS_SQL = "DELETE FROM snapshots WHERE expires_at <= ?";
+export const INSERT_AUTHORIZATION_TOKEN_SQL = `INSERT INTO authorization_tokens
+  (token_hash, snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used)
+ VALUES (?,?,?,?,?,?,?,?,0)`;
+export const CONSUME_AUTHORIZATION_TOKEN_SQL = `UPDATE authorization_tokens
+ SET used=1
+ WHERE token_hash=?
+   AND used=0
+   AND expires_at > ?
+   AND snapshot_id=?
+   AND action_ref=?
+   AND target_origin=?
+   AND method='POST'
+   AND fields_hash=?
+   AND principal_hash=?`;
+
 function parseJson<T>(raw: string, fallback: T): T {
   try {
     return JSON.parse(raw) as T;

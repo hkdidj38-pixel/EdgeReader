@@ -6,36 +6,12 @@
  */
 import { describe, expect, it } from "vitest";
 import type { SnapshotRow } from "../../src/storage/store";
-import type { Snapshot } from "../../src/types/index";
-import { DurableSnapshotStore, type KvPort, snapshotKvKey } from "../src/durable-store";
+import { DurableSnapshotStore, snapshotKvKey } from "../src/durable-store";
 import { SqliteSnapshotStore } from "../src/sqlite-store";
-
-class MapKv implements KvPort {
-  readonly map = new Map<string, unknown>();
-  failSet = false;
-  async get(key: string): Promise<unknown> {
-    return this.map.has(key) ? this.map.get(key) : null;
-  }
-  async set(key: string, value: unknown): Promise<void> {
-    if (this.failSet) throw new Error("kv down");
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<void> {
-    this.map.delete(key);
-  }
-}
+import { MapKvPort as MapKv, makeSnapshot } from "./test-helpers";
 
 const OWNER = "owner-a";
-
-function snapshot(id: string): Snapshot {
-  const now = new Date().toISOString();
-  return {
-    id, owner_hash: OWNER, source_url: "http://93.184.216.34/a", fetched_at: now,
-    expires_at: new Date(Date.now() + 900_000).toISOString(), markdown: "md",
-    metadata: { trust_level: "untrusted", source_url: "http://93.184.216.34/a", encoding_used: "utf-8" },
-    actions: [], limitations: [], truncated: false,
-  };
-}
+const snapshot = (id: string) => makeSnapshot(id, OWNER, "http://93.184.216.34/a");
 
 describe("DurableSnapshotStore", () => {
   it("snapshot survives SQLite loss via KV hydration", async () => {
