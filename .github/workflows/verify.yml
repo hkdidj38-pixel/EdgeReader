@@ -120,3 +120,29 @@ jobs:
           grep -q '"code": "INVALID_INPUT"' ci-out2/datasets/default/000000001.json
           grep -q '"fallbackAttempted": false' ci-out2/datasets/default/000000001.json
           echo "512m hybrid-denial dataset:" && cat ci-out2/datasets/default/000000001.json
+      - name: Cgroup benchmark 256 MiB (100 attempts, in-container fixture)
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=256m \
+            --entrypoint node \
+            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
+            -e BENCH_LABEL=ci-256m \
+            -v "$PWD/scripts:/bench:ro" \
+            edgereader-static:test /bench/browser-benchmark.mjs > bench-256.jsonl 2>bench-256.err || true
+          tail -1 bench-256.jsonl
+          grep -q '"attempts":100' bench-256.jsonl
+          tail -1 bench-256.jsonl | grep -o '"peakBytes":"[0-9]*"'
+          tail -1 bench-256.jsonl | grep -o '"max":"[0-9]*"' || true
+      - name: Cgroup benchmark 512 MiB (100 attempts, in-container fixture)
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=512m \
+            --entrypoint node \
+            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
+            -e BENCH_LABEL=ci-512m \
+            -v "$PWD/scripts:/bench:ro" \
+            edgereader-static:test /bench/browser-benchmark.mjs > bench-512.jsonl 2>bench-512.err || true
+          tail -1 bench-512.jsonl
+          grep -q '"attempts":100' bench-512.jsonl
+          tail -1 bench-512.jsonl | grep -o '"peakBytes":"[0-9]*"'
+          tail -1 bench-512.jsonl | grep -o '"max":"[0-9]*"' || true

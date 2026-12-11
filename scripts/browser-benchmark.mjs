@@ -33,6 +33,7 @@ const routes = new Map([
   ["/large", page(`const a=document.createElement("article");a.textContent="word ".repeat(20000);document.querySelector("main").appendChild(a);`)],
   ["/bigdom", page(`for(let i=0;i<30000;i++){const d=document.createElement("div");d.textContent="x"+i;document.body.appendChild(d);}`)],
   ["/hang", page(`while(true){}`)],
+  ["/no-response", null],
   ["/redirect-away", null],
 ]);
 let hits = 0;
@@ -43,6 +44,9 @@ const server = createServer((req, res) => {
     res.writeHead(302, { location: "http://fixture.invalid/escaped" });
     res.end();
     return;
+  }
+  if (path === "/no-response") {
+    return; // never respond: deterministic TIMEOUT at the bridge deadline
   }
   const body = routes.get(path);
   if (body == null) {
@@ -110,10 +114,14 @@ function attempt(url) {
   });
 }
 
+// Expected outcomes per 10-attempt cycle: ok ×7 (hydrated×2, static-low,
+// unicode×2, large, hang-shell after loop-limit abort), RESOURCE_LIMIT_
+// EXCEEDED ×1 (bigdom), NAVIGATION_FAILED ×1 (redirect-away), TIMEOUT ×1
+// (no-response). Classification is deterministic by fixture design (S5.1).
 const workload = [
   "/hydrated", "/static-low", "/unicode", "/large",
   "/hydrated", "/bigdom", "/redirect-away", "/hang",
-  "/hydrated", "/unicode",
+  "/no-response", "/unicode",
 ];
 const ATTEMPTS = 100;
 const rows = [];
@@ -135,9 +143,24 @@ const myPeak = (() => {
   const m = /VmHWM:\s+(\d+) kB/.exec(readFileSync("/proc/self/status", "utf8"));
   return m ? +(Number(m[1]) / 1024).toFixed(1) : -1;
 })();
+function readIf(path) {
+  try {
+    return readFileSync(path, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+const cgroup = {
+  version: existsSync("/sys/fs/cgroup/memory.peak") ? "v2" : null,
+  peakBytes: readIf("/sys/fs/cgroup/memory.peak"),
+  currentBytes: readIf("/sys/fs/cgroup/memory.current"),
+  events: readIf("/sys/fs/cgroup/memory.events"),
+  max: readIf("/sys/fs/cgroup/memory.max"),
+};
 console.log(
   JSON.stringify({
     label: process.env.BENCH_LABEL ?? "run",
+    cgroup,
     attempts: rows.length,
     outcomes: byCode,
     bridgePeakMiBMax: Math.max(...rows.map((r) => r.peakMiB)),
