@@ -78,6 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ci-out
+          chmod 777 ci-out
           printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
           docker run --rm --memory=256m \
             -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
