@@ -172,6 +172,26 @@ Base S5.1 head `2954f1ce30d064766a2305af2ce5f6c61c277e19` (PR #20). Branch `fix/
 
 **Readiness:** Static-only commercial preparation **GO** (local validation scope). Fixture-gated hybrid engineering **GO**. Arbitrary-URL hybrid commercial preparation **NO-GO** (TLS-internal request policy unenforceable without interception; future-path coverage). Rollback: revert S5.2 commits (bridge returns to S5.1 proxy + stub-attempt state; static unaffected).
 
+## S6-A static commercial release preparation (stacked branch)
+
+Base S5.2 head `bc54827991a64880bd7b13b87bfe3ce345f6f702` (PR #21). Branch `release/s6-static-actor-preparation`. Stack audit: PRs #14–#21 all OPEN drafts with linear ancestry; #17's own CI is red for the pre-S4.1 clean-env failures (fixes live in #18 — integration plan in `docs/release/INTEGRATION-PLAN.md` folds them in at merge step 4).
+
+**Contract & packaging:** `docs/release/STATIC-ACTOR.md` (product contract, limits, errors, examples, checklist), `apify/ACTOR.md` (Store readme), `.actor/dataset_schema.json`, `.actor/CHANGELOG.md`. `actor.json` corrected to the current spec (verified against live Apify docs 2026-12-11): `actorSpecification:1`, version `0.1`, memory min=default=max=256, `dockerfile`/`dockerContextDir:".."` monorepo root context, dataset schema linked (the obsolete `run.memoryMbytes` shape was replaced). Platform acceptance of the monorepo context remains **pending hosted verification**.
+
+**Static isolation hardening:** `browserGateFromEnv` now requires the configured binary to exist (`existsSync`) — in the static image the env binary path is absent, so even `EDGEREADER_BROWSER_ENABLED=1` misconfiguration yields gate=null → `BROWSER_DISABLED` + static results preserved (tested). Static Docker target verified in CI (binary absent, dataset written).
+
+**Security audit (static path):** no fail-open reachable in release config — robots policy is hard-coded `fail_closed` in the router (not env/input-overridable), SSRF check denies on DNS error/empty/mixed, pinned transport denies unresolved/blocked/mixed, proxy method+credential gates on plain-http, TLS verification always on, structured sanitized errors, UNTRUSTED boundaries from the shared core. Cookie/Authorization headers stripped on plain-http proxy forwards; inside CONNECT tunnels they are opaque (documented residual, fixture mode only).
+
+**Benchmarks:** `npm run bench:memory` rerun (tuned, chunked): peaks small 98 / medium 103 / large 115 / cap1m 138 / dense 178 / deep 103 / unicode 115 / gzip-cap1m 137 MiB; batch100 cap1m 145 MiB plateau; xlarge (2 MB) structured-rejected by the 1 MiB Actor profile at ~103 MiB. Latency p50: medium 13 ms → cap1m ~185–202 ms (in-process, excl. network).
+
+**Economics (proposed, not approved pricing):** see `docs/release/COST-MODEL.md` — single primary event `page-extracted` charged via `pushData(item, event)` on ok items only, synthetic start event kept at default, dataset-item synthetic removed to avoid double-charging; break-even ≈$0.00003–0.00026/result across scenarios at BRONZE prices (CU $0.20, verified from current docs); hosted metering unverified.
+
+**Dependencies/licenses:** prod audits — root 4 moderate / 0 high+critical (cheerio/css-select chain), apify 8 moderate / 0 high+critical (same chain + crawlee/apify SDK). Licenses: apify prod closure MIT/Apache/BSD/MPL-2.0/ISC/BlueOak (no LGPL in apify tree); root tree includes LGPL-3.0-or-later transitively (Worker-only, not shipped in static image). No broad upgrades performed (pinned SDK baseline).
+
+**Full gate (local):** lint 0 (70 files), typecheck ×4 lanes 0, worker 272/272, security 87/87, transport 25, policy 26, node document lane, dry-run 0 (1,674.48 KiB), apify ci/typecheck/**59/59**/build 0, cargo fmt/clippy/test 9/9, release-config check ok, Docker via CI.
+
+**Decisions:** A Static local release candidate **GO**. B Static hosted validation **PENDING** (owner authorization + private hosted run). C Static commercial publication **PENDING** (B + pricing approval). D Fixture-gated hybrid **GO**. E Arbitrary-URL hybrid **NO-GO**. Rollback: revert S6-A commits (docs/config/CI/hardening only; no runtime behavior change for static default path beyond the existsSync gate check).
+
 ## Experimental static and billing behavior
 
 - Pure core typechecked with Node 24 and Web types. Existing orchestration does not: [configuration](../../src/config.ts) and [snapshot storage](../../src/storage/snapshots.ts) use Worker D1, and the current fetch pipeline includes a stream type mismatch on the Node-only lane.

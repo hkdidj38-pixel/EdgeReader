@@ -15,6 +15,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 export interface BrowserGateConfig {
   binaryPath: string;
@@ -64,7 +65,7 @@ export function browserGateFromEnv(
 ): BrowserGateConfig | null {
   if (env.EDGEREADER_BROWSER_ENABLED !== "1") return null;
   const binaryPath = env.EDGEREADER_BROWSER_BINARY ?? "";
-  if (binaryPath === "") return null;
+  if (binaryPath === "" || !existsSync(binaryPath)) return null;
   const allowedHosts = (env.EDGEREADER_BROWSER_ALLOWED_HOSTS ?? "")
     .split(",")
     .map((h) => h.trim().toLowerCase())

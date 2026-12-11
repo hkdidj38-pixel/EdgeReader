@@ -39,6 +39,16 @@ describe("browserGateFromEnv", () => {
     expect(browserGateFromEnv({ EDGEREADER_BROWSER_ENABLED: "1" })).toBeNull();
   });
 
+  it("stays disabled when the configured binary does not exist (static image)", () => {
+    expect(
+      browserGateFromEnv({
+        EDGEREADER_BROWSER_ENABLED: "1",
+        EDGEREADER_BROWSER_BINARY: "/usr/local/bin/edgereader-browser",
+        EDGEREADER_BROWSER_ALLOWED_HOSTS: "127.0.0.1",
+      }),
+    ).toBeNull();
+  });
+
   it("parses allowed hosts (trimmed, lowercased, empties dropped)", () => {
     const gate = browserGateFromEnv({
       EDGEREADER_BROWSER_ENABLED: "1",

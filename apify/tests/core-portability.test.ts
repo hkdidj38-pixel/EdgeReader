@@ -141,9 +141,24 @@ describe("input validation", () => {
   it("actor/input schemas declare the same bounded contract", () => {
     const actor = JSON.parse(
       readFileSync(new URL("../.actor/actor.json", import.meta.url), "utf8"),
-    ) as { name: string; version: string; run: { memoryMbytes: number } };
+    ) as {
+      name: string;
+      version: string;
+      actorSpecification: number;
+      defaultMemoryMbytes: number;
+      minMemoryMbytes: number;
+      maxMemoryMbytes: number;
+      dockerContextDir: string;
+      storages: { dataset: string };
+    };
+    expect(actor.actorSpecification).toBe(1);
     expect(actor.name).toBe("edgereader-static");
-    expect(actor.run.memoryMbytes).toBe(256);
+    expect(actor.version).toMatch(/^\d+\.\d+$/);
+    expect(actor.defaultMemoryMbytes).toBe(256);
+    expect(actor.minMemoryMbytes).toBe(256);
+    expect(actor.maxMemoryMbytes).toBe(256);
+    expect(actor.dockerContextDir).toBe("..");
+    expect(actor.storages.dataset).toBe("./dataset_schema.json");
     const schema = JSON.parse(
       readFileSync(new URL("../.actor/input_schema.json", import.meta.url), "utf8"),
     ) as {

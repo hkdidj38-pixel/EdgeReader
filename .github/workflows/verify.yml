@@ -59,6 +59,8 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix apify
       - run: npm --prefix apify run typecheck
+      - name: Static release configuration check
+        run: node scripts/check-static-release.mjs
       - name: Install Rust 1.96 toolchain and build providers
         run: |
           sudo apt-get update
