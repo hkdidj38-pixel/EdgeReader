@@ -238,6 +238,18 @@ describe("document core (S1 extraction)", () => {
     expect(out.truncated).toBe(true);
   });
 
+  it("includeContentHtml:false skips serialization, all other outputs identical", () => {
+    const full = processDocument(VALID_HTML, URL0, "utf-8", TS);
+    const skipped = processDocument(VALID_HTML, URL0, "utf-8", TS, { includeContentHtml: false });
+    expect(skipped.contentHtml).toBe("");
+    expect(full.contentHtml).not.toBe("");
+    expect(skipped.markdown).toBe(full.markdown);
+    expect(skipped.metadata).toEqual(full.metadata);
+    expect(skipped.actions).toEqual(full.actions);
+    expect(skipped.limitations).toEqual(full.limitations);
+    expect(skipped.truncated).toBe(full.truncated);
+  });
+
   it("element cap throws ApiError RESOURCE_LIMIT_EXCEEDED (413)", () => {
     let html = "<html><body>";
     for (let i = 0; i < 12000; i++) html += `<div><span>${i}</span></div>`;

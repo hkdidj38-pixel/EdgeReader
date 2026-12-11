@@ -32,12 +32,22 @@ export interface DocumentOutputs {
   contentHtml: string;
 }
 
+export interface ProcessDocumentOptions {
+  /**
+   * Set false to skip serializing the sanitized content HTML (output field is
+   * "" then). Default true preserves the Worker snapshot contract exactly.
+   * The Apify Actor does not consume content HTML and passes false.
+   */
+  includeContentHtml?: boolean;
+}
+
 /** Parse and derive all outputs from one DOM parse. */
 export function processDocument(
   html: string,
   finalUrl: string,
   encodingDeclared: string | null,
   fetchedAt: string,
+  options: ProcessDocumentOptions = {},
 ): DocumentOutputs {
   const parsed = parseHtml(html);
   if ("error" in parsed) {
@@ -46,10 +56,18 @@ export function processDocument(
   const $ = parsed.root;
   const metadata = extractMetadata($, finalUrl, encodingDeclared);
   const actionMap = buildActionMap($, finalUrl);
-  const readable = selectMain($);
+  // Metadata and action-map already read the DOM above; readability may strip
+  // in place instead of cloning a second full DOM (identical outputs, measured
+  // near-cap memory reduction). This is the one canonical path for all runtimes.
+  const readable = selectMain($, { clone: false });
   const contentNode = readable.content[0];
   const md = toMarkdown($, contentNode, finalUrl);
-  const contentHtml = contentNode ? $.html(contentNode).slice(0, MAX_CONTENT_HTML_BYTES) : "";
+  const contentHtml =
+    options.includeContentHtml === false
+      ? ""
+      : contentNode
+        ? $.html(contentNode).slice(0, MAX_CONTENT_HTML_BYTES)
+        : "";
 
   const limitations: Limitation[] = [...actionMap.limitations];
   if (md.truncated) {

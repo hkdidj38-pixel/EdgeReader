@@ -54,6 +54,9 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: apify/package-lock.json
+      # Shared src/ resolves canonical deps (cheerio, hono types) from the root
+      # lockfile in this monorepo; install both lockfiles (see S4.1 CI diagnosis).
+      - run: npm ci
       - run: npm ci --prefix apify
       - run: npm --prefix apify run typecheck
       - run: npm --prefix apify test
@@ -64,4 +67,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -f apify/Dockerfile .
+      - name: Build Actor image
+        run: docker build -f apify/Dockerfile -t edgereader-static:test .
+      - name: Image runs as non-root
+        run: |
+          who="$(docker run --rm --entrypoint id edgereader-static:test -u)"
+          echo "container uid: $who"
+          test "$who" != "0"
+      - name: Run container under 256 MiB against a local fixture input
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
+          docker run --rm --memory=256m \
+            -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out:/app/storage" \
+            edgereader-static:test
+          test -f ci-out/datasets/default/000000001.json
+          grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
+          grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
+          echo "container dataset written under 256m limit:" && cat ci-out/datasets/default/000000001.json

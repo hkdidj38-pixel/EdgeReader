@@ -24,6 +24,28 @@ describe("readability", () => {
     expect(r.fallback).toBe(true);
   });
 
+  it("clone:false strips in place with identical content; default clones", () => {
+    const html = `<html><body><article>${"<p>real content word ".repeat(40)}</p><div hidden>secret</div><script>var x=1</script></article></body></html>`;
+
+    const parsedDefault = parseHtml(html);
+    if ("error" in parsedDefault) throw new Error("parse");
+    const rDefault = selectMain(parsedDefault.root);
+    // Default: caller's DOM untouched (script still present outside content).
+    expect(parsedDefault.root.html()).toContain("var x");
+    expect(parsedDefault.root.html(rDefault.content)).not.toContain("secret");
+
+    const parsedInPlace = parseHtml(html);
+    if ("error" in parsedInPlace) throw new Error("parse");
+    const rInPlace = selectMain(parsedInPlace.root, { clone: false });
+    // In-place: original DOM stripped; selected content identical to clone path.
+    expect(parsedInPlace.root.html()).not.toContain("var x");
+    expect(parsedInPlace.root.html(rInPlace.content)).toBe(
+      parsedDefault.root.html(rDefault.content),
+    );
+    expect(rInPlace.confidence).toBe(rDefault.confidence);
+    expect(rInPlace.fallback).toBe(rDefault.fallback);
+  });
+
   it("strips hidden and script content", () => {
     const html = `<html><body><article>${"<p>real content word ".repeat(40)}</p><div hidden>secret</div><script>var x=1</script></article></body></html>`;
     const parsed = parseHtml(html);

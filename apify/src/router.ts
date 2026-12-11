@@ -31,6 +31,22 @@ export const MAX_ACTOR_URLS = 100;
 /** URL bound matching the REST/MCP open schemas. */
 export const MAX_ACTOR_URL_LENGTH = 8192;
 
+/**
+ * Server-defined Actor resource profile (S4.1, owner-decision-gated): encoded
+ * and decoded caps of 1 MiB — half the Worker limits — chosen from measured
+ * fresh-process memory (see scripts/memory-benchmark.mjs): with the S4.1
+ * optimizations retained, a 1 MiB envelope fits the 256 MiB target under the
+ * runtime allocator settings in apify/Dockerfile, while near-2 MiB documents
+ * do not. Worker limits (2 MiB / 3 MiB) are unchanged; this profile applies
+ * only when the caller does not inject test limits, and Actor input cannot
+ * override it (validateActorInput rejects limit fields). Documents over the
+ * profile return structured RESOURCE_LIMIT_EXCEEDED outcomes.
+ */
+export const ACTOR_FETCH_LIMITS: Partial<FetchLimits> = {
+  maxCompressedBytes: 1024 * 1024,
+  maxDecompressedBytes: 1024 * 1024,
+};
+
 export const OUTPUT_FIELDS = ["markdown", "metadata", "actions", "limitations", "truncated"] as const;
 export type OutputField = (typeof OUTPUT_FIELDS)[number];
 
@@ -196,7 +212,7 @@ export async function processUrl(
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
     ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
     ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
-    ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
+    limits: deps.fetchLimits ?? ACTOR_FETCH_LIMITS,
     destinationPolicy,
   });
   if (!fetched.ok) {
@@ -206,7 +222,10 @@ export async function processUrl(
   let outputs;
   try {
     const fetchedAt = deps.now ? deps.now() : new Date().toISOString();
-    outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared, fetchedAt);
+    // Actor output contract has no content-HTML field: skip serialization.
+    outputs = processDocument(fetched.body, fetched.finalUrl, fetched.encodingDeclared, fetchedAt, {
+      includeContentHtml: false,
+    });
   } catch (err) {
     const code = err instanceof ApiError ? err.code : "UPSTREAM_FAILURE";
     return errorItem(index, requestedUrl, code);

@@ -14,9 +14,10 @@
     "typecheck": "tsc --noEmit",
     "typecheck:node": "tsc -p tsconfig.node.json",
     "test:node": "node scripts/node-document-check.mjs",
-    "typecheck:transport": "tsc -p apify/tsconfig.json",
+    "typecheck:transport": "tsc -p apify/tsconfig.transport.json",
     "test:transport": "node scripts/node-transport-check.mjs",
     "test:policy": "node scripts/node-policy-check.mjs",
+    "bench:memory": "node scripts/memory-benchmark.mjs",
     "test": "vitest run",
     "test:security": "vitest run tests/security/",
     "test:coverage": "vitest run --config vitest.coverage.config.ts"

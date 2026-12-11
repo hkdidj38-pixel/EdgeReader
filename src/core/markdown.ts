@@ -49,17 +49,22 @@ function attr(node: DomNode, name: string): string | undefined {
   return node.attribs?.[name];
 }
 
+const ESCAPE_MAP: Record<string, string> = {
+  "\\": "\\\\",
+  "`": "\\`",
+  "*": "\\*",
+  _: "\\_",
+  "[": "\\[",
+  "]": "\\]",
+  "<": "\\<",
+  ">": "\\>",
+  "|": "\\|",
+};
+
 function escapeText(s: string): string {
-  return s
-    .replace(/\\/g, "\\\\")
-    .replace(/`/g, "\\`")
-    .replace(/\*/g, "\\*")
-    .replace(/_/g, "\\_")
-    .replace(/\[/g, "\\[")
-    .replace(/\]/g, "\\]")
-    .replace(/</g, "\\<")
-    .replace(/>/g, "\\>")
-    .replace(/\|/g, "\\|");
+  // Single-pass equivalent of the previous nine chained replaces (each source
+  // char mapped once; introduced backslashes are never re-processed).
+  return s.replace(/[\\`*_[\]<>|]/g, (ch) => ESCAPE_MAP[ch] as string);
 }
 
 function escapeBlockStart(s: string): string {
@@ -284,14 +289,19 @@ function renderChildrenBlocks(node: DomNode, base: string): string {
 }
 
 function stripTrailingWhitespace(markdown: string): string {
-  return markdown
-    .split("\n")
-    .map((line) => {
-      let end = line.length;
-      while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
-      return line.slice(0, end);
-    })
-    .join("\n");
+  // Equivalent to trimming spaces/tabs at each line end, without allocating a
+  // line array and rejoined copy of a potentially multi-MB string.
+  return markdown.replace(/[ \t]+$/gm, "");
+}
+
+/** UTF-8 byte length by code point (lone surrogates count 3, matching TextEncoder). */
+function utf8ByteLength(s: string): number {
+  let bytes = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) as number;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return bytes;
 }
 
 function normalize(markdown: string): string {
@@ -303,13 +313,14 @@ function normalize(markdown: string): string {
 export function toMarkdown(_$: CheerioAPI, content: unknown, sourceUrl: string): MarkdownResult {
   const node = asNode(content);
   const full = normalize(renderChildrenBlocks(node, sourceUrl));
-  const bytes = new TextEncoder().encode(full).byteLength;
-  if (bytes <= MAX_MARKDOWN_BYTES) return { markdown: full, truncated: false };
-  // Truncate on a code-point boundary.
+  if (utf8ByteLength(full) <= MAX_MARKDOWN_BYTES) return { markdown: full, truncated: false };
+  // Truncate on a code-point boundary using arithmetic byte counts (no
+  // per-character TextEncoder allocations on multi-MB inputs).
   let out = "";
   let count = 0;
   for (const ch of full) {
-    const b = new TextEncoder().encode(ch).byteLength;
+    const cp = ch.codePointAt(0) as number;
+    const b = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
     if (count + b > MAX_MARKDOWN_BYTES) break;
     count += b;
     out += ch;
