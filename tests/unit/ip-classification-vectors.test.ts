@@ -5,8 +5,8 @@
  * both test suites (CI runs both).
  */
 import { describe, expect, it } from "vitest";
-import { classifyAddress } from "../../src/core/url-policy";
 import vectors from "../../docs/security/ip-classification-vectors.json";
+import { classifyAddress } from "../../src/core/url-policy";
 
 describe("IP classification conformance vectors", () => {
   it("classifyAddress matches every canonical vector", () => {
