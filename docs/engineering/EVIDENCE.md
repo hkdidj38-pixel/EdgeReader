@@ -84,6 +84,32 @@ Fixture outcomes (`npm run test:policy`, 26 checks): allow/deny initial; deny wi
 
 **S4 decision: GO** for the next local implementation phase only — shared policy implemented, redirect destinations checked pre-request with zero-request proof, robots fail-closed, Node connection-time binding verified at the transport boundary (resolve-once, classify-all, dial-IP, Host/SNI, TLS on), Worker + transport regressions green, limitations documented. This is not authorization for hosted production execution. Remaining blockers for any hosted arbitrary-URL use: S4 Actor packaging/review, private hosted validation, and the unchanged Worker TOCTOU residual (`guarantee: "none"`). Rollback: revert the S3 commits on the stacked branch (restores initial-only robots pre-checks); no schema/migration/secret/wire change to undo.
 
+## S4 implementation verification (stacked feature branch, not merged) — PARTIAL
+
+Dependency gate: PRs #14/#15/#16 all OPEN drafts, MERGEABLE/CLEAN, CI SUCCESS, heads `f1620e0`/`c8354ee`/`6002fd2a5e7f1c885a4df9de9af8497be97325f5` (== reported), unmerged ⇒ branch `feature/s4-static-apify-actor` stacked from `6002fd2`, PR targeted at the S3 branch. Code commit `be58377640774853f0b9f90dc2db2bf8863678df`. Host: Linux x86_64, Node **24.22.1**, npm **11.19.1**. Baseline on S3 head: lint/typechecks 0, test 269/269, security 87/87, test:node/transport/policy 0, dry-run 0 (1,672.81 KiB / 335.31 KiB gzip). **Docker is unavailable in this sandbox** (`docker: command not found`, no podman/buildah): the image build/run gate is **unverified** — see blockers.
+
+Architecture/contracts: `apify/src/router.ts` validates bounded input (1..100 URLs ≤8192 chars, `mode:"static"` only, optional `outputFields` subset; unknown fields incl. headers/credentials/proxy/policy/limit overrides rejected with `INVALID_INPUT` before any network use; `.actor/input_schema.json` mirrors this with `additionalProperties:false`), then sequentially per URL: canonicalize → shared destination policy (robots fail-closed) → pinned Node transport + shared fetcher (dual caps, timeouts, redirect cap) → `core/document.processDocument`. Output `schemaVersion:1` items carry index, requestedUrl, finalUrl, status, and on success markdown/metadata/actions/limitations/truncated (untrusted boundaries preserved), on failure a sanitized fixed-message `error{code,message}` — exactly one per accepted input, stable order, streamed incrementally to the dataset. `apify/src/main.ts` is SDK lifecycle only (init/getInput/openDataset/pushData/exit, `Actor.fail` on sanitized input failure); no charging calls, no token locally, no D1/Worker globals. Dependencies pinned exact: `apify@4.0.0` (client 3.0.0 per SDK system-info banner; crawlee 4.0.0 transitive, unused by Actor code paths beyond SDK internals), dev `typescript@5.9.3`, `esbuild@0.28.2`, `vitest@4.1.12`. Bundle: esbuild ESM 379.8 KiB, `apify` external. Built `dist/main.js` executed locally: valid batch exits 0, missing-input exits 1, outcomes land in local dataset storage.
+
+Local SDK evidence (`npm --prefix apify test`, 28 tests, plain Node vitest): portability goldens equal `processDocument` outputs; localhost identity/gzip/deflate/Brotli decode-once, exact/minus-one dual caps, unsupported content type, robots + redirect-destination denial with zero page hits, per-hop timeout; real SDK storage: two runs (named datasets `run-a`/`run-b`, tmp storage, `INPUT.json` readback) produce deep-equal stored items for a mixed 5-URL batch (ok, ok-malformed, ROBOTS_DISALLOWED, INVALID_INPUT, UNSUPPORTED_CONTENT_TYPE) in stable index order. Root vitest now excludes `apify/**` (an initial S4 draft that let workerd discover Actor tests failed 11 — fixed by exclusion, Worker suite back to exact 269).
+
+Memory (methodology: fresh Node process per fixture, scripted in-memory transport, 10 sequential URLs each, `/proc/self/status` VmHWM peak; sandbox `process.resourceUsage().maxRSS` is non-informative here): imports baseline ≈105 MiB; small 253 B/doc ≈105 MiB peak; medium 51 KB/doc ≈115 MiB; large 403 KB/doc ≈151 MiB; xlarge 2.0 MB/doc ≈413 MiB default heap, ≈341 MiB with `--max-old-space-size=128` (set in the Dockerfile runtime env as a mitigation). The 256 MiB engineering target is **missed at near-cap document sizes**; treat as a hosted-sizing blocker, not a guarantee either way.
+
+| Local command | Exit | Observation |
+|---|---:|---|
+| `npm ci` (root) / `npm --prefix apify ci` | 0 / 0 | Both lockfiles install clean |
+| `npm run lint` | 0 | 69 files |
+| `npm run typecheck` / `typecheck:node` / `typecheck:transport` / `npm --prefix apify run typecheck` | 0 | All lanes |
+| `npm test` | 0 | 269/269 across 28 files |
+| `npm run test:security` | 0 | 87/87 |
+| `npm run test:node` / `test:transport` / `test:policy` | 0 | S1/S2/S3 checks unchanged |
+| `npm run dry-run` | 0 | 1,672.81 KiB / 335.31 KiB gzip (unchanged) |
+| `npm --prefix apify test` | 0 | 28/28 across 3 files (real local SDK storage) |
+| `npm --prefix apify run build` | 0 | `dist/main.js` 379.8 KiB ESM bundle |
+| `docker build -f apify/Dockerfile .` | 127 | **NOT RUN — docker unavailable in sandbox; image unverified** |
+| `git diff --check` | 0 | Clean |
+
+**S5 decision: NO-GO.** Blockers: (1) Docker image build/runtime unverified locally (CI `actor-image` lane added in `.github/workflows/verify.yml` but not observed here); (2) near-cap peak memory exceeds the 256 MiB target. Everything else — local SDK execution, dataset reproducibility, shared-core reuse, input/output contracts, resource limits, Worker/transport/security regressions — passes. Rollback: revert the S4 commits on the stacked branch; no Worker/schema/secret change to undo.
+
 ## Experimental static and billing behavior
 
 - Pure core typechecked with Node 24 and Web types. Existing orchestration does not: [configuration](../../src/config.ts) and [snapshot storage](../../src/storage/snapshots.ts) use Worker D1, and the current fetch pipeline includes a stream type mismatch on the Node-only lane.
