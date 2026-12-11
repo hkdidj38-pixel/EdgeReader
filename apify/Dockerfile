@@ -18,6 +18,23 @@ COPY apify/src ./apify/src
 COPY apify/tsconfig.json ./apify/tsconfig.json
 RUN npm --prefix apify run build
 
+# Static release target (S6.1 integration candidate): identical Actor bundle
+# with no browser binary or libraries, and no EDGEREADER_BROWSER_* env wiring.
+# Build explicitly: docker build --target runtime-static -f apify/Dockerfile .
+FROM node:24-alpine AS runtime-static
+WORKDIR /app
+COPY apify/package.json apify/package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=builder /repo/apify/dist ./dist
+COPY apify/.actor ./.actor
+RUN mkdir -p /app/storage && chown -R node:node /app
+USER node
+ENV NODE_ENV=production \
+    NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4 \
+    MALLOC_ARENA_MAX=2 \
+    APIFY_LOCAL_STORAGE_DIR=/app/storage
+CMD ["node", "dist/main.js"]
+
 FROM node:24-alpine AS runtime
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
