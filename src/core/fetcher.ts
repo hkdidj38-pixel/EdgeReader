@@ -142,6 +142,12 @@ export interface FetchOptions {
    * so counting it would double-count the same destination.
    */
   hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
+  /**
+   * Deployment-level single-label-host allowance (config), threaded into
+   * every per-hop canonicalization so the fetcher cannot silently
+   * re-reject hosts the pipeline canonicalizer accepted. Default false.
+   */
+  allowSingleLabelHosts?: boolean;
 }
 
 const PAGE_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
@@ -174,14 +180,39 @@ class ResourceLimitError extends Error {}
  * Decoding runs exactly once via the injected decoder. Returns the decoded
  * text. Throws ResourceLimitError on cap breach; always releases the stream.
  */
+/**
+ * Text decoder for the declared charset: TextDecoder throws RangeError
+ * for unsupported labels, in which case we fall back to UTF-8 (and report
+ * UTF-8). The returned label is the decoder actually used, so metadata
+ * never claims a charset the body was not decoded with.
+ */
+function makeTextDecoder(declaredCharset: string | null): { decoder: TextDecoder; label: string } {
+  if (declaredCharset) {
+    try {
+      const decoder = new TextDecoder(declaredCharset);
+      return { decoder, label: decoder.encoding };
+    } catch {
+      /* unsupported label: fall through to UTF-8 */
+    }
+  }
+  return { decoder: new TextDecoder("utf-8"), label: "utf-8" };
+}
+
 async function consumeBody(
   res: TransportResponse,
   encoding: string,
   limits: FetchLimits,
   signal: AbortSignal,
   decodeBody: BodyDecoder = webBodyDecoder,
-): Promise<{ text: string; compressed: number; decompressed: number }> {
-  if (!res.body) return { text: "", compressed: 0, decompressed: 0 };
+  declaredCharset: string | null = null,
+): Promise<{ text: string; compressed: number; decompressed: number; encodingUsed: string }> {
+  if (!res.body)
+    return {
+      text: "",
+      compressed: 0,
+      decompressed: 0,
+      encodingUsed: makeTextDecoder(declaredCharset).label,
+    };
   let compressed = 0;
   const counting = res.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -194,7 +225,7 @@ async function consumeBody(
   );
   const source = decodeBody(counting, encoding);
   const reader = source.getReader();
-  const decoder = new TextDecoder("utf-8");
+  const { decoder, label: encodingUsed } = makeTextDecoder(declaredCharset);
   let decompressed = 0;
   let text = "";
   try {
@@ -209,7 +240,7 @@ async function consumeBody(
       if (text.length > limits.maxDecompressedBytes) throw new ResourceLimitError("decompressed");
     }
     text += decoder.decode();
-    return { text, compressed, decompressed };
+    return { text, compressed, decompressed, encodingUsed };
   } finally {
     try {
       await reader.cancel();
@@ -285,20 +316,48 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
     ...(reason ? { reason } : {}),
   });
 
+  // Race a pre-network await (SSRF check, destination policy) against the
+  // total deadline: those awaits were previously unbounded by
+  // totalTimeoutMs (the abort was only noticed after they returned), so a
+  // slow policy/robots evaluation silently exceeded the advertised total.
+  const raceDeadline = async <T>(p: Promise<T>): Promise<T> => {
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new DOMException("aborted", "AbortError"));
+      if (controller.signal.aborted) onAbort();
+      else controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([p, aborted]);
+    } finally {
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+    }
+  };
+
   try {
     let currentUrl = input;
+    // Redirect handling may downgrade POST to GET (301/302/303); method and
+    // body are therefore mutable per-hop state, never replayed blindly.
+    let currentMethod: "GET" | "POST" = method;
+    let currentBody: string | undefined = options.body;
     let redirectCount = 0;
     for (let hop = 0; ; hop++) {
       if (controller.signal.aborted) {
         return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
       }
-      const canonical = canonicalize(currentUrl);
+      const canonical = canonicalize(currentUrl, options.allowSingleLabelHosts ?? false);
       if (canonical.error || !canonical.url) return fail("INVALID_INPUT", hop);
       const url = canonical.url;
 
       // SSRF precheck (skipped for IP literals which are classified above/inline).
       if (!isIpLiteral(url.hostname)) {
-        const decision = await ssrfCheckFn(url.hostname, hop);
+        let decision: SsrfDecision;
+        try {
+          decision = await raceDeadline(ssrfCheckFn(url.hostname, hop));
+        } catch {
+          if (controller.signal.aborted) return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
+          return fail("INVALID_INPUT", hop, "ssrf:error");
+        }
         if (decision.decision !== "allow") {
           return fail("INVALID_INPUT", hop, `ssrf:${decision.reason}`);
         }
@@ -330,8 +389,9 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
       if (mode !== "robots" && options.destinationPolicy) {
         let verdict: DestinationVerdict;
         try {
-          verdict = await options.destinationPolicy(url, hop, mode);
+          verdict = await raceDeadline(options.destinationPolicy(url, hop, mode));
         } catch {
+          if (controller.signal.aborted) return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
           return fail("INVALID_INPUT", hop, "policy-error");
         }
         if (!verdict.allowed) {
@@ -348,27 +408,39 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
       }, limits.perHopTimeoutMs);
 
       let res: TransportResponse;
-      const requestHeaders: Record<string, string> = { ...FIXED_HEADERS, ...options.headers };
-      if (method === "POST") {
-        requestHeaders["Content-Type"] =
-          options.headers?.["Content-Type"] ?? "application/x-www-form-urlencoded";
+      // Caller headers are a footgun, not a feature: credential headers are
+      // dropped on every path and fixed headers always win over caller
+      // values (the Node transport additionally allowlists). No production
+      // caller passes headers; this pins that invariant at the fetcher.
+      const filteredHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(options.headers ?? {})) {
+        const lk = k.toLowerCase();
+        if (lk === "authorization" || lk === "cookie" || lk === "proxy-authorization") continue;
+        filteredHeaders[k] = v;
+      }
+      const callerContentType = Object.entries(filteredHeaders).find(
+        ([k]) => k.toLowerCase() === "content-type",
+      )?.[1];
+      const requestHeaders: Record<string, string> = { ...filteredHeaders, ...FIXED_HEADERS };
+      if (currentMethod === "POST") {
+        requestHeaders["Content-Type"] = callerContentType ?? "application/x-www-form-urlencoded";
       }
       const doRequest = async (): Promise<TransportResponse> => {
         if (options.transportFn) {
           return options.transportFn(url.toString(), {
-            method,
+            method: currentMethod,
             headers: requestHeaders,
-            ...(method === "POST" ? { body: options.body ?? "" } : {}),
+            ...(currentMethod === "POST" ? { body: currentBody ?? "" } : {}),
             signal: controller.signal,
           });
         }
         const baseInit: RequestInit = {
-          method,
+          method: currentMethod,
           headers: requestHeaders,
           redirect: "manual",
           signal: controller.signal,
         };
-        if (method === "POST") baseInit.body = options.body ?? "";
+        if (currentMethod === "POST") baseInit.body = currentBody ?? "";
         return responseToTransport(await fetchFn(url.toString(), baseInit));
       };
       try {
@@ -376,8 +448,25 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
       } catch (_err) {
         if (perHopTimer) clearTimeout(perHopTimer);
         if (controller.signal.aborted) return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
-        // one bounded retry for idempotent GET on transient network error
-        if (method === "GET" && hop === 0) {
+        // one bounded retry for idempotent GET on transient network error;
+        // the SSRF precheck is re-run so DNS cannot rebind between attempts
+        if (currentMethod === "GET" && hop === 0) {
+          if (!isIpLiteral(url.hostname)) {
+            let reDecision: SsrfDecision;
+            try {
+              reDecision = await raceDeadline(ssrfCheckFn(url.hostname, hop));
+            } catch {
+              if (controller.signal.aborted) return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
+              return fail("UPSTREAM_FAILURE", hop, "network");
+            }
+            if (reDecision.decision !== "allow") {
+              return fail("INVALID_INPUT", hop, `ssrf:${reDecision.reason}`);
+            }
+          }
+          perHopTimer = setTimeout(() => {
+            timedOutBy = "perHop";
+            controller.abort();
+          }, limits.perHopTimeoutMs);
           try {
             res = await doRequest();
           } catch {
@@ -387,7 +476,9 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           return fail("UPSTREAM_FAILURE", hop, "network");
         }
       }
-      if (perHopTimer) clearTimeout(perHopTimer);
+      // Per-hop timer intentionally stays armed through body consumption
+      // (cleared on redirect/error exits and in the outer finally): a slow
+      // body must be bounded by the per-hop deadline, not only by total.
 
       if (controller.signal.aborted) return fail("TIMEOUT", hop, timedOutBy ?? "aborted");
 
@@ -407,8 +498,25 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         if (options.onRedirect && !options.onRedirect(currentUrl, location)) {
           return fail("UPSTREAM_FAILURE", hop, "cross-authority-redirect");
         }
+        // POST redirect safety: an authorization token binds one exact
+        // origin; the fetcher must never replay the body elsewhere.
+        // 301/302/303 downgrade POST to GET (body dropped); 307/308 keep
+        // method+body only same-origin; https->http POST is always denied.
+        const nextUrl = new URL(location, url);
+        if (currentMethod === "POST") {
+          if (url.protocol === "https:" && nextUrl.protocol === "http:") {
+            return fail("UPSTREAM_FAILURE", hop, "post-downgrade-redirect");
+          }
+          if (res.status === 301 || res.status === 302 || res.status === 303) {
+            currentMethod = "GET";
+            currentBody = undefined;
+          } else if ((res.status === 307 || res.status === 308) && nextUrl.origin !== url.origin) {
+            return fail("UPSTREAM_FAILURE", hop, "post-cross-origin-redirect");
+          }
+        }
+        if (perHopTimer) clearTimeout(perHopTimer);
         redirectCount++;
-        currentUrl = new URL(location, url).toString();
+        currentUrl = nextUrl.toString();
         continue;
       }
 
@@ -463,7 +571,12 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         return fail("UPSTREAM_FAILURE", hop, "bad-encoding");
       }
 
-      let consumed: { text: string; compressed: number; decompressed: number };
+      let consumed: {
+        text: string;
+        compressed: number;
+        decompressed: number;
+        encodingUsed: string;
+      };
       try {
         consumed = await consumeBody(
           res,
@@ -471,6 +584,7 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           limits,
           controller.signal,
           options.decodeBody ?? webBodyDecoder,
+          declaredCharset(res),
         );
       } catch (err) {
         if (err instanceof ResourceLimitError)
@@ -481,7 +595,9 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
 
       const declared = declaredCharset(res);
       const bom = consumed.text.charCodeAt(0) === 0xfeff ? "utf-8" : null;
-      const encodingUsed = declared ?? bom ?? "utf-8";
+      // Report the decoder actually used (declared charset when supported,
+      // else UTF-8) — never echo a declared charset we did not decode with.
+      const encodingUsed = consumed.encodingUsed;
       const body = bom ? consumed.text.slice(1) : consumed.text;
       return {
         ok: true,

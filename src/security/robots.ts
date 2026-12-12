@@ -155,25 +155,42 @@ export function extractCrawlDelay(text: string): number | null {
   return null;
 }
 
-/** Select the most specific group for a user-agent token (RFC 9309 §2.2). */
+/**
+ * Select the most specific group(s) for a user-agent token (RFC 9309 §2.2).
+ * When several groups match at the same specificity (including duplicate
+ * `*` groups), their rules are MERGED: keeping only the first/last such
+ * group silently dropped robots rules from the others.
+ */
 export function selectGroup(groups: RobotsGroup[], userAgent: string): RobotsGroup | null {
   const ua = userAgent.toLowerCase();
-  let best: RobotsGroup | null = null;
-  let bestLen = 0;
-  let star: RobotsGroup | null = null;
+  let bestLen = -1;
+  let specific: RobotsGroup[] = [];
+  const star: RobotsGroup[] = [];
   for (const g of groups) {
     for (const agent of g.agents) {
       if (agent === "*") {
-        star = g;
+        if (!star.includes(g)) star.push(g);
         continue;
       }
-      if (ua.includes(agent) && agent.length > bestLen) {
-        best = g;
-        bestLen = agent.length;
+      if (ua.includes(agent)) {
+        if (agent.length > bestLen) {
+          bestLen = agent.length;
+          specific = [g];
+        } else if (agent.length === bestLen && !specific.includes(g)) {
+          specific.push(g);
+        }
       }
     }
   }
-  return best ?? star;
+  const chosen = specific.length > 0 ? specific : star;
+  if (chosen.length === 0) return null;
+  const first = chosen[0] as RobotsGroup;
+  if (chosen.length === 1) return first;
+  return {
+    agents: chosen.flatMap((g) => g.agents),
+    allow: chosen.flatMap((g) => g.allow),
+    disallow: chosen.flatMap((g) => g.disallow),
+  };
 }
 
 function compileRule(pattern: string): { regex: RegExp; length: number; raw: string } | null {

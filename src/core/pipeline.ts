@@ -43,18 +43,21 @@ export function pageFetchOptionsFromEnv(
   init: { method: "GET" | "POST"; body?: string },
 ): Parameters<typeof fetchPage>[1] {
   const deps = transportDepsFromEnv(env);
+  const config = loadConfig(env);
   return {
     method: init.method,
     hostRateCheck: checkHostRate,
+    allowSingleLabelHosts: config.allowSingleLabelHosts,
     ...(init.body !== undefined ? { body: init.body } : {}),
     ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
     ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
     ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
     destinationPolicy: createDestinationPolicy(
-      { robotsPolicy: loadConfig(env).robotsPolicy },
+      { robotsPolicy: config.robotsPolicy },
       {
         ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
         ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+        allowSingleLabelHosts: config.allowSingleLabelHosts,
       },
     ),
   };
@@ -146,6 +149,7 @@ export async function openUrl(
     // Per-host destination limiting (EDR-005): shared isolate limiter, one
     // check per page-mode hop inside the fetcher. Isolate-local best-effort.
     hostRateCheck: effective.hostRateCheck ?? checkHostRate,
+    allowSingleLabelHosts: config.allowSingleLabelHosts,
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {
@@ -154,6 +158,7 @@ export async function openUrl(
         ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
         ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
         ...(effective.fetchLimits ? { fetchLimits: effective.fetchLimits } : {}),
+        allowSingleLabelHosts: config.allowSingleLabelHosts,
       },
     ),
   });

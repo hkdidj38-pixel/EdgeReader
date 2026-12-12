@@ -168,4 +168,20 @@ describe("url-policy parser differentials", () => {
     expect(new URL("http://2130706433/").hostname).toBe("127.0.0.1");
     expect(new URL("http://0x7f.0.0.1/").hostname).toBe("127.0.0.1");
   });
+
+  it("requires scheme/port agreement", () => {
+    expect(canonicalize("https://example.com:80/").error).not.toBeNull();
+    expect(canonicalize("http://example.com:443/").error).not.toBeNull();
+    expect(canonicalize("http://example.com:80/").error).toBeNull();
+    expect(canonicalize("https://example.com:443/").error).toBeNull();
+    expect(canonicalize("https://example.com/").error).toBeNull();
+  });
+
+  it("classifies IPv4-compatible and malformed IPv6 as blocked (fail closed)", () => {
+    expect(classifyAddress("::7f00:1")).toBe("blocked");
+    expect(classifyAddress("::127.0.0.1")).toBe("blocked");
+    expect(classifyAddress("0:0:0:0:0:0:7f00:1")).toBe("blocked");
+    expect(classifyAddress("2001:-1::1")).toBe("blocked");
+    expect(classifyAddress("::1:0:0:0:0")).toBe("public");
+  });
 });

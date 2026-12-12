@@ -38,6 +38,8 @@ export interface DestinationPolicyDeps {
    * Server-defined only; never caller-supplied.
    */
   fetchLimits?: Partial<FetchLimits>;
+  /** Threaded into the robots fetch so single-label hosts allowed by deployment config are not re-rejected there. */
+  allowSingleLabelHosts?: boolean;
 }
 
 /** Build the shared destination policy consulted before every page request hop. */
@@ -62,6 +64,7 @@ export function createDestinationPolicy(
           ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
           ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
           ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
+          ...(deps.allowSingleLabelHosts ? { allowSingleLabelHosts: true } : {}),
         },
       });
       if (robots.allowed) return { allowed: true };

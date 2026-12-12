@@ -173,4 +173,190 @@ describe("fetcher", () => {
     expect(r.ok).toBe(true);
     expect(seen).toEqual([]);
   });
+
+  // --- POST redirect safety (token binds one exact origin; body must
+  // never be replayed cross-origin or over a plaintext downgrade) ---
+  function postSequence(status: number, location: string) {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchFn = async (input: unknown, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method ?? "GET", body: init?.body });
+      if (calls.length === 1) {
+        return new Response("", { status, headers: { location } });
+      }
+      return new Response("<html><body>landed</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+    return { calls, fetchFn: fetchFn as typeof fetch };
+  }
+
+  it.each([301, 302, 303])("POST %i redirect converts to GET and drops body", async (status) => {
+    const { calls, fetchFn } = postSequence(status, "/other");
+    const r = await fetchPage("https://93.184.216.34/submit", {
+      method: "POST",
+      body: "secretfield=hunter2",
+      fetchFn,
+    });
+    expect(r.ok).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.method).toBe("GET");
+    expect(calls[1]?.body).toBeUndefined();
+  });
+
+  it("POST 307 same-origin preserves method and body", async () => {
+    const { calls, fetchFn } = postSequence(307, "/other");
+    const r = await fetchPage("https://93.184.216.34/submit", {
+      method: "POST",
+      body: "a=1",
+      fetchFn,
+    });
+    expect(r.ok).toBe(true);
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.body).toBe("a=1");
+  });
+
+  it("POST 307 cross-origin is denied without a second request", async () => {
+    const { calls, fetchFn } = postSequence(307, "https://93.184.216.35/other");
+    const r = await fetchPage("https://93.184.216.34/submit", {
+      method: "POST",
+      body: "secretfield=hunter2",
+      fetchFn,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toBe("post-cross-origin-redirect");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("POST https->http redirect is denied without a second request", async () => {
+    const { calls, fetchFn } = postSequence(302, "http://93.184.216.34/other");
+    const r = await fetchPage("https://93.184.216.34/submit", {
+      method: "POST",
+      body: "secretfield=hunter2",
+      fetchFn,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toBe("post-downgrade-redirect");
+    expect(calls).toHaveLength(1);
+  });
+
+  // --- advertised timeouts must bound pre-network awaits and the body ---
+  it("total deadline bounds a slow destination policy", async () => {
+    const started = Date.now();
+    const r = await fetchPage("https://93.184.216.34/", {
+      fetchFn: async () =>
+        new Response("<html>ok</html>", { headers: { "content-type": "text/html" } }),
+      limits: { totalTimeoutMs: 100, perHopTimeoutMs: 5_000 },
+      destinationPolicy: async () => {
+        await new Promise((res) => setTimeout(res, 600));
+        return { allowed: true };
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("TIMEOUT");
+  }, 5_000);
+
+  it("total deadline bounds a slow SSRF check", async () => {
+    const started = Date.now();
+    const r = await fetchPage("https://slow.example/", {
+      fetchFn: async () =>
+        new Response("<html>ok</html>", {
+          headers: { "content-type": "text/html" },
+        }),
+      limits: { totalTimeoutMs: 100, perHopTimeoutMs: 5_000 },
+      ssrfCheckFn: async () => {
+        await new Promise((res) => setTimeout(res, 600));
+        return { decision: "allow" as const, reason: "test", resolved: [] };
+      },
+    });
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("TIMEOUT");
+  }, 5_000);
+
+  it("per-hop deadline bounds a slow body", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode("<html><body>slow</body></html>"));
+          controller.close();
+        }, 350);
+      },
+    });
+    const r = await fetchPage("https://93.184.216.34/", {
+      fetchFn: async () =>
+        new Response(stream, { status: 200, headers: { "content-type": "text/html" } }),
+      limits: { perHopTimeoutMs: 50, totalTimeoutMs: 5_000 },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("TIMEOUT");
+  }, 5_000);
+
+  // --- charset is decoded as declared and reported truthfully ---
+  it("decodes windows-1252 bodies with the declared charset", async () => {
+    const bytes = new Uint8Array([
+      ...new TextEncoder().encode("<html><body>"),
+      0x93,
+      ..."quotes".split("").map((c) => c.charCodeAt(0)),
+      0x94,
+      ...new TextEncoder().encode("</body></html>"),
+    ]);
+    const r = await fetchOf(
+      () =>
+        new Response(bytes, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=windows-1252" },
+        }),
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.body).toContain("\u201Cquotes\u201D");
+      expect(r.encodingUsed).toBe("windows-1252");
+      expect(r.encodingDeclared).toBe("windows-1252");
+    }
+  });
+
+  // --- fixed headers win; caller credentials never reach the wire ---
+  it("strips credential headers and fixed headers win", async () => {
+    let seen: Record<string, string> = {};
+    const r = await fetchPage("https://93.184.216.34/", {
+      fetchFn: async (_input: unknown, init?: RequestInit) => {
+        seen = (init?.headers ?? {}) as Record<string, string>;
+        return new Response("<html>ok</html>", { headers: { "content-type": "text/html" } });
+      },
+      headers: {
+        Authorization: "Bearer secret",
+        Cookie: "a=b",
+        "User-Agent": "evil",
+        "X-Custom": "1",
+      },
+    });
+    expect(r.ok).toBe(true);
+    const keys = Object.keys(seen).map((k) => k.toLowerCase());
+    expect(keys).not.toContain("authorization");
+    expect(keys).not.toContain("cookie");
+    expect(seen["User-Agent"]).toContain("EdgeReader/1.0");
+    expect(seen["X-Custom"]).toBe("1");
+  });
+
+  // --- ALLOW_SINGLE_LABEL_HOSTS is honored end-to-end by the fetcher ---
+  it("single-label hosts require the deployment flag in the fetcher", async () => {
+    const spy = vi.fn(
+      async () => new Response("<html>ok</html>", { headers: { "content-type": "text/html" } }),
+    );
+    const denied = await fetchPage("http://intranet/", {
+      fetchFn: spy as typeof fetch,
+      ssrfCheckFn: allowSsrf,
+    });
+    expect(denied.ok).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    const allowed = await fetchPage("http://intranet/", {
+      fetchFn: spy as typeof fetch,
+      ssrfCheckFn: allowSsrf,
+      allowSingleLabelHosts: true,
+    });
+    expect(allowed.ok).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
 });

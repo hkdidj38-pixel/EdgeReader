@@ -207,6 +207,23 @@ describe("robots fetch policy", () => {
     expect(allowed.allowed).toBe(true);
   });
 
+  // Duplicate groups at equal specificity merge their rules (RFC 9309):
+  // keeping only first/last silently dropped earlier Disallow rules.
+  it("merges duplicate wildcard groups", () => {
+    const g = parseRobots("User-agent: *\nDisallow: /first\n\nUser-agent: *\nDisallow: /second\n");
+    expect(isPathAllowed(g, "EdgeReader", "/first").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/second").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/third").allowed).toBe(true);
+  });
+
+  it("merges duplicate specific-agent groups", () => {
+    const g = parseRobots(
+      "User-agent: EdgeReader\nDisallow: /a\n\nUser-agent: EdgeReader\nDisallow: /b\n\nUser-agent: *\nAllow: /\n",
+    );
+    expect(isPathAllowed(g, "EdgeReader", "/a").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/b").allowed).toBe(false);
+  });
+
   // F10: cache is hard-bounded; inserting past the bound evicts oldest-first.
   it("cache never exceeds ROBOTS_MAX_CACHE_ENTRIES", async () => {
     clearRobotsCache();

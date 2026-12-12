@@ -46,17 +46,23 @@ export function ssrfCheck(
       audit({ hostname, answers, hop, outcome });
       resolve(decision);
     };
+    // A resolver error in either family (other than ENODATA, the normal
+    // "no records of this type" answer for single-stack hosts) fails
+    // closed even if the other family returned answers: a SERVFAIL on
+    // one family must not be masked by a public answer from the other.
+    const isHardError = (e: Error | null): boolean =>
+      e !== null && (e as { code?: unknown }).code !== "ENODATA";
     resolver.resolve4(hostname, (err, addrs4) => {
-      if (err) {
+      if (isHardError(err)) {
         errored = true;
       }
       const a4 = err ? [] : (addrs4 ?? []);
       resolver.resolve6(hostname, (err2, addrs6) => {
-        if (err2 && a4.length === 0) errored = true;
+        if (isHardError(err2)) errored = true;
         const a6 = err2 ? [] : (addrs6 ?? []);
         const all = [...a4, ...a6];
-        if (errored && all.length === 0) {
-          done({ decision: "deny", reason: "DNS_ERROR", resolved: [] }, "deny");
+        if (errored) {
+          done({ decision: "deny", reason: "DNS_ERROR", resolved: all }, "deny");
           return;
         }
         if (all.length === 0) {

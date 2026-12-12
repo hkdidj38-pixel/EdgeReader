@@ -87,17 +87,24 @@ function ipv6ToBytes(ip: string): Uint8Array | null {
   const rightHextets = rightPart === "" ? [] : rightPart.split(":").filter((p) => p !== "");
 
   const hextets: number[] = [];
+  // Strict hextet validation: parseInt alone accepts leading sign/space
+  // remnants ("-1" parsed as a negative hextet) and trailing junk, which
+  // previously let malformed IPv6 classify as "public" (fail-open).
+  const parseHextet = (part: string): number | null => {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+    return Number.parseInt(part, 16);
+  };
   // Parse left hextets
   for (const part of leftHextets) {
-    const val = Number.parseInt(part, 16);
-    if (Number.isNaN(val) || val > 0xffff) return null;
+    const val = parseHextet(part);
+    if (val === null) return null;
     hextets.push(val);
   }
   const leftCount = hextets.length;
   // Parse right hextets
   for (const part of rightHextets) {
-    const val = Number.parseInt(part, 16);
-    if (Number.isNaN(val) || val > 0xffff) return null;
+    const val = parseHextet(part);
+    if (val === null) return null;
     hextets.push(val);
   }
 
@@ -204,6 +211,9 @@ const IPV4_BLOCKED = [
 const IPV6_BLOCKED = [
   "::1/128",
   "::/128",
+  // IPv4-compatible ::/96 (deprecated): ::127.0.0.1 etc. encode an IPv4
+  // address in the low 32 bits and must never classify as public.
+  "::/96",
   "::ffff:0:0/96",
   "100::/64",
   "2001::/32",
@@ -248,8 +258,14 @@ export function classifyAddress(ip: string): "public" | "blocked" {
     for (const c of IPV4_BLOCKED) if (inCidr4(host, c)) return "blocked";
     return "public";
   }
-  // IPv6 - use proper CIDR matching for all special-use ranges
-  for (const c of IPV6_BLOCKED) if (inCidr6(host, c)) return "blocked";
+  // IPv6 - use proper CIDR matching for all special-use ranges.
+  // Fail closed: a colon-containing string that does not parse as IPv6 is
+  // an intended IP literal we cannot classify, never "public".
+  if (host.includes(":")) {
+    if (ipv6ToBytes(host) === null) return "blocked";
+    for (const c of IPV6_BLOCKED) if (inCidr6(host, c)) return "blocked";
+    return "public";
+  }
   return "public";
 }
 
@@ -283,7 +299,13 @@ export function canonicalize(
     return { url: null, error: makeError("INVALID_INPUT", "Unsupported scheme") };
   }
   const port = url.port;
-  if (port !== "" && port !== "80" && port !== "443") {
+  // Scheme/port must agree: http only on 80, https only on 443 (WHATWG
+  // drops the scheme-default port, so "" is allowed for both). Allowing
+  // either port on either scheme invited protocol confusion.
+  if (
+    port !== "" &&
+    !((scheme === "http:" && port === "80") || (scheme === "https:" && port === "443"))
+  ) {
     return { url: null, error: makeError("INVALID_INPUT", "Non-standard port") };
   }
   // hostname checks

@@ -224,6 +224,8 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             const RANGES: &[(&str, u32)] = &[
                 ("::1", 128),
                 ("::", 128),
+                // IPv4-compatible ::/96 (deprecated): never public.
+                ("::", 96),
                 ("::ffff:0:0", 96),
                 ("100::", 64),
                 ("2001::", 32),
