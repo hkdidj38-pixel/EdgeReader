@@ -1,0 +1,17 @@
+{
+  "actorSpecification": 1,
+  "name": "edgereader-static",
+  "title": "EdgeReader Static",
+  "description": "Static-only web extraction. Fetches each URL once through EdgeReader's SSRF/robots gauntlet and returns clean Markdown, metadata, and a signed-reference-style action map as structured dataset items. No JavaScript execution, no browser.",
+  "version": "0.1",
+  "dockerfile": "../Dockerfile",
+  "dockerContextDir": "..",
+  "readme": "../ACTOR.md",
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "defaultMemoryMbytes": 256,
+  "minMemoryMbytes": 256,
+  "maxMemoryMbytes": 256
+}

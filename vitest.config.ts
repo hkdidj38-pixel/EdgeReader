@@ -6,6 +6,11 @@ import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // Node-lane Actor tests live in apify/tests and run under apify's own plain
+  // Node vitest config; keep them out of Worker (workerd) discovery here.
+  test: {
+    exclude: ["**/node_modules/**", "**/dist/**", "**/apify/**"],
+  },
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.toml" },

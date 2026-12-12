@@ -3,9 +3,13 @@
  * owner filtering on every read, lazy expiry, TTL from config, and bounded serialization.
  */
 
+import { MAX_CONTENT_HTML_BYTES } from "../core/document";
 import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
 
-export const MAX_CONTENT_HTML_BYTES = 500 * 1024;
+// Canonical serialization limit lives with the document core (./core/document);
+// storage imports it as the single source of truth and re-exports it so
+// existing storage importers are unchanged.
+export { MAX_CONTENT_HTML_BYTES };
 
 export interface SnapshotRow {
   id: string;

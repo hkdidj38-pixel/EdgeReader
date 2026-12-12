@@ -1,7 +1,8 @@
 /**
  * Responsibility: Owned, deterministic heuristic to select the main readable content
- * from a parsed DOM. No third-party readability dependency. Operates on a clone so the
- * caller's DOM (used for metadata/action-map) is not mutated.
+ * from a parsed DOM. No third-party readability dependency. Clones before stripping
+ * by default so the caller's DOM (used for metadata/action-map) is not mutated;
+ * core/document opts into in-place stripping after those passes (same outputs).
  */
 
 import type { Cheerio, CheerioAPI } from "cheerio/slim";
@@ -31,20 +32,95 @@ const STRIP_SELECTORS = [
   '[style*="visibility: hidden"]',
 ].join(",");
 
-function textLength($: CheerioAPI, node: Cheerio<Element>): number {
-  return $(node).text().replace(/\s+/g, " ").trim().length;
+interface DomNodeLike {
+  type: string;
+  name?: string;
+  data?: string;
+  children?: DomNodeLike[];
 }
 
-function linkDensity($: CheerioAPI, node: Cheerio<Element>): number {
-  const text = $(node).text().replace(/\s+/g, " ").trim().length || 1;
-  const linkText = $(node)
-    .find("a")
-    .map((_i, el) => $(el).text())
-    .get()
-    .join("")
-    .replace(/\s+/g, " ")
-    .trim().length;
-  return linkText / text;
+/** JS `\s` set, per UTF-16 code unit (all whitespace chars are BMP). */
+function isSpaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Exact equivalent of `stream.replace(/\s+/g, " ").trim().length` accumulated
+ * incrementally over text-node chunks, without building the concatenated
+ * string. (Profiling: $(node).text() on a 2 MB subtree allocates tens of MB
+ * of transient rope/flattening garbage and inflates the V8 heap peak.)
+ */
+class CollapsedLength {
+  len = 0;
+  private pendingSpace = false;
+
+  push(data: string): void {
+    for (let i = 0; i < data.length; i++) {
+      if (isSpaceCode(data.charCodeAt(i))) {
+        if (this.len > 0) this.pendingSpace = true;
+      } else {
+        if (this.pendingSpace) {
+          this.len++;
+          this.pendingSpace = false;
+        }
+        this.len++;
+      }
+    }
+  }
+}
+
+function streamText(node: DomNodeLike, counter: CollapsedLength): void {
+  if (node.type === "text") {
+    counter.push(node.data ?? "");
+    return;
+  }
+  for (const child of node.children ?? []) streamText(child, counter);
+}
+
+function collapsedTextLength(root: DomNodeLike): number {
+  const counter = new CollapsedLength();
+  streamText(root, counter);
+  return counter.len;
+}
+
+function firstElement(node: Cheerio<Element>): DomNodeLike | undefined {
+  return node[0] as unknown as DomNodeLike | undefined;
+}
+
+function textLength(_$: CheerioAPI, node: Cheerio<Element>): number {
+  const el = firstElement(node);
+  return el ? collapsedTextLength(el) : 0;
+}
+
+function linkDensity(_$: CheerioAPI, node: Cheerio<Element>): number {
+  const el = firstElement(node);
+  if (!el) return 0;
+  const text = collapsedTextLength(el) || 1;
+  // Link text: anchors in document order, subtrees streamed into one counter
+  // (matches find("a").map(text).join("").replace(...).trim().length).
+  const anchors: DomNodeLike[] = [];
+  const collect = (n: DomNodeLike): void => {
+    for (const child of n.children ?? []) {
+      if (child.type === "tag" && child.name === "a") anchors.push(child);
+      collect(child);
+    }
+  };
+  collect(el);
+  const counter = new CollapsedLength();
+  for (const anchor of anchors) streamText(anchor, counter);
+  return counter.len / text;
 }
 
 function scoreCandidate($: CheerioAPI, node: Cheerio<Element>): number {
@@ -58,15 +134,26 @@ function scoreCandidate($: CheerioAPI, node: Cheerio<Element>): number {
   return score;
 }
 
-export function selectMain($: CheerioAPI): ReadabilityResult {
+export interface SelectMainOptions {
+  /**
+   * Clone the container before stripping (default true: caller's DOM is never
+   * mutated). Callers that own the DOM and have already extracted everything
+   * they need (core/document after metadata + action-map) may pass false to
+   * avoid a second full DOM copy; returned content and scoring are identical.
+   */
+  clone?: boolean;
+}
+
+export function selectMain($: CheerioAPI, options: SelectMainOptions = {}): ReadabilityResult {
   const body = $("body");
   const container = (body.length > 0 ? body : $.root()) as Cheerio<Element>;
   if (container.length === 0) {
     return { content: container, confidence: "low", fallback: true };
   }
 
-  // Work on a clone so stripping does not destroy data other passes already read.
-  const root = container.clone();
+  // Work on a clone by default so stripping does not destroy data other passes
+  // already read. clone:false strips in place (see SelectMainOptions).
+  const root = options.clone === false ? container : container.clone();
 
   // Prefer explicit semantic containers.
   const semantic = root.find("article, main, [role='main']").first();

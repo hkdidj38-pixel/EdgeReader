@@ -7,38 +7,34 @@
 
 import { type Config, type Env, loadConfig } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
-import { wrapUntrusted } from "../security/prompt-boundary";
-import { fetchRobots } from "../security/robots";
+import { createDestinationPolicy } from "../security/destination-policy";
+import { isolateRateLimiter } from "../security/rate-limit";
 import type { SsrfDecision } from "../security/ssrf";
-import { insertSnapshot, MAX_CONTENT_HTML_BYTES } from "../storage/snapshots";
-import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
-import { buildActionMap } from "./action-map";
+import { insertSnapshot } from "../storage/snapshots";
+import type { Snapshot } from "../types/index";
+import type { BodyDecoder } from "./body-codec";
+import { type DocumentOutputs, processDocument } from "./document";
 import { ApiError, type ErrorCode } from "./errors";
-import { type FetchErrorCode, fetchPage } from "./fetcher";
-import { toMarkdown } from "./markdown";
-import { extractMetadata } from "./metadata";
-import { parseHtml } from "./parser";
-import { selectMain } from "./readability";
+import { type FetchErrorCode, fetchPage, type TransportFn } from "./fetcher";
 import { canonicalize } from "./url-policy";
+
+// Compatibility re-exports: the runtime-independent document core now lives in
+// ./document; existing pipeline importers (routes, MCP) keep working unchanged.
+export { type DocumentOutputs, processDocument } from "./document";
 
 export interface PipelineDeps {
   fetchFn?: typeof fetch;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
+  transportFn?: TransportFn;
+  decodeBody?: BodyDecoder;
   now?: () => number;
+  /** Test-only per-host rate-check override; production uses the isolate limiter. */
+  hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
 }
 
 export interface OpenPipelineResult {
   snapshot: Snapshot;
   snapshotToken: string;
-}
-
-export interface DocumentOutputs {
-  markdown: string;
-  metadata: PageMetadata;
-  actions: ActionRef[];
-  limitations: Limitation[];
-  truncated: boolean;
-  contentHtml: string;
 }
 
 const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
@@ -47,6 +43,9 @@ const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
   UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
   TIMEOUT: "TIMEOUT",
   RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
+  ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
+  ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
+  RATE_LIMITED: "RATE_LIMITED",
 };
 
 /** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
@@ -85,63 +84,6 @@ export async function persistSignedSnapshot(input: {
   return { snapshot, snapshotToken };
 }
 
-/** Parse and derive all outputs from one DOM parse. */
-export function processDocument(
-  html: string,
-  finalUrl: string,
-  encodingDeclared: string | null,
-  fetchedAt: string,
-): DocumentOutputs {
-  const parsed = parseHtml(html);
-  if ("error" in parsed) {
-    throw new ApiError(parsed.error.code as ErrorCode, "Document too complex or empty.");
-  }
-  const $ = parsed.root;
-  const metadata = extractMetadata($, finalUrl, encodingDeclared);
-  const actionMap = buildActionMap($, finalUrl);
-  const readable = selectMain($);
-  const contentNode = readable.content[0];
-  const md = toMarkdown($, contentNode, finalUrl);
-  const contentHtml = contentNode ? $.html(contentNode).slice(0, MAX_CONTENT_HTML_BYTES) : "";
-
-  const limitations: Limitation[] = [...actionMap.limitations];
-  if (md.truncated) {
-    limitations.push({ code: "TRUNCATED", message: "Markdown output truncated at size cap." });
-  }
-  if (readable.confidence === "low") {
-    limitations.push({
-      code: "LOW_CONFIDENCE",
-      message: "Low main-content confidence; using fallback extraction.",
-    });
-  }
-
-  return {
-    markdown: wrapUntrusted(md.markdown, finalUrl, fetchedAt),
-    metadata,
-    actions: actionMap.actions,
-    limitations,
-    truncated: md.truncated,
-    contentHtml,
-  };
-}
-
-async function assertRobotsAllowed(url: URL, config: Config, deps: PipelineDeps): Promise<void> {
-  const origin = url.origin;
-  const path = `${url.pathname}${url.search}`;
-  const robots = await fetchRobots(origin, {
-    config: { robotsPolicy: config.robotsPolicy },
-    path,
-    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-    ...(deps.ssrfCheckFn ? { fetchOptions: { ssrfCheckFn: deps.ssrfCheckFn } } : {}),
-  });
-  if (!robots.allowed) {
-    if (robots.status === "unreachable") {
-      throw new ApiError("ROBOTS_UNREACHABLE", "robots.txt unavailable; failing closed.");
-    }
-    throw new ApiError("ROBOTS_DISALLOWED", "robots.txt disallows this path for EdgeReader.");
-  }
-}
-
 export async function openUrl(
   rawUrl: string,
   ownerHash: string,
@@ -155,11 +97,26 @@ export async function openUrl(
   }
   const url = canonical.url;
 
-  await assertRobotsAllowed(url, config, deps);
-
+  // Shared destination policy: the fetcher evaluates it before the initial
+  // request AND before every redirect destination (robots included), after
+  // canonicalization + SSRF classification. No separate pre-check here.
   const fetched = await fetchPage(url.toString(), {
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
+    ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+    ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    // Per-host destination limiting (EDR-005): shared isolate limiter, one
+    // check per page-mode hop inside the fetcher. Isolate-local best-effort.
+    hostRateCheck: deps.hostRateCheck ?? ((host) => isolateRateLimiter().checkHost(host)),
+    destinationPolicy: createDestinationPolicy(
+      { robotsPolicy: config.robotsPolicy },
+      {
+        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
+        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+      },
+    ),
   });
   if (!fetched.ok) {
     throw new ApiError(

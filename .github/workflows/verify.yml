@@ -1,0 +1,106 @@
+name: Verify
+
+# Independent verification lanes: Worker, document core, Node transport/policy,
+# static Apify Actor. No deployment, publication, or remote migrations anywhere.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: Worker (Cloudflare)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:security
+      - run: npm run dry-run
+
+  core-and-transport-node:
+    name: Document core + Node transport/policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run typecheck:node
+      - run: npm run typecheck:transport
+      - run: npm run test:node
+      - run: npm run test:transport
+      - run: npm run test:policy
+
+  actor:
+    name: Static Apify Actor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apify/package-lock.json
+      # Shared src/ resolves canonical deps (cheerio, hono types) from the root
+      # lockfile in this monorepo; install both lockfiles (see S4.1 CI diagnosis).
+      - run: npm ci
+      - run: npm ci --prefix apify
+      - run: npm --prefix apify run typecheck
+      - name: Static release configuration check
+        run: node scripts/check-static-release.mjs
+      - run: npm --prefix apify test
+      - run: npm --prefix apify run build
+
+  actor-image:
+    name: Actor container build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Actor image
+        run: docker build -f apify/Dockerfile -t edgereader-static:test .
+      - name: Image runs as non-root
+        run: |
+          who="$(docker run --rm --entrypoint id edgereader-static:test -u)"
+          echo "container uid: $who"
+          test "$who" != "0"
+      - name: Run container under 256 MiB against a local fixture input
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out
+          chmod 777 ci-out
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
+          docker run --rm --memory=256m \
+            -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out:/app/storage" \
+            edgereader-static:test
+          test -f ci-out/datasets/default/000000001.json
+          grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
+          grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
+          echo "container dataset written under 256m limit:" && cat ci-out/datasets/default/000000001.json
+      - name: Static-only image excludes browser binary and runs static Actor
+        run: |
+          set -euo pipefail
+          docker build --target runtime-static -f apify/Dockerfile -t edgereader-static-only:test .
+          docker run --rm --entrypoint node edgereader-static-only:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in static image'); process.exit(1); } console.log('no browser binary in static image');"
+          mkdir -p ci-out3
+          chmod 777 ci-out3
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT3.json
+          docker run --rm --memory=256m \
+            -v "$PWD/ci-INPUT3.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out3:/app/storage" \
+            edgereader-static-only:test
+          grep -q '"code": "INVALID_INPUT"' ci-out3/datasets/default/000000001.json
+          echo "static-only image dataset:" && cat ci-out3/datasets/default/000000001.json

@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EdgeReader static extraction input",
+  "description": "Bounded static-only extraction. Security limits are server-defined and cannot be overridden by input.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["urls"],
+  "properties": {
+    "urls": {
+      "title": "URLs",
+      "description": "1 to 100 http(s) URLs to fetch statically, in order. No JavaScript execution or browser rendering.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": { "type": "string", "maxLength": 8192 },
+      "editor": "textarea"
+    },
+    "mode": {
+      "title": "Execution mode",
+      "description": "Only static extraction is available.",
+      "type": "string",
+      "enum": ["static"],
+      "default": "static"
+    },
+    "outputFields": {
+      "title": "Output fields",
+      "description": "Optional subset of payload fields to include on successful outcomes. limitations/truncated are always present.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["markdown", "metadata", "actions", "limitations", "truncated"]
+      }
+    }
+  }
+}
