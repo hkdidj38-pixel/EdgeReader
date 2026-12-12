@@ -1,5 +1,14 @@
 # Node migration: work in progress
 
+**Supersession (owner directive):** the December 10 Cloudflare + Apify
+hybrid blueprint is superseded. The canonical candidate is PR #27 @
+`aa5d863` — Node.js 24 + Apify + single-instance SQLite, static-only
+production, OxiBrowser isolated experimental research only. Earlier
+Cloudflare/D1/Wrangler research is preserved in this repository as
+historical evidence, not as the active implementation blueprint. Do not
+prepare dual-runtime patches against superseded documents (`AGENT.md`
+remains untouched historical evidence).
+
 This branch combines the security follow-up with the current main branch and is not ready to merge or publish.
 
 Implemented so far: Node test harness using in-memory SQLite; removal of the old database adapter, runtime entry and migration files; Node server and static batch routing; startup invalidation of local authorization tokens; conservative server authentication; local SQLite and single-instance boundary documentation. The 300 root tests pass under Node. Server startup must use exactly one active instance and snapshot data is not guaranteed to survive replacement.
