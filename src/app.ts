@@ -67,6 +67,7 @@ function loggingMiddleware() {
 }
 
 export interface CreateAppOptions {
+  trackTask?: <T>(task: Promise<T>) => Promise<T>;
   /** Trusted client-IP source for rate limiting (Node.js socket address). Default: cf-connecting-ip header. */
   clientIpResolver?: ClientIpResolver;
 }
@@ -124,7 +125,7 @@ export function createApp(env: Env, options: CreateAppOptions = {}): Hono {
   // MCP endpoint — auth guards /mcp* routes as well.
   app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
 
-  const mcpHandler = createMCPHandler(env);
+  const mcpHandler = createMCPHandler(env, options.trackTask);
   const handleMcp = (c: Context) => mcpHandler(c.req.raw, c.get("ownerHash") as string);
   app.all("/mcp", handleMcp);
   app.all("/mcp/*", handleMcp);

@@ -80,8 +80,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build Actor image
-        run: docker build -f apify/Dockerfile -t edgereader-static:test .
+      - name: Build Actor image (browser runtime, explicit target)
+        run: docker build --target runtime -f apify/Dockerfile -t edgereader-static:test .
+      - name: Default build is the static-only image (F8)
+        run: |
+          set -euo pipefail
+          docker build -f apify/Dockerfile -t edgereader-default:test .
+          docker run --rm --entrypoint node edgereader-default:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in DEFAULT image'); process.exit(1); } console.log('default image is static-only');"
       - name: Image runs as non-root
         run: |
           who="$(docker run --rm --entrypoint id edgereader-static:test -u)"
@@ -143,6 +148,7 @@ jobs:
           docker run -d --name er-server-ci --memory=256m \
             -p 127.0.0.1:4321:4321 \
             -e EDGE_READER_MODE=server \
+            -e EDGE_READER_KV_STORE=ci-ephemeral-store \
             -e ACTOR_WEB_SERVER_PORT=4321 \
             -e SERVER_SECRET=ci-ephemeral-secret \
             -e API_KEYS_HASHED="$HASH" \

@@ -17,6 +17,7 @@ import { ApiError } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
 import {
+  fetchFailureToApiError,
   openUrl,
   pageFetchOptionsFromEnv,
   persistSignedSnapshot,
@@ -81,9 +82,17 @@ async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, 
   );
   if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
 
-  const cheerio = await import("cheerio/slim");
-  const $ = cheerio.load(row.content_html);
-  const result = extractSelectors($, args.selectors, args.max_results);
+  const { parseHtml } = await import("../core/parser");
+  const parsed = parseHtml(row.content_html);
+  if ("error" in parsed) {
+    throw new ApiError(
+      parsed.error.code === "RESOURCE_LIMIT_EXCEEDED"
+        ? "RESOURCE_LIMIT_EXCEEDED"
+        : "UPSTREAM_FAILURE",
+      "Stored content too complex.",
+    );
+  }
+  const result = extractSelectors(parsed.root, args.selectors, args.max_results);
   return makeResult(result);
 }
 
@@ -160,19 +169,7 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
     pageFetchOptionsFromEnv(env, { method, body: requestBody ?? "" }),
   );
   if (!fetched.ok) {
-    const map: Record<string, ApiError["code"]> = {
-      INVALID_INPUT: "INVALID_INPUT",
-      UNSUPPORTED_CONTENT_TYPE: "UNSUPPORTED_CONTENT_TYPE",
-      UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
-      TIMEOUT: "TIMEOUT",
-      RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
-      ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
-      ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
-    };
-    throw new ApiError(
-      map[fetched.code] ?? "UPSTREAM_FAILURE",
-      `Act fetch failed: ${fetched.code}`,
-    );
+    throw fetchFailureToApiError(fetched, `Act fetch failed: ${fetched.code}`);
   }
 
   const fetchedAt = new Date().toISOString();
@@ -224,7 +221,10 @@ async function handleAuthorize(
   return makeResult({ authorization_token: minted.token, expires_at: expiresAt });
 }
 
-export function createMCPHandler(env: Env) {
+export function createMCPHandler(
+  env: Env,
+  trackTask: <T>(task: Promise<T>) => Promise<T> = (task) => task,
+): (request: Request, ownerHash: string) => Promise<Response> {
   return async (request: Request, ownerHash: string): Promise<Response> => {
     // Create fresh server + transport per request (stateless)
     const server = new McpServer({ name: "edge-reader", version: "1.0.0" });
@@ -239,7 +239,7 @@ export function createMCPHandler(env: Env) {
       },
       async ({ url }) => {
         try {
-          return await handleOpen(env, { url }, ownerHash);
+          return await trackTask(handleOpen(env, { url }, ownerHash));
         } catch (err) {
           if (err instanceof ApiError)
             throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
@@ -257,10 +257,8 @@ export function createMCPHandler(env: Env) {
       },
       async ({ snapshot_id, snapshot_token, selectors, max_results }) => {
         try {
-          return await handleExtract(
-            env,
-            { snapshot_id, snapshot_token, selectors, max_results },
-            ownerHash,
+          return await trackTask(
+            handleExtract(env, { snapshot_id, snapshot_token, selectors, max_results }, ownerHash),
           );
         } catch (err) {
           if (err instanceof ApiError)
@@ -279,10 +277,12 @@ export function createMCPHandler(env: Env) {
       },
       async ({ snapshot_id, snapshot_token, action_ref, fields, authorization_token }) => {
         try {
-          return await handleAct(
-            env,
-            { snapshot_id, snapshot_token, action_ref, fields, authorization_token },
-            ownerHash,
+          return await trackTask(
+            handleAct(
+              env,
+              { snapshot_id, snapshot_token, action_ref, fields, authorization_token },
+              ownerHash,
+            ),
           );
         } catch (err) {
           if (err instanceof ApiError)
@@ -303,7 +303,9 @@ export function createMCPHandler(env: Env) {
         },
         async ({ snapshot_id, action_ref, fields }) => {
           try {
-            return await handleAuthorize(env, { snapshot_id, action_ref, fields }, ownerHash);
+            return await trackTask(
+              handleAuthorize(env, { snapshot_id, action_ref, fields }, ownerHash),
+            );
           } catch (err) {
             if (err instanceof ApiError)
               throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));

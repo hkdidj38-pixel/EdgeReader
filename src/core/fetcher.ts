@@ -70,7 +70,8 @@ export type FetchErrorCode =
   | "TIMEOUT"
   | "RESOURCE_LIMIT_EXCEEDED"
   | "ROBOTS_DISALLOWED"
-  | "ROBOTS_UNREACHABLE";
+  | "ROBOTS_UNREACHABLE"
+  | "RATE_LIMITED";
 
 /**
  * Shared destination-policy verdict, evaluated by the fetcher AFTER
@@ -107,6 +108,7 @@ export interface FetchFailure {
   hopIndex: number;
   elapsedMs: number;
   reason?: string;
+  retryAfterSec?: number;
 }
 
 export type FetchOutcome = FetchSuccess | FetchFailure;
@@ -131,6 +133,15 @@ export interface FetchOptions {
   destinationPolicy?: DestinationPolicyFn;
   /** Optional callback to validate redirect authority. Return false to reject cross-authority redirects. */
   onRedirect?: (currentUrl: string, location: string) => boolean;
+  /**
+   * Per-destination-host rate check (security/rate-limit checkHost), invoked
+   * once per page-mode hop with the canonical (dot-stripped, lowercased) host
+   * AFTER canonicalization + SSRF classification and BEFORE the destination
+   * policy / network request. Denial -> RATE_LIMITED. Skipped in robots mode:
+   * robots retrieval is cached per origin and is the policy's own fetch path,
+   * so counting it would double-count the same destination.
+   */
+  hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
 }
 
 const PAGE_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
@@ -295,6 +306,24 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         return fail("INVALID_INPUT", hop, "ssrf:blocked-literal");
       }
 
+      // Per-host rate limit: one hit per page-mode hop against the canonical
+      // host, before any policy/network work for that hop. Robots-mode exempt
+      // (see FetchOptions.hostRateCheck).
+      if (mode !== "robots" && options.hostRateCheck) {
+        let decision: { allowed: boolean; retryAfterSec: number };
+        try {
+          decision = options.hostRateCheck(url.hostname.toLowerCase());
+        } catch {
+          return fail("RATE_LIMITED", hop, "host-rate-error");
+        }
+        if (!decision.allowed) {
+          return {
+            ...fail("RATE_LIMITED", hop, "host-rate-limited"),
+            retryAfterSec: decision.retryAfterSec,
+          };
+        }
+      }
+
       // Shared destination policy gate: after canonicalization + SSRF, before
       // this hop's network request. Robots-mode retrieval is exempt (it is the
       // policy's own bounded fetch path and must not recurse).
@@ -393,6 +422,25 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           /* ignore */
         }
         return fail("UPSTREAM_FAILURE", hop, `status-${res.status}`);
+      }
+
+      // A robots 4xx means no rules are available. Its body is never consumed.
+      if (res.status >= 400 && mode === "robots") {
+        try {
+          await res.cancel();
+        } catch {
+          /* ignore */
+        }
+        return {
+          ok: true,
+          finalUrl: url.toString(),
+          status: res.status,
+          body: "",
+          contentType: ctype,
+          encodingDeclared: null,
+          encodingUsed: "utf-8",
+          redirectCount,
+        };
       }
 
       const allowed = mode === "robots" ? ROBOTS_CONTENT_TYPES : PAGE_CONTENT_TYPES;

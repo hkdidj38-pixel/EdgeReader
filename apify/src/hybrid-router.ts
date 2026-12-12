@@ -17,6 +17,7 @@ import { ApiError } from "../../src/core/errors";
 import type { Limitation } from "../../src/types/index";
 import { attemptBrowserRender, type BrowserGateConfig } from "./browser-adapter";
 import {
+  ACTOR_BATCH_TIME_BUDGET_MS,
   ACTOR_FETCH_LIMITS,
   processUrl,
   type ActorExecution,
@@ -128,14 +129,48 @@ export async function processUrlHybrid(
   return item;
 }
 
-/** Sequential hybrid batch mirroring runStaticBatch's streaming contract. */
+/**
+ * Sequential hybrid batch mirroring runStaticBatch's streaming contract,
+ * including the same server-defined time budget: URLs not started before
+ * the deadline emit structured RESOURCE_LIMIT_EXCEEDED items (with static
+ * execution metadata, no browser attempt) instead of being fetched late.
+ */
 export async function runHybridBatch(
   input: { urls: string[]; mode: "static" | "hybrid"; outputFields: OutputField[] },
   deps: HybridDeps,
   onItem: (item: ActorResultItem) => Promise<void> | void,
-): Promise<{ processed: number }> {
+): Promise<{ processed: number; skipped: number }> {
+  const budgetMs = deps.batchBudgetMs ?? ACTOR_BATCH_TIME_BUDGET_MS;
+  const clock = deps.nowMs ?? Date.now;
+  const startedAt = clock();
   let processed = 0;
+  let skipped = 0;
   for (let index = 0; index < input.urls.length; index++) {
+    if (index > 0 && clock() - startedAt > budgetMs) {
+      for (let rest = index; rest < input.urls.length; rest++) {
+        await onItem({
+          schemaVersion: 1,
+          index: rest,
+          requestedUrl: input.urls[rest] as string,
+          finalUrl: null,
+          status: "error",
+          limitations: [],
+          truncated: false,
+          error: {
+            code: "RESOURCE_LIMIT_EXCEEDED",
+            message: "Batch time budget exceeded; URL was not processed.",
+          },
+          execution: {
+            mode: input.mode,
+            fallbackAttempted: false,
+            fallbackSucceeded: false,
+            selectedSource: "static",
+          },
+        });
+        skipped++;
+      }
+      break;
+    }
     const item = await processUrlHybrid(
       input.urls[index] as string,
       index,
@@ -146,5 +181,5 @@ export async function runHybridBatch(
     await onItem(item);
     processed++;
   }
-  return { processed };
+  return { processed, skipped };
 }

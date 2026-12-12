@@ -11,7 +11,7 @@ import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
 import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
 import { createApp } from "../../src/app";
 import type { Env } from "../../src/config";
-import { resetIsolateRateLimiterForTests } from "../../src/security/rate-limit";
+import { isolateRateLimiter, resetIsolateRateLimiterForTests } from "../../src/security/rate-limit";
 import { sha256Hex } from "../helpers/auth-fixtures";
 
 const KEY_A = "rate-limit-key-alpha";
@@ -107,6 +107,23 @@ describe("EDR-001: authentication runs before per-owner rate limiting", () => {
     expect(body.error.code).toBe("RATE_LIMITED");
     // No limit values disclosed in the body.
     expect(body.error.message).not.toMatch(/\d+/);
+  });
+
+  it("global concurrency denials still include retry and rate-limit headers", async () => {
+    const app = await appWithKeys();
+    const acquire = vi.spyOn(isolateRateLimiter(), "acquire").mockReturnValue(false);
+    try {
+      const res = await app.request("/v1/capabilities", {
+        headers: { Authorization: `Bearer ${KEY_A}` },
+      });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("Retry-After")).toBe("1");
+      expect(res.headers.get("X-RateLimit-Remaining")).toBe("0");
+      expect(res.headers.get("X-RateLimit-Reset")).toMatch(/^\d+$/);
+      expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+    } finally {
+      acquire.mockRestore();
+    }
   });
 
   it("unauthenticated requests get a separate anonymous policy (121st -> 429, owner unaffected)", async () => {

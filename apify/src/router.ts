@@ -22,6 +22,7 @@ import {
 } from "../../src/core/fetcher";
 import { canonicalize } from "../../src/core/url-policy";
 import { createDestinationPolicy } from "../../src/security/destination-policy";
+import { createRateLimiter, type RateLimiter } from "../../src/security/rate-limit";
 import type { SsrfDecision } from "../../src/security/ssrf";
 import type { ActionRef, Limitation, PageMetadata } from "../../src/types/index";
 import { createNodeBodyDecoder, createNodeHttpTransport } from "./node-http-transport";
@@ -46,6 +47,19 @@ export const ACTOR_FETCH_LIMITS: Partial<FetchLimits> = {
   maxCompressedBytes: 1024 * 1024,
   maxDecompressedBytes: 1024 * 1024,
 };
+
+/**
+ * Server-defined batch wall-clock budget (F10). URLs are processed
+ * sequentially and each fetch is already time-bounded by the fetcher
+ * (per-hop/total timeouts), but 100 URLs × (robots + page) worst-case still
+ * exceeds any sane run envelope. When the budget is exhausted BEFORE an item
+ * starts, every remaining URL is emitted immediately as a structured
+ * RESOURCE_LIMIT_EXCEEDED item ("not processed") instead of being fetched
+ * past the deadline or dropped silently. An item already in flight when the
+ * deadline passes finishes under its own fetcher timeouts. Server-side only
+ * (RouterDeps injection for tests); Actor input cannot override it.
+ */
+export const ACTOR_BATCH_TIME_BUDGET_MS = 5 * 60 * 1000;
 
 export const OUTPUT_FIELDS = ["markdown", "metadata", "actions", "limitations", "truncated"] as const;
 export type OutputField = (typeof OUTPUT_FIELDS)[number];
@@ -98,6 +112,20 @@ export interface RouterDeps {
   fetchLimits?: Partial<FetchLimits>;
   /** Clock injection for deterministic fixtures. */
   now?: () => string;
+  /** Monotonic-ish clock for the batch budget (tests); defaults to Date.now. */
+  nowMs?: () => number;
+  /** Server-defined batch budget override (tests only; never Actor input). */
+  batchBudgetMs?: number;
+  /** Per-host limiter shared across the batch (tests may inject their own). */
+  hostRateLimiter?: RateLimiter;
+}
+
+let defaultHostLimiter: RateLimiter | null = null;
+
+/** Process-wide default host limiter for callers that pass no deps (tests). */
+export function defaultActorHostLimiter(): RateLimiter {
+  if (defaultHostLimiter === null) defaultHostLimiter = createRateLimiter();
+  return defaultHostLimiter;
 }
 
 /** Production deps: pinned Node transport + Node body decoder, server defaults. */
@@ -105,6 +133,7 @@ export function createDefaultRouterDeps(): RouterDeps {
   return {
     transportFn: createNodeHttpTransport(),
     decodeBody: createNodeBodyDecoder(),
+    hostRateLimiter: createRateLimiter(),
   };
 }
 
@@ -116,6 +145,7 @@ const FIXED_ERROR_MESSAGES: Record<string, string> = {
   RESOURCE_LIMIT_EXCEEDED: "Resource limit exceeded.",
   TIMEOUT: "Upstream request timed out.",
   UPSTREAM_FAILURE: "Upstream fetch failed.",
+  RATE_LIMITED: "Destination host rate limit exceeded.",
 };
 
 function fixedMessage(code: string): string {
@@ -183,7 +213,12 @@ export function validateActorInput(raw: unknown): StaticBatchInput {
   return { urls: urls as string[], mode: (mode as ActorMode | undefined) ?? "static", outputFields };
 }
 
-function errorItem(index: number, requestedUrl: string, code: string): ActorResultItem {
+function errorItem(
+  index: number,
+  requestedUrl: string,
+  code: string,
+  message?: string,
+): ActorResultItem {
   return {
     schemaVersion: 1,
     index,
@@ -192,7 +227,7 @@ function errorItem(index: number, requestedUrl: string, code: string): ActorResu
     status: "error",
     limitations: [],
     truncated: false,
-    error: { code, message: fixedMessage(code) },
+    error: { code, message: message ?? fixedMessage(code) },
   };
 }
 
@@ -208,6 +243,7 @@ export async function processUrl(
     return errorItem(index, requestedUrl, "INVALID_INPUT");
   }
 
+  const effectiveLimits = deps.fetchLimits ?? ACTOR_FETCH_LIMITS;
   const destinationPolicy = createDestinationPolicy(
     { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
     {
@@ -215,8 +251,12 @@ export async function processUrl(
       ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
       ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
       ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+      // The Actor 1 MiB profile also bounds robots retrieval (robots.ts
+      // clamps further to its 500 KiB rules cap).
+      fetchLimits: effectiveLimits,
     },
   );
+  const hostRateLimiter = deps.hostRateLimiter ?? defaultActorHostLimiter();
 
   const fetched = await fetchPage(canonical.url.toString(), {
     method: "GET",
@@ -224,7 +264,8 @@ export async function processUrl(
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
     ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
     ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
-    limits: deps.fetchLimits ?? ACTOR_FETCH_LIMITS,
+    limits: effectiveLimits,
+    hostRateCheck: (host) => hostRateLimiter.checkHost(host),
     destinationPolicy,
   });
   if (!fetched.ok) {
@@ -239,7 +280,15 @@ export async function processUrl(
       includeContentHtml: false,
     });
   } catch (err) {
-    const code = err instanceof ApiError ? err.code : "UPSTREAM_FAILURE";
+    // Primary depth bound is the iterative parser check (core/parser);
+    // a residual RangeError here is still a resource-limit outcome, not
+    // an upstream failure.
+    const code =
+      err instanceof ApiError
+        ? err.code
+        : err instanceof RangeError
+          ? "RESOURCE_LIMIT_EXCEEDED"
+          : "UPSTREAM_FAILURE";
     return errorItem(index, requestedUrl, code);
   }
 
@@ -270,14 +319,35 @@ export async function runStaticBatch(
   input: StaticBatchInput,
   deps: RouterDeps,
   onItem: (item: ActorResultItem) => Promise<void> | void,
-): Promise<{ processed: number }> {
+): Promise<{ processed: number; skipped: number }> {
+  const budgetMs = deps.batchBudgetMs ?? ACTOR_BATCH_TIME_BUDGET_MS;
+  const clock = deps.nowMs ?? Date.now;
+  const startedAt = clock();
   let processed = 0;
+  let skipped = 0;
   for (let index = 0; index < input.urls.length; index++) {
-    const item = await processUrl(input.urls[index] as string, index, input.outputFields, deps);
+    const url = input.urls[index] as string;
+    if (index > 0 && clock() - startedAt > budgetMs) {
+      // Budget exhausted before this item started: emit a predictable
+      // structured outcome for it and every remaining URL, then stop.
+      for (let rest = index; rest < input.urls.length; rest++) {
+        await onItem(
+          errorItem(
+            rest,
+            input.urls[rest] as string,
+            "RESOURCE_LIMIT_EXCEEDED",
+            "Batch time budget exceeded; URL was not processed.",
+          ),
+        );
+        skipped++;
+      }
+      break;
+    }
+    const item = await processUrl(url, index, input.outputFields, deps);
     await onItem(item);
     processed++;
   }
-  return { processed };
+  return { processed, skipped };
 }
 
 export { DEFAULT_FETCH_LIMITS };

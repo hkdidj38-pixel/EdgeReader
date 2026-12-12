@@ -5,14 +5,22 @@
  * snapshot durability across a simulated restart (new SQLite, same KV), and
  * MCP tools/list + edge_open over the same app. POST forms stay disabled.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
+import { isolateRateLimiter } from "../../src/security/rate-limit";
 import { sha256Hex } from "../../src/security/authorization";
 import { DurableSnapshotStore } from "../src/durable-store";
 import { createNodeBodyDecoder } from "../src/node-http-transport";
 import {
   buildNodeEnv,
+  cleanupIntervalFromEnv,
+  DEFAULT_CLEANUP_INTERVAL_MS,
+  isApifyReadinessProbe,
+  MAX_CLEANUP_INTERVAL_MS,
+  MIN_CLEANUP_INTERVAL_MS,
   resolveExecutionMode,
+  resolveKvStoreIdentifier,
+  resolveStorageDir,
   startCleanupTimer,
   startEdgeReaderServer,
   type StartedServer,
@@ -73,6 +81,51 @@ afterAll(async () => {
 
 const auth = { "X-Api-Key": API_KEY, "content-type": "application/json" };
 
+describe("server env resolvers (F2/F11)", () => {
+  it("cleanup interval is bounded (setInterval overflow cannot spin)", () => {
+    expect(cleanupIntervalFromEnv({})).toBe(DEFAULT_CLEANUP_INTERVAL_MS);
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "99999999999" })).toBe(
+      MAX_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "5" })).toBe(
+      MIN_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "garbage" })).toBe(
+      DEFAULT_CLEANUP_INTERVAL_MS,
+    );
+    expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "60000" })).toBe(60_000);
+  });
+
+  it("KV store identifier is required and must be a single token", () => {
+    expect(() => resolveKvStoreIdentifier({})).toThrow(/EDGE_READER_KV_STORE/);
+    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "  " })).toThrow(/EDGE_READER_KV_STORE/);
+    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "two words" })).toThrow(
+      /EDGE_READER_KV_STORE/,
+    );
+    expect(resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: " edgereader-snapshots " })).toBe(
+      "edgereader-snapshots",
+    );
+  });
+
+  it("storage dir precedence and empty fallthrough", () => {
+    expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: "/a", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/a");
+    expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: " ", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/b");
+    expect(resolveStorageDir({})).toBe(".");
+  });
+
+  it("readiness probe predicate is GET / with header only (F9)", () => {
+    const probe = (url: string, method: string, header = true) =>
+      new Request(url, {
+        method,
+        headers: header ? { "x-apify-container-server-readiness-probe": "1" } : {},
+      });
+    expect(isApifyReadinessProbe(probe("http://x/", "GET"))).toBe(true);
+    expect(isApifyReadinessProbe(probe("http://x/", "POST"))).toBe(false);
+    expect(isApifyReadinessProbe(probe("http://x/v1/open", "GET"))).toBe(false);
+    expect(isApifyReadinessProbe(probe("http://x/", "GET", false))).toBe(false);
+  });
+});
+
 describe("resolveExecutionMode", () => {
   it("STANDBY meta origin selects server; explicit env wins; default batch", () => {
     expect(resolveExecutionMode("STANDBY", {})).toBe("server");
@@ -89,6 +142,23 @@ describe("Node server runtime", () => {
     const health = await fetch(`${base}/health`);
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({ status: "ok" });
+  });
+
+  // F9: the probe header must not short-circuit auth on any other
+  // method/path combo.
+  it("readiness header does not bypass auth on protected routes or other methods", async () => {
+    const post = await fetch(`${base}/v1/open`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-apify-container-server-readiness-probe": "1" },
+      body: JSON.stringify({ url: PAGE_URL }),
+    });
+    expect(post.status).toBe(403);
+    expect(await post.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
+    const get = await fetch(`${base}/v1/capabilities`, {
+      headers: { "x-apify-container-server-readiness-probe": "1" },
+    });
+    expect(get.status).toBe(403);
+    expect(await get.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
   });
 
   it("/openapi.json describes the REST surface", async () => {
@@ -178,8 +248,59 @@ describe("Node server runtime", () => {
   it("cleanup timer sweeps expired snapshots", async () => {
     const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), new MapKv());
     const stop = startCleanupTimer(store, 60_000);
-    stop();
+    await stop();
   });
+
+  // F1: on Node, caller-supplied cf-connecting-ip must not mint a fresh
+  // anonymous bucket per request. With the socket address forwarded into
+  // Hono, unauthenticated requests from one socket throttle together
+  // (perIp=120) no matter how the header rotates. Placed LAST in this
+  // describe: it deliberately exhausts the shared anon bucket.
+  it("spoofed cf-connecting-ip does not evade the anonymous throttle over real HTTP", async () => {
+    let saw429 = false;
+    for (let i = 0; i < 140 && !saw429; i++) {
+      const res = await fetch(`${base}/v1/open`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": `203.0.113.${(i % 250) + 1}`,
+        },
+        body: JSON.stringify({ url: PAGE_URL }),
+      });
+      if (res.status === 429) {
+        saw429 = true;
+        expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+      } else {
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
+      }
+    }
+    expect(saw429).toBe(true);
+  }, 60_000);
+});
+
+it("stopping cleanup cancels further operations and waits for the current one", async () => {
+  const current = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  let continued = false;
+  const stop = startCleanupTimer({
+    async deleteExpired(cleanupSignal) {
+      signal = cleanupSignal;
+      await current.promise;
+      signal?.throwIfAborted();
+      continued = true;
+      return 0;
+    },
+  });
+  let stopped = false;
+  const stopping = stop().then(() => { stopped = true; });
+  expect(signal?.aborted).toBe(true);
+  await Promise.resolve();
+  expect(stopped).toBe(false);
+  current.resolve();
+  await stopping;
+  expect(stopped).toBe(true);
+  expect(continued).toBe(false);
 });
 
 async function mcpCall(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -200,6 +321,45 @@ describe("MCP over the Node server", () => {
     const tools = ((result["result"] as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
     expect(tools).toEqual(expect.arrayContaining(["edge_open", "edge_act", "edge_extract"]));
     expect(tools).not.toContain("edge_authorize");
+  });
+
+  it("REST and MCP use the same destination-host limit for saved actions", async () => {
+    const opened = await fetch(`${base}/v1/open`, {
+      method: "POST", headers: auth, body: JSON.stringify({ url: PAGE_URL }),
+    });
+    expect(opened.status).toBe(200);
+    const page = (await opened.json()) as {
+      snapshot: { id: string; actions: Array<{ ref: string }> }; snapshot_token: string;
+    };
+    const args = {
+      snapshot_id: page.snapshot.id,
+      snapshot_token: page.snapshot_token,
+      action_ref: page.snapshot.actions[0]?.ref,
+    };
+    expect(args.action_ref).toBeDefined();
+    const check = vi.spyOn(isolateRateLimiter(), "checkHost")
+      .mockReturnValue({ allowed: false, retryAfterSec: 17 });
+    try {
+      const res = await fetch(`${base}/v1/act`, {
+        method: "POST", headers: auth, body: JSON.stringify(args),
+      });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("retry-after")).toBe("17");
+      expect(res.headers.get("x-ratelimit-remaining")).toBe("0");
+      expect(Number(res.headers.get("x-ratelimit-reset"))).toBeGreaterThan(Date.now() / 1000);
+      expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+
+      const mcp = await mcpCall({
+        jsonrpc: "2.0", id: 3, method: "tools/call",
+        params: { name: "edge_act", arguments: args },
+      });
+      const tool = mcp["result"] as { isError: boolean; content: Array<{ text: string }> };
+      expect(tool.isError).toBe(true);
+      expect(JSON.parse(tool.content[0]?.text ?? "{}")).toMatchObject({ error: { code: "RATE_LIMITED" } });
+      expect(check.mock.calls).toEqual([["93.184.216.34"], ["93.184.216.34"]]);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   it("edge_open returns a snapshot through the fixture transport", async () => {

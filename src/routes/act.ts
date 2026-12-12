@@ -7,7 +7,12 @@ import type { Context } from "hono";
 import { type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { fetchPage } from "../core/fetcher";
-import { pageFetchOptionsFromEnv, persistSignedSnapshot, processDocument } from "../core/pipeline";
+import {
+  fetchFailureToApiError,
+  pageFetchOptionsFromEnv,
+  persistSignedSnapshot,
+  processDocument,
+} from "../core/pipeline";
 import { readJson } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
 import { ActRequestSchema } from "../schemas/act";
@@ -103,19 +108,7 @@ export function actRoute(env: Env) {
       }),
     );
     if (!fetched.ok) {
-      const map: Record<string, ApiError["code"]> = {
-        INVALID_INPUT: "INVALID_INPUT",
-        UNSUPPORTED_CONTENT_TYPE: "UNSUPPORTED_CONTENT_TYPE",
-        UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
-        TIMEOUT: "TIMEOUT",
-        RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
-        ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
-        ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
-      };
-      throw new ApiError(
-        map[fetched.code] ?? "UPSTREAM_FAILURE",
-        `Act fetch failed: ${fetched.code}`,
-      );
+      throw fetchFailureToApiError(fetched, `Act fetch failed: ${fetched.code}`);
     }
 
     const fetchedAt = new Date().toISOString();

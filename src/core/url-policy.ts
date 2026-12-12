@@ -225,11 +225,24 @@ function hasControlOrBackslash(s: string): boolean {
   return false;
 }
 
+/**
+ * Strip trailing root dots from a DNS name ("example.com." -> "example.com").
+ * WHATWG URL parsing preserves a trailing dot on names, so policy checks
+ * must run against the dot-stripped form or "localhost." / "x.local." bypass
+ * suffix blocklists while still resolving to the blocked host.
+ */
+export function stripTrailingDots(host: string): string {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === ".") end--;
+  return host.slice(0, end);
+}
+
 export function classifyAddress(ip: string): "public" | "blocked" {
   let host = ip.trim();
   // strip brackets / zone
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   host = host.split("%")[0] ?? host;
+  host = stripTrailingDots(host);
   // IPv4
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     for (const c of IPV4_BLOCKED) if (inCidr4(host, c)) return "blocked";
@@ -241,12 +254,11 @@ export function classifyAddress(ip: string): "public" | "blocked" {
 }
 
 export function isBlockedHost(url: URL): boolean {
-  const host = url.hostname;
+  const host = stripTrailingDots(url.hostname.toLowerCase());
   if (host === "") return true;
   if (hasControlOrBackslash(host)) return true;
-  const lower = host.toLowerCase();
-  if (lower === "localhost" || lower.endsWith(".localhost")) return true;
-  for (const s of BLOCKED_SUFFIXES) if (lower.endsWith(s)) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  for (const s of BLOCKED_SUFFIXES) if (host.endsWith(s)) return true;
   // single label
   // handled in canonicalize with config; here just classify IP
   if (classifyAddress(host) === "blocked") return true;
@@ -287,6 +299,30 @@ export function canonicalize(
   if (host === "" || hasControlOrBackslash(host)) {
     return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
   }
+  // Trailing-dot normalization (names only; IPv6 literals contain ":").
+  // "localhost.", "sub.localhost.", "host.local." must face the same policy
+  // as their dot-stripped forms, and the canonical URL carries the stripped
+  // host so DNS/robots/origin derivation downstream cannot diverge.
+  const isIpv6Literal = host.includes(":");
+  if (!isIpv6Literal) {
+    const stripped = stripTrailingDots(host);
+    if (stripped === "") {
+      return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
+    }
+    // Empty labels ("example..com", ".example.com") are not valid DNS names.
+    if (stripped.split(".").some((label) => label === "")) {
+      return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
+    }
+    if (stripped !== host) {
+      // The setter applies WHATWG host normalization (including legacy IPv4).
+      // An invalid assignment is ignored, so fail closed if the host is unchanged.
+      url.hostname = stripped;
+      if (url.hostname === host) {
+        return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
+      }
+      host = url.hostname;
+    }
+  }
   const lowerHost = host.toLowerCase().replace(/^\[|\]$/g, "");
   // localhost suffixes
   if (
@@ -310,8 +346,6 @@ export function canonicalize(
   if (classifyAddress(host) === "blocked") {
     return { url: null, error: makeError("INVALID_INPUT", "Blocked IP") };
   }
-  // rebuild canonical url
-  const canonical = new URL(url.toString());
-  canonical.hash = "";
-  return { url: canonical, error: null };
+  url.hash = "";
+  return { url, error: null };
 }

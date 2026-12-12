@@ -10,7 +10,7 @@
 
 import type { Context, MiddlewareHandler } from "hono";
 import { ApiError } from "../core/errors";
-import type { RateLimitDecision, RateLimiter } from "../security/rate-limit";
+import type { RateLimiter } from "../security/rate-limit";
 
 /** Runtime-injected client-IP resolver (Node.js: socket remote address via @hono/node-server conninfo). */
 export type ClientIpResolver = (c: Context) => string;
@@ -19,15 +19,6 @@ export type ClientIpResolver = (c: Context) => string;
 export function clientIp(c: Context, resolver?: ClientIpResolver): string {
   if (resolver) return resolver(c);
   return c.req.header("cf-connecting-ip") ?? "unknown";
-}
-
-function applyRateLimitHeaders(c: Context, decision: RateLimitDecision): void {
-  c.header("Retry-After", String(decision.retryAfterSec));
-  c.header("X-RateLimit-Remaining", "0");
-  c.header(
-    "X-RateLimit-Reset",
-    String(Math.ceil((Date.now() + decision.retryAfterSec * 1000) / 1000)),
-  );
 }
 
 /**
@@ -45,8 +36,13 @@ export function rateLimitMiddleware(
     }
     const decision = limiter.checkIdentity(principal, clientIp(c, ipResolver));
     if (!decision.allowed) {
-      applyRateLimitHeaders(c, decision);
-      throw new ApiError("RATE_LIMITED", "Rate limit exceeded.");
+      throw new ApiError(
+        "RATE_LIMITED",
+        "Rate limit exceeded.",
+        undefined,
+        undefined,
+        decision.retryAfterSec,
+      );
     }
     if (!limiter.acquire()) {
       throw new ApiError("RATE_LIMITED", "Too many concurrent requests.");
@@ -70,8 +66,13 @@ export function anonymousThrottle(
   return (c) => {
     const decision = limiter.checkAnonymous(clientIp(c, ipResolver));
     if (!decision.allowed) {
-      applyRateLimitHeaders(c, decision);
-      throw new ApiError("RATE_LIMITED", "Rate limit exceeded.");
+      throw new ApiError(
+        "RATE_LIMITED",
+        "Rate limit exceeded.",
+        undefined,
+        undefined,
+        decision.retryAfterSec,
+      );
     }
   };
 }

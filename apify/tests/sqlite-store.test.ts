@@ -103,20 +103,23 @@ describe("SqliteSnapshotStore semantics", () => {
 
   it("lazy expiry deletes and reads null; deleteExpired sweeps", async () => {
     const s = fresh();
-    const expired = snapshot("old", OWNER);
-    expired.expires_at = new Date(Date.now() - 1000).toISOString();
-    s.insertSnapshotRow({
-      id: "old", owner_hash: OWNER, source_url: expired.source_url, fetched_at: expired.fetched_at,
-      expires_at: expired.expires_at, markdown: "m", metadata_json: "{}", actions_json: "[]",
-      limitations_json: "[]", truncated: 0, content_html: "",
+    // Valid-but-expired rows (strictly valid shape + TTL window, expiry past).
+    const expiredRow = (id: string) => ({
+      id, owner_hash: OWNER, source_url: "http://93.184.216.34/article",
+      fetched_at: new Date(Date.now() - 2000).toISOString(),
+      expires_at: new Date(Date.now() - 1000).toISOString(),
+      markdown: "m",
+      metadata_json: JSON.stringify({
+        trust_level: "untrusted",
+        source_url: "http://93.184.216.34/article",
+        encoding_used: "utf-8",
+      }),
+      actions_json: "[]", limitations_json: "[]", truncated: 0, content_html: "",
     });
+    s.insertSnapshotRow(expiredRow("old"));
     expect(await s.getSnapshotRow("old", OWNER)).toBeNull();
     await s.insertSnapshot({ snapshot: snapshot("live", OWNER), contentHtml: "", ttlSeconds: 900 });
-    s.insertSnapshotRow({
-      id: "old2", owner_hash: OWNER, source_url: expired.source_url, fetched_at: expired.fetched_at,
-      expires_at: expired.expires_at, markdown: "m", metadata_json: "{}", actions_json: "[]",
-      limitations_json: "[]", truncated: 0, content_html: "",
-    });
+    s.insertSnapshotRow(expiredRow("old2"));
     expect(await s.deleteExpired()).toBe(1);
     expect((await s.getSnapshotRow("live", OWNER))?.id).toBe("live");
   });

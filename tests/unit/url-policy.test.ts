@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { canonicalize, classifyAddress } from "../../src/core/url-policy";
+import {
+  canonicalize,
+  classifyAddress,
+  isBlockedHost,
+  stripTrailingDots,
+} from "../../src/core/url-policy";
 
 describe("url-policy canonicalization", () => {
   it("accepts a public https URL and strips the fragment", () => {
@@ -33,6 +38,63 @@ describe("url-policy canonicalization", () => {
   it("rejects single-label hosts by default", () => {
     expect(canonicalize("http://intranet/").error).not.toBeNull();
     expect(canonicalize("http://intranet/", true).error).toBeNull();
+  });
+
+  // F5: WHATWG parsing preserves a trailing dot on DNS names, so policy must
+  // run on the dot-stripped form or these bypass the blocklists above while
+  // still resolving to the blocked host.
+  it("rejects trailing-dot blocked hosts", () => {
+    for (const h of [
+      "localhost.",
+      "sub.localhost.",
+      "printer.local.",
+      "db.internal.",
+      "nas.lan.",
+      "localhost..",
+    ]) {
+      expect(canonicalize(`http://${h}/`).error?.code).toBe("INVALID_INPUT");
+    }
+  });
+
+  it("normalizes a trailing-dot public host to the stripped canonical host", () => {
+    const r = canonicalize("https://example.com./path");
+    expect(r.error).toBeNull();
+    expect(r.url?.hostname).toBe("example.com");
+    expect(r.url?.origin).toBe("https://example.com");
+  });
+
+  it("returns the WHATWG-normalized public address after removing root dots", () => {
+    const result = canonicalize("http://0x5d.184.216.34../path");
+    expect(result.error).toBeNull();
+    expect(result.url?.hostname).toBe("93.184.216.34");
+  });
+
+  it("rejects empty-label hosts", () => {
+    for (const u of ["https://example..com/", "https://.example.com/", "https://./"]) {
+      expect(canonicalize(u).error?.code).toBe("INVALID_INPUT");
+    }
+  });
+
+  it("still blocks numeric and trailing-dot IP forms", () => {
+    for (const u of ["http://127.0.0.1./", "http://2130706433/", "http://0x7f.0.0.1/"]) {
+      expect(canonicalize(u).error?.code).toBe("INVALID_INPUT");
+    }
+    expect(classifyAddress("127.0.0.1.")).toBe("blocked");
+    expect(classifyAddress("93.184.216.34.")).toBe("public");
+  });
+
+  it("isBlockedHost applies the same trailing-dot policy", () => {
+    expect(isBlockedHost(new URL("http://localhost./"))).toBe(true);
+    expect(isBlockedHost(new URL("http://sub.localhost./"))).toBe(true);
+    expect(isBlockedHost(new URL("http://example.com./"))).toBe(false);
+    expect(stripTrailingDots("example.com...")).toBe("example.com");
+  });
+
+  it("rejects a trailing-dot single-label host by default", () => {
+    expect(canonicalize("http://intranet./").error?.code).toBe("INVALID_INPUT");
+    const allowed = canonicalize("http://intranet./", true);
+    expect(allowed.error).toBeNull();
+    expect(allowed.url?.hostname).toBe("intranet");
   });
 });
 
