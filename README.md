@@ -331,7 +331,7 @@ Tools: `edge_open`, `edge_extract`, `edge_act`, and `edge_authorize` (registered
 
 Cloudflare Workers outbound `fetch()` performs DNS resolution at connect time; the application cannot pin the socket to the IP addresses its `node:dns` precheck validated. A hostile authoritative DNS can therefore answer the precheck with public IPs and the connection with a private one (DNS rebinding / TOCTOU). This is why `/v1/capabilities` publishes `ssrf.guarantee: "none"` — v1 SSRF protection is defense-in-depth (canonical URL validation, DNS precheck with fail-closed answer validation, per-hop revalidation, blocked-range egress controls), not a guarantee. If you need allowlist-grade egress control, `EGRESS_MODE=allowlist` is rejected at startup (EDR-006 — no allowlist source exists in v1); deploy the Worker behind an egress-controlling proxy.
 
-Rate limiting is isolate-local and best-effort (no Durable Objects in v1): per-key 60/min, per-IP 120/min, in-flight concurrency 32, bucket map bounded at 4096. Per-destination-host buckets (60/min) exist in the limiter but are not yet enforced on outbound hops (EDR-005, pending).
+Rate limiting is isolate-local and best-effort (no Durable Objects in v1): per-key 60/min, per-IP 120/min, per-destination-host 60/min (checked once per outbound page-mode hop against the canonical host in `core/fetcher.ts`; robots retrieval exempt), in-flight concurrency 32, bucket map bounded at 4096.
 
 ### Pending v1.0.0 gaps — documented, not claimed live
 

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Actor } from "apify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
+import { createRateLimiter, DEFAULT_RATE_LIMIT } from "../../src/security/rate-limit";
 import {
   runStaticBatch,
   validateActorInput,
@@ -170,5 +171,95 @@ describe("static batch with real local SDK storage", () => {
     expect(mainSource).not.toMatch(/\.charge\s*\(/);
     expect(mainSource).not.toMatch(/payPerEvent|chargeResult.*charge/i);
     expect(mainSource).toContain("pushData");
+  });
+});
+
+describe("batch time budget + host limiting (F10/F13)", () => {
+  it("emits structured RESOURCE_LIMIT_EXCEEDED for URLs not started before the deadline", async () => {
+    let clock = 1_000_000;
+    const input = validateActorInput({ urls: [`${A}/article`, `${A}/malformed`, `${A}/doc.pdf`] });
+    const emitted: ActorResultItem[] = [];
+    const result = await runStaticBatch(
+      input,
+      {
+        ...deps,
+        batchBudgetMs: 5_000,
+        // First clock reads (start, item0 check) are within budget; by the
+        // second item the budget is exhausted.
+        nowMs: () => {
+          clock += 6_000;
+          return clock;
+        },
+        hostRateLimiter: createRateLimiter(DEFAULT_RATE_LIMIT),
+      },
+      (item) => {
+        emitted.push(item);
+      },
+    );
+    expect(emitted).toHaveLength(3);
+    expect(emitted[0]?.status).toBe("ok");
+    expect(emitted[1]?.error?.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(emitted[1]?.error?.message).toContain("not processed");
+    expect(emitted[2]?.error?.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(result).toEqual({ processed: 1, skipped: 2 });
+  });
+
+  it("within budget processes every URL (skipped = 0)", async () => {
+    const input = validateActorInput({ urls: [`${A}/article`, `${A}/malformed`] });
+    const result = await runStaticBatch(
+      input,
+      {
+        ...deps,
+        batchBudgetMs: 60_000,
+        nowMs: () => 1_000,
+        hostRateLimiter: createRateLimiter(DEFAULT_RATE_LIMIT),
+      },
+      () => undefined,
+    );
+    expect(result).toEqual({ processed: 2, skipped: 0 });
+  });
+
+  it("per-host limiter denies later same-host URLs with RATE_LIMITED", async () => {
+    const limiter = createRateLimiter({ ...DEFAULT_RATE_LIMIT, perHost: 1, perKey: 1000, perIp: 1000 });
+    const input = validateActorInput({ urls: [`${A}/article`, `${A}/article`] });
+    const emitted: ActorResultItem[] = [];
+    await runStaticBatch(
+      input,
+      { ...deps, hostRateLimiter: limiter },
+      (item) => {
+        emitted.push(item);
+      },
+    );
+    expect(emitted[0]?.status).toBe("ok");
+    expect(emitted[1]?.error?.code).toBe("RATE_LIMITED");
+  });
+
+  it("deeply nested page yields RESOURCE_LIMIT_EXCEEDED, not a crash", async () => {
+    const deepTransport: TransportFn = async (url, init) => {
+      if (new URL(url).pathname === "/robots.txt") {
+        return scriptedTransport(url, init);
+      }
+      const body = `<html><body>${"<div>".repeat(5000)}deep${"</div>".repeat(5000)}</body></html>`;
+      const res = new Response(body, { headers: { "content-type": "text/html" } });
+      return {
+        status: res.status,
+        headers: res.headers,
+        body: res.body,
+        async cancel() {
+          await res.body?.cancel().catch(() => undefined);
+        },
+      };
+    };
+    const input = validateActorInput({ urls: [`${A}/deep`] });
+    const emitted: ActorResultItem[] = [];
+    await runStaticBatch(
+      input,
+      { ...deps, transportFn: deepTransport, hostRateLimiter: createRateLimiter(DEFAULT_RATE_LIMIT) },
+      (item) => {
+        emitted.push(item);
+      },
+    );
+    expect(emitted[0]?.status).toBe("error");
+    expect(emitted[0]?.error?.code).toBe("RESOURCE_LIMIT_EXCEEDED");
   });
 });

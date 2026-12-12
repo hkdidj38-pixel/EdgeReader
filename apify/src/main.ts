@@ -37,10 +37,14 @@ export async function main(): Promise<void> {
     }
     const input = validateActorInput(rawInput ?? {});
     const dataset = await Actor.openDataset();
-    const { processed } = await runStaticBatch(input, createDefaultRouterDeps(), async (item) => {
-      await dataset.pushData(item);
-    });
-    console.log(JSON.stringify({ event: "actor-batch-complete", processed }));
+    const { processed, skipped } = await runStaticBatch(
+      input,
+      createDefaultRouterDeps(),
+      async (item) => {
+        await dataset.pushData(item);
+      },
+    );
+    console.log(JSON.stringify({ event: "actor-batch-complete", processed, skipped }));
   } catch (err) {
     console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
     await Actor.fail("Actor run failed.");
