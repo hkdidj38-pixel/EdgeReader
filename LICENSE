@@ -1,7 +1,4 @@
-## License
+Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel)
 
-EdgeReader is licensed under the **Elastic License 2.0 (ELv2)**. See the [LICENSE](./LICENSE) file for the full terms.
-
-In plain English:
-- **Allowed:** You may freely inspect, modify, self-host, and use EdgeReader internally or commercially on your own infrastructure.
-- **Not allowed:** You may not offer EdgeReader (or a derivative of it) to third parties as a hosted or managed service, nor remove copyright or license notices. Hosted cloud runs are provided exclusively through the official EdgeReader Apify Actor.
+Elastic License 2.0
+...
