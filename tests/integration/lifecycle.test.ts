@@ -10,6 +10,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import m1 from "../../migrations/0001_initial.sql?raw";
 import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
 import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+import { createApp } from "../../src/app";
+import type { Env } from "../../src/config";
 
 const AUTH = { authorization: "Bearer test-api-key" };
 const ORIGIN = "https://93.184.216.34";
@@ -52,6 +54,9 @@ const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
       '<!doctype html><html><head><title>Form</title></head><body><form method="post" action="/submit"><input name="q"><button>Go</button></form></body></html>',
       { status: 200, headers: { "content-type": "text/html" } },
     );
+  }
+  if (url.pathname === "/submit") {
+    return new Response(NEXT, { status: 200, headers: { "content-type": "text/html" } });
   }
   return new Response("not found", { status: 404 });
 });
@@ -205,5 +210,69 @@ describe("REST lifecycle", () => {
       fields: {},
     });
     expect(authRes.status).toBe(404);
+  });
+
+  it("binds POST authorization to fields and rejects replay", async () => {
+    const app = createApp({
+      ...(env as unknown as Env),
+      POST_FORMS: "authorized_only",
+    });
+    const appPost = (path: string, payload: unknown) =>
+      app.request(`https://edge-reader.test${path}`, {
+        method: "POST",
+        headers: { ...AUTH, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+    const openRes = await appPost("/v1/open", { url: `${ORIGIN}/formpage` });
+    const openBody = (await openRes.json()) as {
+      snapshot: { id: string; actions: Array<{ ref: string; kind: string }> };
+      snapshot_token: string;
+    };
+    const action = openBody.snapshot.actions.find((candidate) => candidate.kind === "post_form");
+    expect(action).toBeDefined();
+
+    const fields = { q: "authorized value" };
+    const authorizeRes = await appPost("/v1/authorize", {
+      snapshot_id: openBody.snapshot.id,
+      action_ref: action?.ref,
+      fields,
+    });
+    expect(authorizeRes.status).toBe(200);
+    const authorization = (await authorizeRes.json()) as { authorization_token: string };
+
+    const submissionCount = () =>
+      mockFetch.mock.calls.filter(([input]) => {
+        const requestUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return new URL(requestUrl).pathname === "/submit";
+      }).length;
+
+    const actPayload = {
+      snapshot_id: openBody.snapshot.id,
+      snapshot_token: openBody.snapshot_token,
+      action_ref: action?.ref,
+      authorization_token: authorization.authorization_token,
+    };
+    const mismatchedRes = await appPost("/v1/act", {
+      ...actPayload,
+      fields: { q: "different value" },
+    });
+    expect(mismatchedRes.status).toBe(403);
+    expect(((await mismatchedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "AUTHORIZATION_INVALID",
+    );
+    expect(submissionCount()).toBe(0);
+
+    const successfulRes = await appPost("/v1/act", { ...actPayload, fields });
+    expect(successfulRes.status).toBe(200);
+    expect(submissionCount()).toBe(1);
+
+    const replayRes = await appPost("/v1/act", { ...actPayload, fields });
+    expect(replayRes.status).toBe(403);
+    expect(((await replayRes.json()) as { error: { code: string } }).error.code).toBe(
+      "AUTHORIZATION_INVALID",
+    );
+    expect(submissionCount()).toBe(1);
   });
 });
