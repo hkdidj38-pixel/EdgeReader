@@ -4,7 +4,7 @@
  * corrupt records fail closed, KV write failure rolls back the SQLite row,
  * and authorization tokens deliberately do NOT survive restart (fail closed).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SnapshotRow } from "../../src/storage/store";
 import { DurableSnapshotStore, snapshotKvKey } from "../src/durable-store";
 import { SqliteSnapshotStore } from "../src/sqlite-store";
@@ -75,6 +75,77 @@ describe("DurableSnapshotStore", () => {
     expect(kv.map.has(snapshotKvKey("gone"))).toBe(false);
     sqlite2.close();
     void store;
+  });
+
+  it("keeps snapshots that expire during the sweep indexed until the next sweep", async () => {
+    const sqlite = SqliteSnapshotStore.open(":memory:");
+    const kv = new MapKv();
+    const store = new DurableSnapshotStore(sqlite, kv);
+    const start = new Date("2026-01-01T00:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    try {
+      await store.insertSnapshot({ snapshot: snapshot("early"), contentHtml: "", ttlSeconds: 1 });
+      await store.insertSnapshot({ snapshot: snapshot("late"), contentHtml: "", ttlSeconds: 3 });
+      vi.setSystemTime(start.getTime() + 2000);
+      const remove = kv.delete.bind(kv);
+      const mock = vi.spyOn(kv, "delete").mockImplementationOnce(async (key) => {
+        await remove(key);
+        vi.setSystemTime(start.getTime() + 4000);
+      });
+      expect(await store.deleteExpired()).toBe(1);
+      expect(sqlite.listExpiredSnapshotIds(new Date().toISOString())).toEqual(["late"]);
+      expect(kv.map.has(snapshotKvKey("late"))).toBe(true);
+      mock.mockRestore();
+      expect(await store.deleteExpired()).toBe(1);
+      expect(kv.map.has(snapshotKvKey("late"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
+  it("reconciles unread expired keys after restart and keeps unexpired and unrelated records", async () => {
+    const firstSqlite = SqliteSnapshotStore.open(":memory:");
+    const kv = new MapKv();
+    const first = new DurableSnapshotStore(firstSqlite, kv);
+    await first.insertSnapshot({ snapshot: snapshot("unread"), contentHtml: "", ttlSeconds: 900 });
+    await first.insertSnapshot({ snapshot: snapshot("live"), contentHtml: "", ttlSeconds: 900 });
+    const oldKey = snapshotKvKey("unread");
+    const row = kv.map.get(oldKey) as SnapshotRow;
+    kv.map.set(oldKey, { ...row, fetched_at: "2020-01-01T00:00:00.000Z", expires_at: "2020-01-01T00:15:00.000Z" });
+    kv.map.set("unrelated", row);
+    firstSqlite.close();
+
+    const freshSqlite = SqliteSnapshotStore.open(":memory:");
+    try {
+      const restarted = new DurableSnapshotStore(freshSqlite, kv);
+      expect(await restarted.deleteExpired()).toBe(0);
+      expect(kv.map.has(oldKey)).toBe(false);
+      expect(kv.map.has(snapshotKvKey("live"))).toBe(true);
+      expect(kv.map.has("unrelated")).toBe(true);
+    } finally {
+      freshSqlite.close();
+    }
+  });
+
+  it("rejects oversized generated action maps before writing either tier", async () => {
+    const sqlite = SqliteSnapshotStore.open(":memory:");
+    const kv = new MapKv();
+    const store = new DurableSnapshotStore(sqlite, kv);
+    try {
+      const page = snapshot("large");
+      page.actions = Array.from({ length: 2000 }, (_, i) => ({
+        ref: `act_${i}`, kind: "link", method: "GET", target_url: page.source_url + "/" + "a".repeat(600),
+        target_origin: new URL(page.source_url).origin, cross_origin: false, risk: "low", hash: "hash",
+      }));
+      await expect(store.insertSnapshot({ snapshot: page, contentHtml: "", ttlSeconds: 900 }))
+        .rejects.toMatchObject({ code: "RESOURCE_LIMIT_EXCEEDED", status: 413 });
+      expect(kv.map.size).toBe(0);
+      expect(await sqlite.getSnapshotRow(page.id, OWNER)).toBeNull();
+    } finally {
+      sqlite.close();
+    }
   });
 
   // F3: malformed expiry must fail closed — a NaN expiry previously compared

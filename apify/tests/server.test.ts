@@ -5,8 +5,9 @@
  * snapshot durability across a simulated restart (new SQLite, same KV), and
  * MCP tools/list + edge_open over the same app. POST forms stay disabled.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
+import { isolateRateLimiter } from "../../src/security/rate-limit";
 import { sha256Hex } from "../../src/security/authorization";
 import { DurableSnapshotStore } from "../src/durable-store";
 import { createNodeBodyDecoder } from "../src/node-http-transport";
@@ -152,10 +153,12 @@ describe("Node server runtime", () => {
       body: JSON.stringify({ url: PAGE_URL }),
     });
     expect(post.status).toBe(403);
+    expect(await post.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
     const get = await fetch(`${base}/v1/capabilities`, {
       headers: { "x-apify-container-server-readiness-probe": "1" },
     });
     expect(get.status).toBe(403);
+    expect(await get.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
   });
 
   it("/openapi.json describes the REST surface", async () => {
@@ -264,11 +267,40 @@ describe("Node server runtime", () => {
         },
         body: JSON.stringify({ url: PAGE_URL }),
       });
-      if (res.status === 429) saw429 = true;
-      else expect(res.status).toBe(403);
+      if (res.status === 429) {
+        saw429 = true;
+        expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+      } else {
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: { code: "ACCESS_DENIED" } });
+      }
     }
     expect(saw429).toBe(true);
   }, 60_000);
+});
+
+it("stopping cleanup cancels further operations and waits for the current one", async () => {
+  const current = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  let continued = false;
+  const stop = startCleanupTimer({
+    async deleteExpired(cleanupSignal) {
+      signal = cleanupSignal;
+      await current.promise;
+      signal?.throwIfAborted();
+      continued = true;
+      return 0;
+    },
+  });
+  let stopped = false;
+  const stopping = stop().then(() => { stopped = true; });
+  expect(signal?.aborted).toBe(true);
+  await Promise.resolve();
+  expect(stopped).toBe(false);
+  current.resolve();
+  await stopping;
+  expect(stopped).toBe(true);
+  expect(continued).toBe(false);
 });
 
 async function mcpCall(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -289,6 +321,45 @@ describe("MCP over the Node server", () => {
     const tools = ((result["result"] as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
     expect(tools).toEqual(expect.arrayContaining(["edge_open", "edge_act", "edge_extract"]));
     expect(tools).not.toContain("edge_authorize");
+  });
+
+  it("REST and MCP use the same destination-host limit for saved actions", async () => {
+    const opened = await fetch(`${base}/v1/open`, {
+      method: "POST", headers: auth, body: JSON.stringify({ url: PAGE_URL }),
+    });
+    expect(opened.status).toBe(200);
+    const page = (await opened.json()) as {
+      snapshot: { id: string; actions: Array<{ ref: string }> }; snapshot_token: string;
+    };
+    const args = {
+      snapshot_id: page.snapshot.id,
+      snapshot_token: page.snapshot_token,
+      action_ref: page.snapshot.actions[0]?.ref,
+    };
+    expect(args.action_ref).toBeDefined();
+    const check = vi.spyOn(isolateRateLimiter(), "checkHost")
+      .mockReturnValue({ allowed: false, retryAfterSec: 17 });
+    try {
+      const res = await fetch(`${base}/v1/act`, {
+        method: "POST", headers: auth, body: JSON.stringify(args),
+      });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("retry-after")).toBe("17");
+      expect(res.headers.get("x-ratelimit-remaining")).toBe("0");
+      expect(Number(res.headers.get("x-ratelimit-reset"))).toBeGreaterThan(Date.now() / 1000);
+      expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+
+      const mcp = await mcpCall({
+        jsonrpc: "2.0", id: 3, method: "tools/call",
+        params: { name: "edge_act", arguments: args },
+      });
+      const tool = mcp["result"] as { isError: boolean; content: Array<{ text: string }> };
+      expect(tool.isError).toBe(true);
+      expect(JSON.parse(tool.content[0]?.text ?? "{}")).toMatchObject({ error: { code: "RATE_LIMITED" } });
+      expect(check.mock.calls).toEqual([["93.184.216.34"], ["93.184.216.34"]]);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   it("edge_open returns a snapshot through the fixture transport", async () => {

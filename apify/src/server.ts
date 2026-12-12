@@ -75,17 +75,20 @@ export function cleanupIntervalFromEnv(env: NodeJS.ProcessEnv = process.env): nu
  * of racing a pending cleanup.
  */
 export function startCleanupTimer(
-  store: SnapshotStore,
+  store: { deleteExpired(signal?: AbortSignal): Promise<number> },
   intervalMs: number = DEFAULT_CLEANUP_INTERVAL_MS,
 ): () => Promise<void> {
+  const cleanup = new AbortController();
   let inFlight: Promise<void> | null = null;
   const run = (): Promise<void> => {
     if (inFlight) return inFlight;
     inFlight = store
-      .deleteExpired()
+      .deleteExpired(cleanup.signal)
       .then(() => undefined)
       .catch(() => {
-        console.error(JSON.stringify({ event: "snapshot-cleanup-failed" }));
+        if (!cleanup.signal.aborted) {
+          console.error(JSON.stringify({ event: "snapshot-cleanup-failed" }));
+        }
       })
       .finally(() => {
         inFlight = null;
@@ -94,10 +97,13 @@ export function startCleanupTimer(
   };
   void run();
   const bounded = Math.min(Math.max(intervalMs, MIN_CLEANUP_INTERVAL_MS), MAX_CLEANUP_INTERVAL_MS);
-  const timer = setInterval(run, bounded);
+  const timer = setInterval(() => {
+    void run();
+  }, bounded);
   timer.unref();
   return async (): Promise<void> => {
     clearInterval(timer);
+    cleanup.abort();
     if (inFlight) await inFlight;
   };
 }
@@ -113,7 +119,7 @@ export const KV_STORE_ENV_VAR = "EDGE_READER_KV_STORE";
 
 export function resolveKvStoreIdentifier(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env[KV_STORE_ENV_VAR]?.trim() ?? "";
-  if (raw === "" || raw.length > 128 || /[\s\x00-\x1f\x7f]/.test(raw)) {
+  if (raw === "" || raw.length > 128 || /\s/.test(raw) || [...raw].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
     throw new Error(
       `${KV_STORE_ENV_VAR} is required (named Apify Key-Value Store name or id); ` +
         "the per-run default KV store does not persist across runs",
@@ -141,9 +147,11 @@ export function resolveStorageDir(env: NodeJS.ProcessEnv = process.env): string 
 export function createApifyKvPort(store: {
   getValue(key: string): Promise<unknown>;
   setValue(key: string, value: unknown): Promise<void>;
+  keys(options: { prefix: string }): AsyncIterable<string>;
 }): KvPort {
   return {
     get: (key) => store.getValue(key),
+    keys: (prefix) => store.keys({ prefix }),
     set: (key, value) => store.setValue(key, value),
     delete: async (key) => {
       await store.setValue(key, null);
@@ -248,12 +256,19 @@ export async function startEdgeReaderServer(options: {
   /** Bounded drain window on close before connections are forced (tests). */
   shutdownGraceMs?: number;
 }): Promise<StartedServer> {
-  const app = createApp(options.env, { clientIpResolver: nodeClientIp });
+  const pending = new Set<Promise<unknown>>();
+  function trackTask<T>(task: Promise<T>): Promise<T> {
+    pending.add(task);
+    return task.finally(() => {
+      pending.delete(task);
+    });
+  }
+  const app = createApp(options.env, { clientIpResolver: nodeClientIp, trackTask });
   const listener = getRequestListener(async (request, nodeEnv) => {
     if (isApifyReadinessProbe(request)) {
       return new Response("ok\n", { status: 200, headers: { "content-type": "text/plain" } });
     }
-    return app.fetch(request, nodeEnv);
+    return trackTask(Promise.resolve(app.fetch(request, nodeEnv)));
   });
   const server = createServer(listener);
   await new Promise<void>((resolve, reject) => {
@@ -274,7 +289,9 @@ export async function startEdgeReaderServer(options: {
       // finish within the grace window, then force-close whatever remains.
       // (closeAllConnections() unconditionally would kill in-flight work.)
       const drained = new Promise<void>((resolve) => {
-        server.close(() => resolve());
+        server.close(() => {
+          resolve();
+        });
       });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const graceElapsed = new Promise<void>((resolve) => {
@@ -287,6 +304,9 @@ export async function startEdgeReaderServer(options: {
       await Promise.race([drained, graceElapsed]);
       if (timer) clearTimeout(timer);
       await drained;
+      // Closing sockets does not cancel application work (including MCP
+      // tools that outlive the initial streaming response).
+      while (pending.size > 0) await Promise.allSettled(pending);
     },
   };
 }

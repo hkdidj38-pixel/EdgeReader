@@ -13,6 +13,7 @@
  */
 
 import { MAX_CONTENT_HTML_BYTES } from "../core/document";
+import { ApiError } from "../core/errors";
 import type { ActionRef, Limitation, PageMetadata, Snapshot } from "../types/index";
 
 export { MAX_CONTENT_HTML_BYTES };
@@ -115,10 +116,26 @@ export const MAX_SNAPSHOT_ROW_CHARS = 4 * 1024 * 1024;
 export const MAX_SNAPSHOT_TTL_MS = 3600 * 1000;
 const MAX_MARKDOWN_CHARS = 1024 * 1024;
 const MAX_JSON_FIELD_CHARS = 1024 * 1024;
-const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const ISO_UTC_PREFIX = "0000-00-00T00:00:00";
+
+export function assertSnapshotActionSize(row: SnapshotRow): void {
+  if (row.actions_json.length > MAX_JSON_FIELD_CHARS) {
+    throw new ApiError("RESOURCE_LIMIT_EXCEEDED", "Snapshot action map exceeds the storage limit.");
+  }
+}
 
 function parseIsoUtcMs(value: string): number | null {
-  if (!ISO_UTC_RE.test(value)) return null;
+  if (value.length !== 20 && (value.length < 22 || value.length > 24)) return null;
+  if (!value.endsWith("Z")) return null;
+  for (let i = 0; i < value.length - 1; i++) {
+    const expected = ISO_UTC_PREFIX[i] ?? (i === 19 ? "." : "0");
+    if (expected === "0") {
+      const digit = value.charCodeAt(i);
+      if (digit < 48 || digit > 57) return null;
+    } else if (value[i] !== expected) {
+      return null;
+    }
+  }
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
 }

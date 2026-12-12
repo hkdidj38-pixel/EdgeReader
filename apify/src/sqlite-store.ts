@@ -27,6 +27,7 @@ import type {
   SnapshotStore,
 } from "../../src/storage/store";
 import {
+  assertSnapshotActionSize,
   CONSUME_AUTHORIZATION_TOKEN_SQL,
   DELETE_EXPIRED_SNAPSHOTS_SQL,
   DELETE_SNAPSHOT_SQL,
@@ -152,7 +153,9 @@ export class SqliteSnapshotStore implements SnapshotStore {
   }
 
   async insertSnapshot(input: InsertSnapshotInput): Promise<void> {
-    this.insertSnapshotRow(snapshotRowForInsert(input, new Date()));
+    const row = snapshotRowForInsert(input, new Date());
+    assertSnapshotActionSize(row);
+    this.insertSnapshotRow(row);
   }
 
   /** Delete one snapshot row by id (compensating rollback for durable writes). */
@@ -183,8 +186,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
       .map((r) => String((r as { id: unknown }).id));
   }
 
-  async deleteExpired(): Promise<number> {
-    const nowIso = new Date().toISOString();
+  async deleteExpired(nowIso = new Date().toISOString()): Promise<number> {
     // FK order inside ONE transaction: tokens referencing expired snapshots
     // first, then the snapshots, then any remaining expired tokens (local
     // GC only). A failure mid-purge rolls the whole sweep back instead of

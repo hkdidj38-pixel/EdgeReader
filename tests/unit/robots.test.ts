@@ -94,6 +94,26 @@ describe("robots fetch policy", () => {
     expect(r.allowed).toBe(true);
   });
 
+  it("cancels a robots 4xx body before applying success response checks", async () => {
+    let cancelled = false;
+    const body = new ReadableStream({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const r = await fetchRobots("http://example.com", {
+      fetchFn: async () =>
+        new Response(body, {
+          status: 404,
+          headers: { "content-type": "application/octet-stream", "content-length": "614400" },
+        }),
+      fetchOptions: { ssrfCheckFn: allowSsrf },
+      useCache: false,
+    });
+    expect(r).toMatchObject({ status: "unavailable", allowed: true });
+    expect(cancelled).toBe(true);
+  });
+
   it("5xx fails closed", async () => {
     const r = await fetchRobots("http://example.com", {
       fetchFn: robotsFetch("err", 503),

@@ -16,8 +16,10 @@
  */
 import type { Context } from "hono";
 
-const UNAUTHORIZED = { description: "Missing/invalid API key" } as const;
-const RATE_LIMITED = { description: "Rate limit exceeded (Retry-After header set)" } as const;
+const ACCESS_DENIED = { description: "Missing/invalid API key" } as const;
+const RATE_LIMITED = {
+  description: "Rate limit or global concurrency limit exceeded (Retry-After header set)",
+} as const;
 
 export const OPENAPI_DOC: Record<string, unknown> = {
   openapi: "3.0.3",
@@ -54,7 +56,7 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         summary: "Capability contract",
         responses: {
           "200": { description: "Capabilities" },
-          "401": UNAUTHORIZED,
+          "403": ACCESS_DENIED,
           "429": RATE_LIMITED,
         },
       },
@@ -76,7 +78,7 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         },
         responses: {
           "200": { description: "Snapshot + snapshot_token" },
-          "401": UNAUTHORIZED,
+          "403": ACCESS_DENIED,
           "429": RATE_LIMITED,
         },
       },
@@ -104,8 +106,10 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         },
         responses: {
           "200": { description: "New snapshot + snapshot_token" },
-          "401": UNAUTHORIZED,
-          "403": { description: "POST authorization required/invalid, or sensitive form denied" },
+          "403": {
+            description:
+              "Missing/invalid API key, POST authorization required/invalid, or sensitive form denied",
+          },
           "404": { description: "Snapshot or action reference not found" },
           "429": RATE_LIMITED,
         },
@@ -138,7 +142,7 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         },
         responses: {
           "200": { description: "Extraction result" },
-          "401": UNAUTHORIZED,
+          "403": ACCESS_DENIED,
           "404": { description: "Snapshot not found or expired" },
           "429": RATE_LIMITED,
         },
@@ -166,8 +170,10 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         },
         responses: {
           "200": { description: "authorization_token + expires_at" },
-          "401": UNAUTHORIZED,
-          "403": { description: "Authorization cannot be minted for this action" },
+          "403": {
+            description:
+              "Missing/invalid API key, or authorization cannot be minted for this action",
+          },
           "404": { description: "Route not mounted (POST_FORMS disabled) or snapshot not found" },
           "429": RATE_LIMITED,
         },
@@ -190,7 +196,7 @@ export const OPENAPI_DOC: Record<string, unknown> = {
         },
         responses: {
           "200": { description: "MCP JSON-RPC (or SSE) response" },
-          "401": UNAUTHORIZED,
+          "403": ACCESS_DENIED,
           "429": RATE_LIMITED,
         },
       },

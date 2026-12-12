@@ -37,6 +37,18 @@ describe("openapi document", () => {
     expect(paths["/v1/open"]?.post?.security).toBeUndefined(); // inherits global requirement
   });
 
+  it("documents authentication errors on every protected operation", () => {
+    for (const ops of Object.values(paths)) {
+      for (const op of Object.values(ops)) {
+        if (op.security?.length === 0) continue;
+        expect(op.responses?.["403"]).toMatchObject({
+          description: expect.stringContaining("Missing/invalid API key"),
+        });
+        expect(op.responses?.["401"]).toBeUndefined();
+      }
+    }
+  });
+
   it("/v1/extract requires snapshot_token (matches schema)", () => {
     const schema = paths["/v1/extract"]?.post?.requestBody?.content["application/json"]?.schema;
     expect(schema?.required).toEqual(

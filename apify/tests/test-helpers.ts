@@ -15,6 +15,11 @@ export class MapKvPort implements KvPort {
   failDelete = false;
   /** artificial KV write latency (ms) for pending-write tests */
   setDelayMs = 0;
+  async *keys(prefix: string): AsyncIterable<string> {
+    for (const key of this.map.keys()) {
+      if (key.startsWith(prefix)) yield key;
+    }
+  }
   async get(key: string): Promise<unknown> {
     return this.map.has(key) ? this.map.get(key) : null;
   }

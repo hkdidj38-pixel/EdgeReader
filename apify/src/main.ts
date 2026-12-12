@@ -97,23 +97,26 @@ async function runServer(): Promise<void> {
   const kvStore = await Actor.openKeyValueStore(kvStoreIdentifier);
   const store = new DurableSnapshotStore(sqlite, createApifyKvPort(kvStore));
   const env = buildNodeEnv({ store });
-  const stopCleanup = startCleanupTimer(store, cleanupIntervalFromEnv());
   const started = await startEdgeReaderServer({ env, port });
+  const stopCleanup = startCleanupTimer(store, cleanupIntervalFromEnv());
   console.log(JSON.stringify({ event: "actor-server-listening", port: started.port }));
   await new Promise<void>((resolve) => {
+    let shuttingDown = false;
     const shutdown = (): void => {
-      // Ordered, bounded shutdown: stop the sweeper and await any in-flight
-      // cleanup, drain HTTP (bounded grace inside close()), and only then
-      // close SQLite — never while a sweep or request may still need it.
+      if (shuttingDown) return;
+      shuttingDown = true;
+      // Close the listener immediately and cancel the sweep between KV calls.
+      // Wait for both application work and the current KV operation before SQLite.
       void (async () => {
-        await stopCleanup().catch(() => undefined);
-        await started.close().catch(() => undefined);
+        await Promise.allSettled([started.close(), stopCleanup()]);
+        process.off("SIGTERM", shutdown);
+        process.off("SIGINT", shutdown);
         sqlite.close();
         resolve();
       })();
     };
-    process.once("SIGTERM", shutdown);
-    process.once("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
   });
 }
 

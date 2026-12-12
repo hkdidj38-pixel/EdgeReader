@@ -39,9 +39,9 @@
  *   It throws after attempting all deletions (and after the SQLite purge,
  *   which is atomic in one transaction) if any KV deletion failed, so
  *   failures are discoverable in logs rather than silently dropped. A
- *   restart loses the in-memory retry set, but expired KV records fail
- *   closed on read forever (expiry is re-checked on every hydration), so
- *   the residue is inert. The KV API offers no multi-key transaction or
+ *   restart loses the in-memory retry set, so each sweep also reconciles
+ *   snapshot keys in the named store, including records no run has read.
+ *   The KV API offers no multi-key transaction or
  *   compare-and-swap; this design assumes only per-record atomicity.
  * - The SQLite FILE is never shared or synchronized between runs/instances.
  *   Each Server Actor run owns its file; cross-run durability comes only
@@ -65,7 +65,7 @@ import type {
   SnapshotRow,
   SnapshotStore,
 } from "../../src/storage/store";
-import { isValidSnapshotRow, snapshotRowForInsert } from "../../src/storage/store";
+import { assertSnapshotActionSize, isValidSnapshotRow, snapshotRowForInsert } from "../../src/storage/store";
 import type { SqliteSnapshotStore } from "./sqlite-store";
 
 /** Minimal Apify Key-Value Store port (adapted from Actor.openKeyValueStore() in server.ts). */
@@ -73,10 +73,13 @@ export interface KvPort {
   get(key: string): Promise<unknown>;
   set(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
+  keys(prefix: string): AsyncIterable<string>;
 }
 
+const SNAPSHOT_PREFIX = "snapshot_";
+
 export function snapshotKvKey(id: string): string {
-  return `snapshot_${id}`;
+  return SNAPSHOT_PREFIX + id;
 }
 
 export class DurableSnapshotStore implements SnapshotStore {
@@ -97,6 +100,7 @@ export class DurableSnapshotStore implements SnapshotStore {
 
   async insertSnapshot(input: InsertSnapshotInput): Promise<void> {
     const row = snapshotRowForInsert(input, new Date());
+    assertSnapshotActionSize(row);
     if (!isValidSnapshotRow(row, row.id)) {
       throw new Error("snapshot row failed validation; refusing to persist");
     }
@@ -147,18 +151,36 @@ export class DurableSnapshotStore implements SnapshotStore {
     return row;
   }
 
-  async deleteExpired(): Promise<number> {
-    const nowIso = new Date().toISOString();
-    // Retry deletions that failed on a previous sweep first.
-    await this.retryPendingKvDeletes();
-    const expiredIds = this.sqlite.listExpiredSnapshotIds(nowIso);
-    const failed: string[] = [];
-    for (const expiredId of expiredIds) {
-      if (!(await this.tryDeleteKv(expiredId))) failed.push(expiredId);
+  async deleteExpired(signal?: AbortSignal): Promise<number> {
+    const cutoff = new Date();
+    const nowIso = cutoff.toISOString();
+    signal?.throwIfAborted();
+    const attempted = new Set([
+      ...this.pendingKvDeletes,
+      ...this.sqlite.listExpiredSnapshotIds(nowIso),
+    ]);
+    for (const id of attempted) {
+      signal?.throwIfAborted();
+      await this.tryDeleteKv(id);
     }
-    // SQLite purge is atomic (single transaction in sqlite-store).
-    const deleted = await this.sqlite.deleteExpired();
-    if (failed.length > 0 || this.pendingKvDeletes.size > 0) {
+    signal?.throwIfAborted();
+    const deleted = await this.sqlite.deleteExpired(nowIso);
+
+    // Local SQLite may be fresh after a replacement run. Enumerate only
+    // snapshot keys, streaming pages so the scan does not materialize the store.
+    signal?.throwIfAborted();
+    for await (const key of this.kv.keys(SNAPSHOT_PREFIX)) {
+      signal?.throwIfAborted();
+      const id = key.slice(SNAPSHOT_PREFIX.length);
+      if (attempted.has(id) || this.pendingWrites.has(id)) continue;
+      const row = await this.kv.get(key);
+      signal?.throwIfAborted();
+      if (isValidSnapshotRow(row, id) && Date.parse(row.expires_at) <= cutoff.getTime()) {
+        await this.tryDeleteKv(id);
+        signal?.throwIfAborted();
+      }
+    }
+    if (this.pendingKvDeletes.size > 0) {
       throw new Error(
         `snapshot cleanup incomplete: ${this.pendingKvDeletes.size} KV deletion(s) pending retry`,
       );
@@ -186,9 +208,4 @@ export class DurableSnapshotStore implements SnapshotStore {
     }
   }
 
-  private async retryPendingKvDeletes(): Promise<void> {
-    for (const id of [...this.pendingKvDeletes]) {
-      await this.tryDeleteKv(id);
-    }
-  }
 }
