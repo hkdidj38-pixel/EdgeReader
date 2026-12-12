@@ -1,0 +1,216 @@
+/**
+ * Responsibility: Spawn-boundary adapter to the one-shot Rust browser bridge
+ * (apify/browser). Server-controlled gate only: the binary path and allowed
+ * hosts come from server environment (EDGEREADER_BROWSER_*), never Actor
+ * input. Each attempt is a fresh subprocess with a minimal environment (PATH
+ * only — no inherited secrets), no shell, bounded stdout, a hard deadline
+ * with SIGKILL, and structured sanitized outcomes. The bridge process exits
+ * after each attempt, so no browser process can outlive its attempt.
+ *
+ * SECURITY BOUNDARY: upstream OxiBrowser cannot pin connections to validated
+ * addresses (DNS-precheck TOCTOU, narrower blocklist — see browser/src/main.rs
+ * and EVIDENCE). The gate therefore defaults to disabled, and an enabled gate
+ * must list fixture hosts explicitly; arbitrary-URL browser execution remains
+ * NO-GO until a connection-time enforcement boundary exists.
+ */
+
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+
+export interface BrowserGateConfig {
+  binaryPath: string;
+  allowedHosts: string[];
+  /**
+   * Pinned-enforcement mode (server env EDGEREADER_BROWSER_PINNED=1): the
+   * bridge proxy resolves once, classifies every address with the shared
+   * classifier table, and dials validated IPs for non-allowlisted hosts.
+   * Fixture tier (default) bypasses classification for allowlisted hosts.
+   */
+  pinned?: boolean;
+}
+
+export interface BrowserRenderLimits {
+  timeoutMs: number;
+  maxResponseBytes: number;
+  maxSerializedBytes: number;
+}
+
+export type BrowserRenderOutcome =
+  | { ok: true; finalUrl: string; html: string; elements: number }
+  | { ok: false; code: string; message: string };
+
+const FIXED_MESSAGES: Record<string, string> = {
+  POLICY_DENIED: "Browser destination not allowlisted.",
+  RESOURCE_LIMIT_EXCEEDED: "Browser resource limit exceeded.",
+  TIMEOUT: "Browser execution timed out.",
+  NAVIGATION_FAILED: "Browser navigation failed.",
+  SERIALIZE_FAILED: "Browser serialization failed.",
+  INVALID_URL: "Invalid URL.",
+  PROTOCOL_ERROR: "Browser bridge protocol error.",
+  BROWSER_DISABLED: "Browser gate is disabled.",
+  INTERNAL: "Browser bridge failed.",
+};
+
+function fail(code: string): BrowserRenderOutcome {
+  return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
+}
+
+/**
+ * Build the server-side gate from environment. Disabled unless
+ * EDGEREADER_BROWSER_ENABLED=1. An enabled gate with no allowlisted hosts
+ * refuses every destination (fail closed) without spawning.
+ */
+export function browserGateFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): BrowserGateConfig | null {
+  if (env.EDGEREADER_BROWSER_ENABLED !== "1") return null;
+  const binaryPath = env.EDGEREADER_BROWSER_BINARY ?? "";
+  if (binaryPath === "" || !existsSync(binaryPath)) return null;
+  const allowedHosts = (env.EDGEREADER_BROWSER_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h !== "");
+  return {
+    binaryPath,
+    allowedHosts,
+    ...(env.EDGEREADER_BROWSER_PINNED === "1" ? { pinned: true } : {}),
+  };
+}
+
+interface BridgeOk {
+  version: number;
+  status: string;
+  finalUrl?: string;
+  html?: string;
+  elements?: number;
+  error?: { code?: string };
+}
+
+/** One bounded browser attempt via a fresh bridge subprocess. Never throws. */
+export async function attemptBrowserRender(
+  url: string,
+  gate: BrowserGateConfig,
+  limits: BrowserRenderLimits,
+  signal?: AbortSignal,
+): Promise<BrowserRenderOutcome> {
+  if (!gate.pinned && gate.allowedHosts.length === 0) return fail("POLICY_DENIED");
+  // Cheap pre-check mirroring the bridge's own (defense in depth, not the boundary).
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return fail("INVALID_URL");
+  }
+  if (!gate.pinned && !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
+
+  const request = {
+    version: 1,
+    url,
+    timeoutMs: limits.timeoutMs,
+    maxResponseBytes: limits.maxResponseBytes,
+    maxSerializedBytes: limits.maxSerializedBytes,
+    maxDomNodes: 20_000,
+    maxDepth: 512,
+    allowedHosts: gate.allowedHosts,
+    enforcePinned: gate.pinned === true,
+  };
+  // JSON overhead over the serialized HTML is bounded by fixed fields.
+  const stdoutCap = limits.maxSerializedBytes + 256 * 1024;
+
+  return await new Promise<BrowserRenderOutcome>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (outcome: BrowserRenderOutcome): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(gate.binaryPath, [], {
+        env: { PATH: process.env.PATH ?? "" },
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+      });
+    } catch {
+      finish(fail("INTERNAL"));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    const kill = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already exited */
+      }
+    };
+    onAbort = (): void => {
+      kill();
+      finish(fail("TIMEOUT"));
+    };
+    timer = setTimeout(() => {
+      kill();
+      finish(fail("TIMEOUT"));
+    }, limits.timeoutMs + 2_000);
+    if (signal) {
+      if (signal.aborted) {
+        kill();
+        finish(fail("TIMEOUT"));
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    child.on("error", () => finish(fail("INTERNAL")));
+    child.stderr?.on("data", () => {
+      /* drain and discard: diagnostics never enter outcomes */
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > stdoutCap) {
+        kill();
+        finish(fail("RESOURCE_LIMIT_EXCEEDED"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on("close", () => {
+      if (settled) return;
+      let parsed: BridgeOk;
+      try {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        const lastLine = text.split("\n").filter(Boolean).pop() ?? "";
+        parsed = JSON.parse(lastLine) as BridgeOk;
+      } catch {
+        finish(fail("INTERNAL"));
+        return;
+      }
+      if (parsed.version !== 1) {
+        finish(fail("PROTOCOL_ERROR"));
+        return;
+      }
+      if (parsed.status === "ok" && typeof parsed.finalUrl === "string" && typeof parsed.html === "string") {
+        finish({ ok: true, finalUrl: parsed.finalUrl, html: parsed.html, elements: parsed.elements ?? 0 });
+        return;
+      }
+      if (parsed.status === "error") {
+        finish(fail(typeof parsed.error?.code === "string" ? parsed.error.code : "INTERNAL"));
+        return;
+      }
+      finish(fail("INTERNAL"));
+    });
+    try {
+      child.stdin?.write(`${JSON.stringify(request)}\n`);
+      child.stdin?.end();
+    } catch {
+      kill();
+      finish(fail("INTERNAL"));
+    }
+  });
+}

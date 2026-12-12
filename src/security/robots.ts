@@ -265,7 +265,7 @@ export async function fetchRobots(
   if (options.fetchOptions) Object.assign(opts, options.fetchOptions);
   // Robots fetch bounds (F10): robots.txt is at most ROBOTS_MAX_BYTES of
   // rules, so the transfer is capped AT THE FETCHER — never by downloading a
-  // page-profile body (Worker 2/3 MiB, Actor 1 MiB) and measuring afterwards.
+  // page-profile body (Actor 1 MiB) and measuring afterwards.
   // Caller-profile limits (e.g. the Actor's 1 MiB profile, threaded through
   // destination-policy) can only tighten these caps, never loosen them.
   const callerLimits = options.fetchOptions?.limits ?? {};

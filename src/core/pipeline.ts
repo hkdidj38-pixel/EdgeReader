@@ -5,17 +5,16 @@
  * core/fetcher; no DB write outside storage/snapshots.
  */
 
-import { type Config, type Env, loadConfig } from "../config";
+import { type Config, type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { mintSnapshotToken } from "../security/authorization";
 import { createDestinationPolicy } from "../security/destination-policy";
-import { isolateRateLimiter } from "../security/rate-limit";
+import { isolateRateLimiter, type RateLimitDecision } from "../security/rate-limit";
 import type { SsrfDecision } from "../security/ssrf";
-import { insertSnapshot } from "../storage/snapshots";
 import type { Snapshot } from "../types/index";
 import type { BodyDecoder } from "./body-codec";
 import { type DocumentOutputs, processDocument } from "./document";
-import { ApiError, type ErrorCode } from "./errors";
-import { type FetchErrorCode, fetchPage, type TransportFn } from "./fetcher";
+import { ApiError } from "./errors";
+import { type FetchFailure, fetchPage, type TransportFn } from "./fetcher";
 import { canonicalize } from "./url-policy";
 
 // Compatibility re-exports: the runtime-independent document core now lives in
@@ -27,9 +26,47 @@ export interface PipelineDeps {
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
+  fetchLimits?: Partial<import("./fetcher").FetchLimits>;
   now?: () => number;
   /** Test-only per-host rate-check override; production uses the isolate limiter. */
   hostRateCheck?: (host: string) => { allowed: boolean; retryAfterSec: number };
+}
+
+/**
+ * Fetch options for a page/action request from deployment env: pinned
+ * transport + decoder + fetch profile (Node.js), plus the
+ * shared destination policy. Single canonical builder for REST act and MCP
+ * edge_act so both surfaces fetch identically.
+ */
+export function pageFetchOptionsFromEnv(
+  env: Env,
+  init: { method: "GET" | "POST"; body?: string },
+): Parameters<typeof fetchPage>[1] {
+  const deps = transportDepsFromEnv(env);
+  return {
+    method: init.method,
+    hostRateCheck: checkHostRate,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+    ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
+    destinationPolicy: createDestinationPolicy(
+      { robotsPolicy: loadConfig(env).robotsPolicy },
+      {
+        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
+        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+      },
+    ),
+  };
+}
+
+/** Transport/limit wiring from deployment env (Node.js runtime injects pinned transport + 1 MiB profile). */
+export function transportDepsFromEnv(env: Env): PipelineDeps {
+  const deps: PipelineDeps = {};
+  if (env.transportFn) deps.transportFn = env.transportFn;
+  if (env.decodeBody) deps.decodeBody = env.decodeBody;
+  if (env.fetchLimits) deps.fetchLimits = env.fetchLimits;
+  return deps;
 }
 
 export interface OpenPipelineResult {
@@ -37,16 +74,13 @@ export interface OpenPipelineResult {
   snapshotToken: string;
 }
 
-const FETCH_CODE_MAP: Record<FetchErrorCode, ErrorCode> = {
-  INVALID_INPUT: "INVALID_INPUT",
-  UNSUPPORTED_CONTENT_TYPE: "UNSUPPORTED_CONTENT_TYPE",
-  UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
-  TIMEOUT: "TIMEOUT",
-  RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
-  ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
-  ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
-  RATE_LIMITED: "RATE_LIMITED",
-};
+function checkHostRate(host: string): RateLimitDecision {
+  return isolateRateLimiter().checkHost(host);
+}
+
+export function fetchFailureToApiError(failure: FetchFailure, message: string): ApiError {
+  return new ApiError(failure.code, message, undefined, undefined, failure.retryAfterSec);
+}
 
 /** Persist a parsed document as an owner-scoped snapshot and mint its signed reference. */
 export async function persistSignedSnapshot(input: {
@@ -71,7 +105,7 @@ export async function persistSignedSnapshot(input: {
     limitations: input.outputs.limitations,
     truncated: input.outputs.truncated,
   };
-  await insertSnapshot(input.env.DB, {
+  await resolveSnapshotStore(input.env).insertSnapshot({
     snapshot,
     contentHtml: input.outputs.contentHtml,
     ttlSeconds: input.config.snapshotTtlSeconds,
@@ -100,29 +134,31 @@ export async function openUrl(
   // Shared destination policy: the fetcher evaluates it before the initial
   // request AND before every redirect destination (robots included), after
   // canonicalization + SSRF classification. No separate pre-check here.
+  // Effective transport wiring: explicit deps win over deployment env wiring
+  // (Node.js runtime injects the pinned transport + 1 MiB profile via env).
+  const effective: PipelineDeps = { ...transportDepsFromEnv(env), ...deps };
   const fetched = await fetchPage(url.toString(), {
-    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-    ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-    ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-    ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+    ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
+    ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
+    ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
+    ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
+    ...(effective.fetchLimits ? { limits: effective.fetchLimits } : {}),
     // Per-host destination limiting (EDR-005): shared isolate limiter, one
     // check per page-mode hop inside the fetcher. Isolate-local best-effort.
-    hostRateCheck: deps.hostRateCheck ?? ((host) => isolateRateLimiter().checkHost(host)),
+    hostRateCheck: effective.hostRateCheck ?? checkHostRate,
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {
-        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
+        ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
+        ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
+        ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
+        ...(effective.decodeBody ? { decodeBody: effective.decodeBody } : {}),
+        ...(effective.fetchLimits ? { fetchLimits: effective.fetchLimits } : {}),
       },
     ),
   });
   if (!fetched.ok) {
-    throw new ApiError(
-      FETCH_CODE_MAP[fetched.code],
-      `Fetch failed: ${fetched.reason ?? fetched.code}`,
-    );
+    throw fetchFailureToApiError(fetched, `Fetch failed: ${fetched.reason ?? fetched.code}`);
   }
 
   const fetchedAt = new Date().toISOString();

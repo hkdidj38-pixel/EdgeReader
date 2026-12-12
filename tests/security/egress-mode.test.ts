@@ -5,10 +5,11 @@
  * mitigations, and (2) an EGRESS_MODE=allowlist deployment fails closed at app
  * construction with an explicit error instead of silently running public egress.
  */
-import { SELF } from "cloudflare:test";
+
 import { describe, expect, it } from "vitest";
 import { createApp } from "../../src/app";
 import type { Env } from "../../src/config";
+import { SELF } from "../helpers/node-harness";
 
 const AUTH = { authorization: "Bearer test-api-key" };
 

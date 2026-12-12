@@ -3,12 +3,8 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Stateless, signed-snapshot web reader on Cloudflare Workers. Static HTML only — not a browser.",
+  "description": "Static HTML reader for Node.js and Apify, with signed snapshots.",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "quickstart": "node scripts/quickstart.mjs",
-    "dry-run": "wrangler deploy --dry-run",
     "lint": "biome check src tests vitest.config.ts",
     "format": "biome check --write src tests vitest.config.ts",
     "typecheck": "tsc --noEmit",
@@ -19,8 +15,9 @@
     "test:policy": "node scripts/node-policy-check.mjs",
     "bench:memory": "node scripts/memory-benchmark.mjs",
     "test": "vitest run",
-    "test:security": "vitest run tests/security/",
-    "test:coverage": "vitest run --config vitest.coverage.config.ts"
+    "test:security": "vitest run tests/security",
+    "test:coverage": "vitest run --config vitest.coverage.config.ts",
+    "build": "npm run build --prefix apify"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
@@ -30,14 +27,12 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
-    "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@types/node": "^24.19.5",
     "@vitest/coverage-v8": "^4.1.12",
     "typescript": "~5.9.3",
-    "vitest": "^4.1.12",
-    "wrangler": "^4.169.1"
+    "vitest": "^4.1.12"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   }
 }

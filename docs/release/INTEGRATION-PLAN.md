@@ -27,10 +27,6 @@ main (83550db)
 
 The static Actor does **not** depend on browser-specific changes (#19–#21) functionally: the `runtime-static` image excludes the bridge binary and gate. The simplest safe commercial cut is therefore **after step 3** (post-#18 main): tag/release from that mainline state (static Actor + memory optimizations + CI fixes), with #19–#21 merging afterwards independently. S6-A's own diff (docs, release check, gate hardening) applies on the full stack; if cutting from post-#18 main, cherry-pick its non-browser files (release docs, `check-static-release`, actor.json/schema fixes, CI static lane) — the adapter `existsSync` hardening is browser-path-only and can ride with #19+.
 
-## S6.1 integration candidate (executed)
-
-Branch `integration/static-release-candidate-v0.1` from `aad2977` (post-#18 state) implements strategy B above: static closure only (PRs #14–#18 ancestry) + S6-A release artifacts + classifier vectors + `runtime-static` stage. Browser PRs #19–#21 are excluded from the candidate tree (no `apify/browser/`, no adapter/hybrid code, no Rust CI steps) and remain independently mergeable afterwards. PR #17's red CI is resolved *within* this candidate by construction (it starts from the post-fix #18 tree; no intermediate failing state is proposed for merge — see step 4 fold-in for the stacked-PR path if reviewers prefer preserving PR granularity).
-
 ## Rollback points
 
 - Each PR is independently revertible; the stack is linear so reverting #N..head restores the prior gate state.

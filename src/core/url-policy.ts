@@ -232,7 +232,9 @@ function hasControlOrBackslash(s: string): boolean {
  * suffix blocklists while still resolving to the blocked host.
  */
 export function stripTrailingDots(host: string): string {
-  return host.replace(/\.+$/, "");
+  let end = host.length;
+  while (end > 0 && host[end - 1] === ".") end--;
+  return host.slice(0, end);
 }
 
 export function classifyAddress(ip: string): "public" | "blocked" {
@@ -311,7 +313,15 @@ export function canonicalize(
     if (stripped.split(".").some((label) => label === "")) {
       return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
     }
-    host = stripped;
+    if (stripped !== host) {
+      // The setter applies WHATWG host normalization (including legacy IPv4).
+      // An invalid assignment is ignored, so fail closed if the host is unchanged.
+      url.hostname = stripped;
+      if (url.hostname === host) {
+        return { url: null, error: makeError("INVALID_INPUT", "Invalid host") };
+      }
+      host = url.hostname;
+    }
   }
   const lowerHost = host.toLowerCase().replace(/^\[|\]$/g, "");
   // localhost suffixes
@@ -336,9 +346,6 @@ export function canonicalize(
   if (classifyAddress(host) === "blocked") {
     return { url: null, error: makeError("INVALID_INPUT", "Blocked IP") };
   }
-  // rebuild canonical url (with the dot-stripped hostname applied)
-  const canonical = new URL(url.toString());
-  if (!isIpv6Literal) canonical.hostname = host;
-  canonical.hash = "";
-  return { url: canonical, error: null };
+  url.hash = "";
+  return { url, error: null };
 }

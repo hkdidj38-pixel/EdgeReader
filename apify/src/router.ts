@@ -4,8 +4,8 @@
  * order) runs the one shared pipeline: canonicalize (core/url-policy) ->
  * shared destination policy incl. robots (security/destination-policy) ->
  * bounded static retrieval over the pinned Node transport (core/fetcher +
- * body-codec) -> document processing (core/document). No Cloudflare REST call,
- * no D1, no snapshot tokens, no browser, no billing. Test-only dependency
+ * body-codec) -> document processing (core/document). No external REST service call,
+ * no snapshot tokens, no browser, no billing. Test-only dependency
  * injection (transport/limits/clock) exists on RouterDeps; it is never exposed
  * through Actor input, and user input cannot override security limits.
  */
@@ -34,11 +34,11 @@ export const MAX_ACTOR_URL_LENGTH = 8192;
 
 /**
  * Server-defined Actor resource profile (S4.1, owner-decision-gated): encoded
- * and decoded caps of 1 MiB — half the Worker limits — chosen from measured
+ * and decoded caps of 1 MiB — chosen from measured
  * fresh-process memory (see scripts/memory-benchmark.mjs): with the S4.1
  * optimizations retained, a 1 MiB envelope fits the 256 MiB target under the
  * runtime allocator settings in apify/Dockerfile, while near-2 MiB documents
- * do not. Worker limits (2 MiB / 3 MiB) are unchanged; this profile applies
+ * do not. This profile applies
  * only when the caller does not inject test limits, and Actor input cannot
  * override it (validateActorInput rejects limit fields). Documents over the
  * profile return structured RESOURCE_LIMIT_EXCEEDED outcomes.
@@ -64,10 +64,21 @@ export const ACTOR_BATCH_TIME_BUDGET_MS = 5 * 60 * 1000;
 export const OUTPUT_FIELDS = ["markdown", "metadata", "actions", "limitations", "truncated"] as const;
 export type OutputField = (typeof OUTPUT_FIELDS)[number];
 
+export type ActorMode = "static" | "hybrid";
+
 export interface StaticBatchInput {
   urls: string[];
-  mode: "static";
+  mode: ActorMode;
   outputFields: OutputField[];
+}
+
+/** Additive hybrid execution metadata (schemaVersion stays 1). */
+export interface ActorExecution {
+  mode: ActorMode;
+  fallbackAttempted: boolean;
+  fallbackSucceeded: boolean;
+  selectedSource: "static" | "browser";
+  fallbackError?: string;
 }
 
 export interface ActorResultError {
@@ -87,6 +98,7 @@ export interface ActorResultItem {
   limitations: Limitation[];
   truncated: boolean;
   error?: ActorResultError;
+  execution?: ActorExecution;
 }
 
 export interface RouterDeps {
@@ -169,7 +181,7 @@ export function validateActorInput(raw: unknown): StaticBatchInput {
   }
   const mode = input["mode"];
   if (mode !== undefined && mode !== "static") {
-    throw new ActorInputError("Unsupported execution mode: only \"static\" is available.");
+    throw new ActorInputError("Unsupported execution mode: static only.");
   }
   const urls = input["urls"];
   if (!Array.isArray(urls) || urls.length === 0 || urls.length > MAX_ACTOR_URLS) {
@@ -198,7 +210,7 @@ export function validateActorInput(raw: unknown): StaticBatchInput {
     }
     outputFields = rawFields as OutputField[];
   }
-  return { urls: urls as string[], mode: "static", outputFields };
+  return { urls: urls as string[], mode: (mode as ActorMode | undefined) ?? "static", outputFields };
 }
 
 function errorItem(

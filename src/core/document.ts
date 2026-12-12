@@ -1,7 +1,7 @@
 /**
  * Responsibility: Runtime-independent document processing — the single canonical
  * HTML -> outputs pass (parse -> metadata -> action map -> readability ->
- * markdown -> sanitized content HTML). No Cloudflare Workers globals, D1
+ * markdown -> sanitized content HTML). No provider globals or database
  * bindings, environment configuration, persistence, or signing: callers own
  * fetch policy and snapshot storage, and hand this module a fetched document.
  */
@@ -35,7 +35,7 @@ export interface DocumentOutputs {
 export interface ProcessDocumentOptions {
   /**
    * Set false to skip serializing the sanitized content HTML (output field is
-   * "" then). Default true preserves the Worker snapshot contract exactly.
+   * "" then). Default true preserves the snapshot contract.
    * The Apify Actor does not consume content HTML and passes false.
    */
   includeContentHtml?: boolean;

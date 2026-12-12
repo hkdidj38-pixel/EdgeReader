@@ -5,23 +5,12 @@
  * the stub. Uses public IP-literal hosts so the SSRF DNS precheck is skipped (no DNS in
  * tests) while canonicalization/classification still runs. D1 is the real local binding.
  */
-import { applyD1Migrations, env, SELF } from "cloudflare:test";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import m1 from "../../migrations/0001_initial.sql?raw";
-import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
-import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SELF } from "../helpers/node-harness";
 
 const AUTH = { authorization: "Bearer test-api-key" };
 const ORIGIN = "https://93.184.216.34";
-const DB = (env as unknown as { DB: D1Database }).DB;
-
-function splitSql(sql: string): string[] {
-  return sql
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
 
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Integration Page</title><meta name="description" content="integration"></head><body>
@@ -56,13 +45,6 @@ const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
   return new Response("not found", { status: 404 });
 });
 
-beforeAll(async () => {
-  await applyD1Migrations(DB, [
-    { name: "0001_initial", queries: splitSql(m1) },
-    { name: "0002_authorization_tokens", queries: splitSql(m2) },
-    { name: "0003_snapshot_content_html", queries: splitSql(m3) },
-  ]);
-});
 beforeEach(() => {
   mockFetch.mockClear();
   vi.stubGlobal("fetch", mockFetch);

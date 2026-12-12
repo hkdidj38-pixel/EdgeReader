@@ -1,9 +1,9 @@
 /**
- * Responsibility: isolate-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
+ * Responsibility: process-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
  * and per-destination-host buckets plus a global concurrency cap. Buckets are bounded
  * (expired entries are swept, then oldest-first eviction) so key cardinality cannot grow
- * memory indefinitely. Best-effort within a single Worker isolate (no Durable Objects in
- * v1): this is NOT a globally distributed limiter. Rejections map to 429 with Retry-After;
+ * memory indefinitely. Best-effort within a single Node process: this is NOT
+ * a globally distributed limiter. Rejections map to 429 with Retry-After;
  * no limit values are disclosed in response bodies.
  */
 
@@ -125,8 +125,8 @@ let isolateLimiter: RateLimiter | null = null;
 
 /**
  * The limiter shared by the middleware and the outbound fetch path. Module scope (like the
- * robots cache): one instance per Worker isolate, so buckets survive across requests even
- * though `createApp` is built per request. Deliberately isolate-local best-effort.
+ * robots cache): one instance per Node process, so buckets survive across requests.
+ * Deliberately process-local best-effort.
  */
 export function isolateRateLimiter(): RateLimiter {
   if (isolateLimiter === null) isolateLimiter = createRateLimiter(DEFAULT_RATE_LIMIT);

@@ -1,6 +1,6 @@
 name: Verify
 
-# Independent verification lanes: Worker, document core, Node transport/policy,
+# Independent verification lanes: Node API, document core, Node transport/policy,
 # static Apify Actor. No deployment, publication, or remote migrations anywhere.
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  worker:
-    name: Worker (Cloudflare)
+  node:
+    name: Node API and security
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -19,13 +19,20 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            apify/package-lock.json
       - run: npm ci
+      # Root tests import apify/src/server.ts (scheduled-cleanup.test.ts ->
+      # startCleanupTimer), which imports the Apify-owned dependency
+      # @hono/node-server. Install both lockfiles before lint/typecheck/test,
+      # mirroring the Actor lane (run 48938351308 failed TS2307/TS7006 here
+      # when only the root lockfile was installed).
+      - run: npm ci --prefix apify
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:security
-      - run: npm run dry-run
 
   core-and-transport-node:
     name: Document core + Node transport/policy
@@ -61,7 +68,21 @@ jobs:
       - run: npm --prefix apify run typecheck
       - name: Static release configuration check
         run: node scripts/check-static-release.mjs
-      - run: npm --prefix apify test
+      # Test-only: the Rust bridge is built so browser-bridge security
+      # tests run against the real binary. It is NOT in the production
+      # Actor bundle or default image (see scripts/check-static-release.mjs).
+      - name: Install Rust 1.96 toolchain and build providers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build golang-go libfontconfig1-dev libclang-dev clang
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build browser bridge (locked)
+        run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
+      - name: Actor tests (real bridge binary)
+        run: npm --prefix apify test
+        env:
+          EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
       - run: npm --prefix apify run build
 
   actor-image:
@@ -69,8 +90,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build Actor image
-        run: docker build -f apify/Dockerfile -t edgereader-static:test .
+      # Explicit non-default target: exercises the retained experimental
+      # bridge inside an image. The platform/default build is the last
+      # stage (`runtime-static`, no browser binary) verified below.
+      - name: Build Actor image (browser runtime, explicit target)
+        run: docker build --target runtime -f apify/Dockerfile -t edgereader-static:test .
+      - name: Default build is the static-only image (F8)
+        run: |
+          set -euo pipefail
+          docker build -f apify/Dockerfile -t edgereader-default:test .
+          docker run --rm --entrypoint node edgereader-default:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in DEFAULT image'); process.exit(1); } console.log('default image is static-only');"
       - name: Image runs as non-root
         run: |
           who="$(docker run --rm --entrypoint id edgereader-static:test -u)"
@@ -90,6 +119,28 @@ jobs:
           grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
           grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
           echo "container dataset written under 256m limit:" && cat ci-out/datasets/default/000000001.json
+      - name: Bridge binary present and allowlist-denying inside image
+        run: |
+          set -euo pipefail
+          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-static:test)"
+          echo "$out"
+          grep -q 'POLICY_DENIED' <<<"$out"
+      - name: Static Actor rejects hybrid input
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out2
+          chmod 777 ci-out2
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"],"mode":"hybrid"}' > ci-INPUT2.json
+          if docker run --rm --memory=256m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
+            -v "$PWD/ci-INPUT2.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out2:/app/storage" \
+            edgereader-static:test > ci-hybrid.log 2>&1; then
+            echo "Hybrid input unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'Unsupported execution mode' ci-hybrid.log
+          test ! -e ci-out2/datasets/default/000000001.json
       - name: Static-only image excludes browser binary and runs static Actor
         run: |
           set -euo pipefail
@@ -104,3 +155,52 @@ jobs:
             edgereader-static-only:test
           grep -q '"code": "INVALID_INPUT"' ci-out3/datasets/default/000000001.json
           echo "static-only image dataset:" && cat ci-out3/datasets/default/000000001.json
+      - name: Server-mode container under 256 MiB (health, probe, capabilities auth)
+        run: |
+          set -euo pipefail
+          HASH="$(printf 'ci-server-key' | sha256sum | cut -d' ' -f1)"
+          docker run -d --name er-server-ci --memory=256m \
+            -p 127.0.0.1:4321:4321 \
+            -e EDGE_READER_MODE=server \
+            -e ACTOR_WEB_SERVER_PORT=4321 \
+            -e SERVER_SECRET=ci-ephemeral-secret \
+            -e API_KEYS_HASHED="$HASH" \
+            edgereader-static-only:test
+          trap 'docker logs er-server-ci || true; docker rm -f er-server-ci || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4321/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:4321/health | grep -q '"status":"ok"'
+          curl -fsS -H 'x-apify-container-server-readiness-probe: 1' http://127.0.0.1:4321/ | grep -q 'ok'
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4321/v1/capabilities)"
+          test "$code" = "403"
+          curl -fsS -H 'X-Api-Key: ci-server-key' http://127.0.0.1:4321/v1/capabilities | grep -q '"post_forms":"disabled"'
+          curl -fsS http://127.0.0.1:4321/openapi.json | grep -q '"/v1/open"'
+          echo "server-mode container OK under 256m"
+      - name: Cgroup benchmark 256 MiB (100 attempts, in-container fixture)
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=256m \
+            --entrypoint node \
+            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
+            -e BENCH_LABEL=ci-256m \
+            -v "$PWD/scripts:/bench:ro" \
+            edgereader-static:test /bench/browser-benchmark.mjs > bench-256.jsonl 2>bench-256.err || true
+          tail -1 bench-256.jsonl
+          grep -q '"attempts":100' bench-256.jsonl
+          tail -1 bench-256.jsonl | grep -o '"peakBytes":"[0-9]*"'
+          tail -1 bench-256.jsonl | grep -o '"max":"[0-9]*"' || true
+      - name: Cgroup benchmark 512 MiB (100 attempts, in-container fixture)
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=512m \
+            --entrypoint node \
+            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
+            -e BENCH_LABEL=ci-512m \
+            -v "$PWD/scripts:/bench:ro" \
+            edgereader-static:test /bench/browser-benchmark.mjs > bench-512.jsonl 2>bench-512.err || true
+          tail -1 bench-512.jsonl
+          grep -q '"attempts":100' bench-512.jsonl
+          tail -1 bench-512.jsonl | grep -o '"peakBytes":"[0-9]*"'
+          tail -1 bench-512.jsonl | grep -o '"max":"[0-9]*"' || true

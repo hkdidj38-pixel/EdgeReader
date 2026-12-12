@@ -1,10 +1,10 @@
 /**
- * Responsibility: The ONLY module that calls fetch() in the Worker, and the shared
+ * Responsibility: Shared
  * streaming HTTP(S) engine over a narrow raw-transport port (status, normalized
  * headers, encoded body, cancellation). Manual redirect handling, per-hop + total
  * timeouts, dual (compressed/decompressed) byte caps, single-pass decoding via
  * core/body-codec, content-type allowlisting, and character-encoding detection
- * live here so Worker and Node transports share one pipeline.
+ * live here so transports share one pipeline.
  *
  * Every hop is validated through core/url-policy + security/ssrf before a connection
  * is made. Robots fetches use mode "robots" so no recursive robots check occurs.
@@ -19,7 +19,7 @@ import { canonicalize, classifyAddress } from "./url-policy";
  * encoded entity-body stream + explicit cancellation out. The transport must
  * NOT follow redirects, decompress, manage cookies, or forward credentials;
  * redirect policy, SSRF/robots checks, byte caps, and decoding stay here.
- * The default transport wraps the Worker fetch(); a Node.js caller injects
+ * The default transport wraps web fetch(); the Node.js entrypoint injects
  * apify/src/node-http-transport.ts instead. Providing a transport does not
  * by itself establish connection-time destination enforcement (see S3).
  */
@@ -108,6 +108,7 @@ export interface FetchFailure {
   hopIndex: number;
   elapsedMs: number;
   reason?: string;
+  retryAfterSec?: number;
 }
 
 export type FetchOutcome = FetchSuccess | FetchFailure;
@@ -121,7 +122,7 @@ export interface FetchOptions {
   fetchFn?: typeof fetch;
   /** Raw transport port; when set, it replaces fetchFn (one request per invocation). */
   transportFn?: TransportFn;
-  /** Single-pass body decoder; defaults to the Worker DecompressionStream decoder. */
+  /** Single-pass body decoder; defaults to the web DecompressionStream decoder. */
   decodeBody?: BodyDecoder;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
   /**
@@ -228,7 +229,7 @@ async function consumeBody(
   }
 }
 
-/** Adapt a Worker fetch Response to the raw transport port (body stays encoded). */
+/** Adapt a web fetch Response to the raw transport port (body stays encoded). */
 function responseToTransport(res: Response): TransportResponse {
   let cancelled = false;
   return {
@@ -316,7 +317,10 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           return fail("RATE_LIMITED", hop, "host-rate-error");
         }
         if (!decision.allowed) {
-          return fail("RATE_LIMITED", hop, "host-rate-limited");
+          return {
+            ...fail("RATE_LIMITED", hop, "host-rate-limited"),
+            retryAfterSec: decision.retryAfterSec,
+          };
         }
       }
 
@@ -418,6 +422,25 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           /* ignore */
         }
         return fail("UPSTREAM_FAILURE", hop, `status-${res.status}`);
+      }
+
+      // A robots 4xx means no rules are available. Its body is never consumed.
+      if (res.status >= 400 && mode === "robots") {
+        try {
+          await res.cancel();
+        } catch {
+          /* ignore */
+        }
+        return {
+          ok: true,
+          finalUrl: url.toString(),
+          status: res.status,
+          body: "",
+          contentType: ctype,
+          encodingDeclared: null,
+          encodingUsed: "utf-8",
+          redirectCount,
+        };
       }
 
       const allowed = mode === "robots" ? ROBOTS_CONTENT_TYPES : PAGE_CONTENT_TYPES;

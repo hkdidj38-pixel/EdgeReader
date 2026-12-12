@@ -1,7 +1,7 @@
 /**
  * Responsibility: Mint and verify single-use POST authorization tokens bound to
  * snapshot / action / origin / method / fields / principal / expiry. HMAC-SHA256 via
- * Web Crypto (Workers-supported). Raw tokens are never logged; only their SHA-256 hash
+ * Web Crypto. Raw tokens are never logged; only their SHA-256 hash
  * is persisted. Token format: "v1.<base64url(payload)>.<base64url(hmac)>".
  */
 
