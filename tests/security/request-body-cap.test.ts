@@ -4,23 +4,12 @@
  * bodies without Content-Length, exact-boundary bodies, malformed JSON, aborted streams,
  * and REST/MCP parity. Offline.
  */
-import { applyD1Migrations, env, SELF } from "cloudflare:test";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import m1 from "../../migrations/0001_initial.sql?raw";
-import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
-import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SELF } from "../helpers/node-harness";
 
 const AUTH = { authorization: "Bearer test-api-key" };
-const DB = (env as unknown as { DB: D1Database }).DB;
 const CAP = 4 * 1024 * 1024;
-
-function splitSql(sql: string): string[] {
-  return sql
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Body Cap</title></head>
 <body><article><h1>Body Cap Heading</h1><p>Enough body text for the main-content heuristic.</p></article></body></html>`;
@@ -54,14 +43,6 @@ function bodyOfExactly(totalBytes: number): string {
   if (pad < 0) throw new Error("requested body smaller than envelope");
   return `${prefix}${"x".repeat(pad)}${suffix}`;
 }
-
-beforeAll(async () => {
-  await applyD1Migrations(DB, [
-    { name: "0001_initial", queries: splitSql(m1) },
-    { name: "0002_authorization_tokens", queries: splitSql(m2) },
-    { name: "0003_snapshot_content_html", queries: splitSql(m3) },
-  ]);
-});
 
 beforeEach(() => {
   mockFetch.mockClear();

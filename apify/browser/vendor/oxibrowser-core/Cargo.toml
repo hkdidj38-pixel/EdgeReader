@@ -1,0 +1,65 @@
+[package]
+name = "oxibrowser-core"
+version = "0.28.0"
+edition = "2024"
+license = "MIT"
+authors = ["project-oxi contributors"]
+repository = "https://github.com/project-oxi/oxibrowser"
+homepage = "https://github.com/project-oxi/oxibrowser"
+keywords = ["browser", "headless", "cdp", "automation", "dom"]
+categories = ["web-programming", "parser-implementations"]
+rust-version = "1.96"
+description = "Core browser engine: Browser, Session, Page, Frame lifecycle"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+base64 = "0.22"
+tracing = { version = "0.1", features = ["attributes"] }
+url = "2"
+percent-encoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+bytes = "1"
+image = "0.25"
+parking_lot = "0.12"
+wreq = { version = "=6.0.0-rc.29", features = ["json", "form", "stream", "cookies", "gzip", "brotli", "deflate", "zstd"] }
+wreq-util = "3.0.0-rc"
+encoding_rs = "0.8"
+boa_engine = { version = "0.22", features = ["annex-b"] }
+boa_gc = "0.22"
+pollster = "0.4"
+serde_yaml = "0.9"
+regex = "1.10"
+chrono = "0.4"
+httpdate = "1"
+md-5 = "0.10"
+sha2 = "0.11"
+psl = "2"
+libc = "0.2"
+wasmi = "1.1"
+chacha20poly1305 = "0.11"
+zeroize = "1.9"
+
+oxibrowser-render = { version = "0.28.0", path = "../oxibrowser-render" }
+# Required by the js/webgl binding layer behind the `webgl` feature.
+glow = { version = "0.16", optional = true }
+getrandom = "0.3"
+tokio-tungstenite = "0.26"
+
+[features]
+# ANGLE-backed WebGL. Requires scripts/setup-angle.sh (static libs at link time).
+webgl = ["oxibrowser-render/webgl", "dep:glow"]
+
+[dev-dependencies]
+wat = "1.256"
+wiremock = "0.6"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "core_bench"
+harness = false

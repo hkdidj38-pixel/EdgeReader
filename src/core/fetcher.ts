@@ -108,6 +108,7 @@ export interface FetchFailure {
   hopIndex: number;
   elapsedMs: number;
   reason?: string;
+  retryAfterSec?: number;
 }
 
 export type FetchOutcome = FetchSuccess | FetchFailure;
@@ -316,7 +317,10 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           return fail("RATE_LIMITED", hop, "host-rate-error");
         }
         if (!decision.allowed) {
-          return fail("RATE_LIMITED", hop, "host-rate-limited");
+          return {
+            ...fail("RATE_LIMITED", hop, "host-rate-limited"),
+            retryAfterSec: decision.retryAfterSec,
+          };
         }
       }
 
@@ -418,6 +422,25 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
           /* ignore */
         }
         return fail("UPSTREAM_FAILURE", hop, `status-${res.status}`);
+      }
+
+      // A robots 4xx means no rules are available. Its body is never consumed.
+      if (res.status >= 400 && mode === "robots") {
+        try {
+          await res.cancel();
+        } catch {
+          /* ignore */
+        }
+        return {
+          ok: true,
+          finalUrl: url.toString(),
+          status: res.status,
+          body: "",
+          contentType: ctype,
+          encodingDeclared: null,
+          encodingUsed: "utf-8",
+          redirectCount,
+        };
       }
 
       const allowed = mode === "robots" ? ROBOTS_CONTENT_TYPES : PAGE_CONTENT_TYPES;

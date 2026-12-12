@@ -9,12 +9,17 @@ import { type Env, loadConfig } from "./config";
 import { ApiError, errorResponse } from "./core/errors";
 import { createMCPHandler } from "./mcp/server";
 import { authMiddleware } from "./middleware/auth";
-import { anonymousThrottle, rateLimitMiddleware } from "./middleware/rate-limit";
+import {
+  anonymousThrottle,
+  type ClientIpResolver,
+  rateLimitMiddleware,
+} from "./middleware/rate-limit";
 import { actRoute } from "./routes/act";
 import { authorizeRoute } from "./routes/authorize";
 import { capabilitiesRoute } from "./routes/capabilities";
 import { extractRoute } from "./routes/extract";
 import { openRoute } from "./routes/open";
+import { openapiRoute } from "./routes/openapi";
 import { isolateRateLimiter } from "./security/rate-limit";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -61,9 +66,16 @@ function loggingMiddleware() {
   };
 }
 
-export function createApp(env: Env): Hono {
+export interface CreateAppOptions {
+  trackTask?: <T>(task: Promise<T>) => Promise<T>;
+  /** Trusted client-IP source for rate limiting (Node.js socket address). Default: cf-connecting-ip header. */
+  clientIpResolver?: ClientIpResolver;
+}
+
+export function createApp(env: Env, options: CreateAppOptions = {}): Hono {
   const app = new Hono();
   const limiter = isolateRateLimiter();
+  const ipResolver = options.clientIpResolver;
 
   app.use("*", async (c, next) => {
     c.set("requestId" as never, `req_${crypto.randomUUID()}` as never);
@@ -91,12 +103,15 @@ export function createApp(env: Env): Hono {
 
   // Auth first: establishes the trusted principal identity. The anonymous throttle gives
   // unauthenticated requests a separate per-IP policy on the denial path.
-  app.use("/v1/*", authMiddleware(env, anonymousThrottle(limiter)));
+  app.use("/v1/*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
 
   // Rate limiting runs on the authenticated principal — never before auth.
-  app.use("/v1/*", rateLimitMiddleware(limiter));
+  app.use("/v1/*", rateLimitMiddleware(limiter, ipResolver));
 
+  // Root also answers the Apify Server Actor readiness probe (GET /).
+  app.get("/", (c) => c.json({ status: "ok", version: "1.0.0" }));
   app.get("/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
+  app.get("/openapi.json", openapiRoute);
   app.get("/v1/capabilities", capabilitiesRoute(env));
 
   app.post("/v1/open", openRoute(env));
@@ -108,9 +123,9 @@ export function createApp(env: Env): Hono {
   }
 
   // MCP endpoint — auth guards /mcp* routes as well.
-  app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter)));
+  app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
 
-  const mcpHandler = createMCPHandler(env);
+  const mcpHandler = createMCPHandler(env, options.trackTask);
   const handleMcp = (c: Context) => mcpHandler(c.req.raw, c.get("ownerHash") as string);
   app.all("/mcp", handleMcp);
   app.all("/mcp/*", handleMcp);

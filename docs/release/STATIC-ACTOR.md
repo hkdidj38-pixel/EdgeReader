@@ -15,8 +15,6 @@ Status: **local release candidate** (not published, not hosted-validated). Versi
 | Security | Canonical URL validation → SSRF/DNS precheck → shared destination policy (robots per destination incl. redirects, fail-closed) → pinned-IP Node transport (resolve-once, classify-all, dial IP, TLS verified) → single static parse. No credentials/cookies forwarded; caller headers never sent upstream except fixed UA/Accept. |
 | Mode `hybrid` | Server-controlled feature gate (`EDGEREADER_BROWSER_ENABLED=1` + binary + allowlist/pinned env). Default **off**; static image (`runtime-static` Docker target) contains no browser binary and cannot activate it. Browser fallback triggers only on successful static results with `LOW_CONFIDENCE`; never after policy/resource/content-type failures. |
 
-> Candidate note (S6.1): in the static integration candidate tree the input schema exposes only `static`; `hybrid` exists only on the browser stack branches (#19+). See `CANDIDATE-MANIFEST.md`.
-
 ## Supported / unsupported
 
 Supported: static HTML and XHTML documents, article/docs/marketing pages, gzip/deflate/Brotli/identity encodings, redirects (revalidated), robots-compliant crawling.

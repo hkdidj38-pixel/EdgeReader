@@ -4,35 +4,16 @@
  * anonymous policy for unauthenticated requests, spoofable headers cannot change identity,
  * and 429 responses carry Retry-After without disclosing limits in the body. Offline.
  */
-import { applyD1Migrations, env as workerEnv } from "cloudflare:test";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import m1 from "../../migrations/0001_initial.sql?raw";
-import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
-import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../../src/app";
 import type { Env } from "../../src/config";
-import { resetIsolateRateLimiterForTests } from "../../src/security/rate-limit";
+import { isolateRateLimiter, resetIsolateRateLimiterForTests } from "../../src/security/rate-limit";
 import { sha256Hex } from "../helpers/auth-fixtures";
+import { env as workerEnv } from "../helpers/node-harness";
 
 const KEY_A = "rate-limit-key-alpha";
 const KEY_B = "rate-limit-key-beta";
-
-function splitSql(sql: string): string[] {
-  return sql
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
-
-beforeAll(async () => {
-  const db = (workerEnv as unknown as { DB: D1Database }).DB;
-  await applyD1Migrations(db, [
-    { name: "0001_initial", queries: splitSql(m1) },
-    { name: "0002_authorization_tokens", queries: splitSql(m2) },
-    { name: "0003_snapshot_content_html", queries: splitSql(m3) },
-  ]);
-});
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Rate Limit Test</title></head>
 <body><article><h1>Rate Limit Heading</h1><p>Enough body text to be selected as main content for the rate limit identity test.</p></article></body></html>`;
@@ -107,6 +88,23 @@ describe("EDR-001: authentication runs before per-owner rate limiting", () => {
     expect(body.error.code).toBe("RATE_LIMITED");
     // No limit values disclosed in the body.
     expect(body.error.message).not.toMatch(/\d+/);
+  });
+
+  it("global concurrency denials still include retry and rate-limit headers", async () => {
+    const app = await appWithKeys();
+    const acquire = vi.spyOn(isolateRateLimiter(), "acquire").mockReturnValue(false);
+    try {
+      const res = await app.request("/v1/capabilities", {
+        headers: { Authorization: `Bearer ${KEY_A}` },
+      });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("Retry-After")).toBe("1");
+      expect(res.headers.get("X-RateLimit-Remaining")).toBe("0");
+      expect(res.headers.get("X-RateLimit-Reset")).toMatch(/^\d+$/);
+      expect(await res.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+    } finally {
+      acquire.mockRestore();
+    }
   });
 
   it("unauthenticated requests get a separate anonymous policy (121st -> 429, owner unaffected)", async () => {

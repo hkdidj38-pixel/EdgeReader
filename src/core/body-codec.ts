@@ -1,7 +1,7 @@
 /**
  * Responsibility: Select exactly one decompression pass for an already-counted,
  * encoded-entity byte stream. Runtime-neutral: the default decoder uses the
- * web DecompressionStream (Cloudflare Workers); a Node.js caller injects its
+ * web DecompressionStream; a Node.js caller injects its
  * own decoder (node:zlib, incl. Brotli) via createNodeBodyDecoder(). This
  * module performs no I/O and imports no runtime-specific APIs.
  */

@@ -1,0 +1,39 @@
+[package]
+name = "oxibrowser-render"
+version = "0.28.0"
+edition = "2024"
+license = "MIT"
+authors = ["project-oxi contributors"]
+repository = "https://github.com/project-oxi/oxibrowser"
+homepage = "https://github.com/project-oxi/oxibrowser"
+keywords = ["browser", "headless", "cdp", "automation", "dom"]
+categories = ["web-programming", "parser-implementations"]
+rust-version = "1.96"
+description = "CSS-aware HTML rendering pipeline for OxiBrowser (Blitz-backed)"
+
+[dependencies]
+# Blitz rendering stack — isolated to this crate so the Stylo / html5ever 0.39
+# / vello dependency trees do not leak into the rest of the workspace.
+blitz-dom = "0.3.0-beta.1"
+blitz-html = "0.3.0-beta.1"
+blitz-paint = "0.3.0-beta.1"
+blitz-traits = "0.3.0-beta.1"
+anyrender = "0.11"
+anyrender_vello_cpu = { version = "0.14", features = ["multithreading"] }
+peniko = "0.6"
+parley = "0.10"
+png = "0.18"
+# Direct stylo access for damage constants blitz-dom keeps crate-private.
+style = { version = "0.19.0", package = "stylo" }
+printpdf = { version = "0.12", features = ["png"] }
+tracing = { version = "0.1", features = ["attributes"] }
+# ANGLE-backed WebGL backend. Off by default: linking requires the pinned
+# ANGLE static libraries from scripts/setup-angle.sh (third_party/angle).
+glow = { version = "0.16", optional = true }
+thiserror = { version = "2", optional = true }
+
+[features]
+webgl = ["dep:glow", "dep:thiserror"]
+
+[lib]
+path = "src/lib.rs"

@@ -22,10 +22,13 @@ check("dockerfile points at apify/Dockerfile", actor.dockerfile === "../Dockerfi
 check("dataset schema linked", actor.storages?.dataset === "./dataset_schema.json");
 check("no gate env forced on", actor.environmentVariables?.EDGEREADER_BROWSER_ENABLED === undefined);
 
+check("server interface enabled (usesStandbyMode)", actor.usesStandbyMode === true);
+check("webServerMcpPath is /mcp", actor.webServerMcpPath === "/mcp");
+
 const input = readJson("apify/.actor/input_schema.json");
 check("input additionalProperties false", input.additionalProperties === false);
 check("input urls bounded 1..100", input.properties?.urls?.minItems === 1 && input.properties?.urls?.maxItems === 100);
-check("input mode enum static-only", JSON.stringify(input.properties?.mode?.enum) === JSON.stringify(["static"]));
+check("input mode enum static", JSON.stringify(input.properties?.mode?.enum) === JSON.stringify(["static"]));
 
 const dataset = readJson("apify/.actor/dataset_schema.json");
 for (const field of ["schemaVersion", "index", "requestedUrl", "finalUrl", "status", "markdown", "metadata", "actions", "limitations", "truncated", "error"]) {
@@ -37,7 +40,7 @@ check("Dockerfile has runtime-static stage", /^FROM .* AS runtime-static$/m.test
 const staticStage = dockerfile.split(/FROM .* AS runtime-static/)[1]?.split(/\nFROM /)[0] ?? "";
 check("static stage does not copy browser binary", !/edgereader-browser/.test(staticStage));
 check("static stage does not install fontconfig", !/fontconfig/.test(staticStage));
-check("no Rust/browser builder stage in static candidate", !/rust-builder|edgereader-browser/.test(dockerfile));
+check("full runtime stage installs bridge binary", /COPY --from=rust-builder .*edgereader-browser/.test(dockerfile));
 check("ACTOR.md exists", existsSync(root + "apify/ACTOR.md"));
 check("release contract doc exists", existsSync(root + "docs/release/STATIC-ACTOR.md"));
 

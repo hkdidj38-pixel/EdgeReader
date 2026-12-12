@@ -43,7 +43,7 @@ export function measureDom(
     const frame = stack.pop();
     if (!frame) break;
     const { node, depth } = frame;
-    if (node.type === "tag") {
+    if (node.type === "tag" || node.type === "script" || node.type === "style") {
       elementCount++;
       if (elementCount > MAX_ELEMENTS) return { error: { code: "RESOURCE_LIMIT_EXCEEDED" } };
       if (depth > maxDepth) maxDepth = depth;
@@ -51,8 +51,8 @@ export function measureDom(
     }
     const children = node.children ?? [];
     for (let i = children.length - 1; i >= 0; i--) {
-      const child = children[i];
-      if (child) stack.push({ node: child, depth: depth + 1 });
+      const child = children.at(i);
+      if (child !== undefined) stack.push({ node: child, depth: depth + 1 });
     }
   }
   return { elementCount, maxDepth };

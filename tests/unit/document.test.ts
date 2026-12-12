@@ -13,7 +13,7 @@ import {
 } from "../../src/core/document";
 import { ApiError } from "../../src/core/errors";
 import { processDocument as pipelineProcessDocument } from "../../src/core/pipeline";
-import { MAX_CONTENT_HTML_BYTES as storageMaxContentHtmlBytes } from "../../src/storage/snapshots";
+import { MAX_CONTENT_HTML_BYTES as storageMaxContentHtmlBytes } from "../../src/storage/store";
 
 const URL0 = "https://example.com/article";
 const TS = "2026-12-11T00:00:00.000Z";

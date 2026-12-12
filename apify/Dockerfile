@@ -5,7 +5,21 @@
 # The DEFAULT (last) stage is `runtime-static`: a plain build — and the
 # Apify platform build, which takes the last stage — ships the static-only
 # image with no browser binary or libraries. The browser-capable `runtime`
-# stage is opt-in only (`--target runtime`) and must stay ABOVE the default.
+# stage below the builders is opt-in only (`--target runtime`) and must stay
+# ABOVE the default stage. (F8: previously `runtime` was last, so the
+# default release artifact silently included the browser.)
+
+# Rust bridge builder: pinned OxiBrowser rev via Cargo.lock (git dependency).
+# Build-only toolchain; nothing from this stage reaches the runtime except
+# the release binary and the upstream license notice.
+FROM rust:1.96-slim AS rust-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc g++ make cmake ninja-build golang-go perl pkg-config \
+      libfontconfig1-dev libclang-dev clang python3 git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY apify/browser ./browser
+RUN cargo build --release --locked --manifest-path browser/Cargo.toml
 
 FROM node:24-alpine AS builder
 WORKDIR /repo
@@ -21,11 +35,22 @@ COPY apify/src ./apify/src
 COPY apify/tsconfig.json ./apify/tsconfig.json
 RUN npm --prefix apify run build
 
-FROM node:24-alpine AS runtime
+# Browser-capable runtime (opt-in only): Debian trixie-slim (glibc) matching
+# the rust:1.96-slim builder: an Alpine/musl runtime cannot execute the
+# glibc-linked bridge (S5 CI finding), and bookworm's older glibc/libpng
+# names mismatch the builder. Build explicitly: --target runtime.
+FROM node:24-trixie-slim AS runtime
+# Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
+# (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libfontconfig1 libfreetype6 libpng16-16t64 libbrotli1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
 COPY --from=builder /repo/apify/dist ./dist
+COPY --from=rust-builder /build/browser/target/release/edgereader-browser /usr/local/bin/edgereader-browser
+COPY apify/browser/UPSTREAM-LICENSE ./licenses/oxibrowser-LICENSE
 COPY apify/.actor ./.actor
 RUN mkdir -p /app/storage && chown -R node:node /app
 USER node
@@ -37,11 +62,14 @@ USER node
 ENV NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4 \
     MALLOC_ARENA_MAX=2 \
+    EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
     APIFY_LOCAL_STORAGE_DIR=/app/storage
 CMD ["node", "dist/main.js"]
 
-# Static release target (DEFAULT, last stage): identical Actor bundle with
-# no browser binary or libraries, and no EDGEREADER_BROWSER_* env wiring.
+# Static-only runtime (DEFAULT, last stage): identical Actor bundle WITHOUT
+# the browser binary or its system libraries. The gate defaults off and the
+# binary path env is unset, so hybrid mode in this image can never launch a
+# browser (S5.2 isolation).
 FROM node:24-alpine AS runtime-static
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./

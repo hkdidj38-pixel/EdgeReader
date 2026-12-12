@@ -2,22 +2,11 @@
  * Responsibility: MCP Streamable HTTP integration tests — stateless transport through
  * full Hono middleware chain. Offline, no live network calls.
  */
-import { applyD1Migrations, env, SELF } from "cloudflare:test";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import m1 from "../../migrations/0001_initial.sql?raw";
-import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
-import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SELF } from "../helpers/node-harness";
 
 const ORIGIN = "https://93.184.216.34";
-const DB = (env as unknown as { DB: D1Database }).DB;
-
-function splitSql(sql: string): string[] {
-  return sql
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
 
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>MCP Test Page</title></head><body><article><h1>MCP Heading</h1><p>Body paragraph for MCP integration test.</p><a href="/next">Next</a></article></body></html>`;
 const NEXT = `<!doctype html><html><head><title>Next</title></head><body><article><h1>Next Heading</h1><p>Next body content.</p></article></body></html>`;
@@ -46,14 +35,6 @@ const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
     return new Response("private", { status: 200, headers: { "content-type": "text/html" } });
   }
   return new Response("not found", { status: 404 });
-});
-
-beforeAll(async () => {
-  await applyD1Migrations(DB, [
-    { name: "0001_initial", queries: splitSql(m1) },
-    { name: "0002_authorization_tokens", queries: splitSql(m2) },
-    { name: "0003_snapshot_content_html", queries: splitSql(m3) },
-  ]);
 });
 
 beforeEach(() => {
