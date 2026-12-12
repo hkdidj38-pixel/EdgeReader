@@ -19,8 +19,16 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            apify/package-lock.json
       - run: npm ci
+      # Root tests import apify/src/server.ts (scheduled-cleanup.test.ts ->
+      # startCleanupTimer), which imports the Apify-owned dependency
+      # @hono/node-server. Install both lockfiles before lint/typecheck/test,
+      # mirroring the Actor lane (run 48938351308 failed TS2307/TS7006 here
+      # when only the root lockfile was installed).
+      - run: npm ci --prefix apify
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
