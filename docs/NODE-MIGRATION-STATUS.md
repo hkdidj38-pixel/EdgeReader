@@ -57,6 +57,11 @@ Implemented so far: Node test harness using in-memory SQLite; removal of the old
 - `npm --prefix apify run typecheck`: pass.
 - `npm --prefix apify test` without a built bridge: **76 passed, 13
   skipped** (89 total; skips are the real-bridge security suite).
+- Rust bridge built locally (rustup Rust 1.96.0, system deps via apt;
+  `cargo build --release --locked`, 22m31s) and
+  `EDGEREADER_BROWSER_BINARY=apify/browser/target/release/edgereader-browser
+  npm --prefix apify test` re-run: **89 passed, 0 skipped** (8 files) —
+  the 13 real-bridge security tests pass against the actual binary.
 - `npm run test:node`, `npm run test:transport`, `npm run test:policy`:
   pass (`result: ok`).
 - `npm run build`, `node scripts/check-static-release.mjs`: pass.
@@ -66,9 +71,10 @@ Implemented so far: Node test harness using in-memory SQLite; removal of the old
 
 Remaining before release:
 
-- Build the Rust bridge and run the 13 browser-bridge security tests, or
-  record the exact blocker; do not claim the complete apify suite passed
-  while they skip.
 - Independently review the security-sensitive merge and test the actual hosted platform authentication, request routing and standby lifecycle. Do not remove application API-key authentication based on unverified platform assumptions.
-- Run the CI container lane (default static image, server-mode health/auth, hybrid-rejection in-container) or record why it could not run here.
+- Container lane not run in this environment: `docker` is not installed
+  (`docker: command not found`) and no daemon is available, so the CI
+  `actor-image` job (default static image, server-mode health/auth,
+  in-container hybrid rejection, memory benchmarks) remains the
+  container gate. Do not claim container checks passed locally.
 - Do not publish or enable pay-per-event charging until pricing and hosted behavior have been established. No billing has been implemented or validated.

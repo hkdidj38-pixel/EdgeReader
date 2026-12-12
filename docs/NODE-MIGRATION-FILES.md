@@ -124,7 +124,6 @@ A	apify/browser/vendor/oxibrowser-render/tests/render.rs
 M	apify/package-lock.json
 M	apify/package.json
 A	apify/src/browser-adapter.ts
-A	apify/src/durable-store.ts
 A	apify/src/hybrid-router.ts
 M	apify/src/main.ts
 M	apify/src/router.ts
@@ -133,7 +132,6 @@ A	apify/src/sqlite-store.ts
 A	apify/tests/browser-adapter.test.ts
 A	apify/tests/browser-security.test.ts
 M	apify/tests/core-portability.test.ts
-A	apify/tests/durable-store.test.ts
 A	apify/tests/hybrid-router.test.ts
 A	apify/tests/server.test.ts
 A	apify/tests/sqlite-store.test.ts
