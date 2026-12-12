@@ -1,5 +1,14 @@
 # S7 — Pure Apify consolidation: audit, migration matrix, and evidence
 
+> **Historical record (superseded).** This document describes the S7
+> consolidation state at the time it was written, including the then-retained
+> legacy Worker lane. The current supported target is the Node.js 24 +
+> Apify migration described in `docs/NODE-MIGRATION-STATUS.md` and
+> `BOUNDARIES.md` (local SQLite only, no Worker/D1 runtime, static HTML
+> only in the production Actor). Cloudflare/wrangler references below are
+> preserved as historical evidence and do not describe active source or
+> configuration.
+
 Status: **draft PR on `feature/pure-apify-consolidation`, based on the verified
 cumulative release-candidate stack. Not merged, not published, no hosted run,
 no billing, no Cloudflare resource changes.**

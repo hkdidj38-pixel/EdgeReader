@@ -60,6 +60,9 @@ jobs:
       - run: npm --prefix apify run typecheck
       - name: Static release configuration check
         run: node scripts/check-static-release.mjs
+      # Test-only: the Rust bridge is built so browser-bridge security
+      # tests run against the real binary. It is NOT in the production
+      # Actor bundle or default image (see scripts/check-static-release.mjs).
       - name: Install Rust 1.96 toolchain and build providers
         run: |
           sudo apt-get update
@@ -79,6 +82,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Explicit non-default target: exercises the retained experimental
+      # bridge inside an image. The platform/default build is the last
+      # stage (`runtime-static`, no browser binary) verified below.
       - name: Build Actor image (browser runtime, explicit target)
         run: docker build --target runtime -f apify/Dockerfile -t edgereader-static:test .
       - name: Default build is the static-only image (F8)

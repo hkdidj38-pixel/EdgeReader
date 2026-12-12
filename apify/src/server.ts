@@ -12,7 +12,6 @@ import type { Context } from "hono";
 import { createApp } from "../../src/app";
 import type { Env } from "../../src/config";
 import type { SnapshotStore } from "../../src/storage/store";
-import type { KvPort } from "./durable-store";
 import { createNodeBodyDecoder, createNodeHttpTransport } from "./node-http-transport";
 import { ACTOR_FETCH_LIMITS } from "./router";
 
@@ -94,26 +93,6 @@ export function startCleanupTimer(
 }
 
 /**
- * Resolve the explicitly configured persistent KV store (F2). The Apify
- * SDK's default store is scoped to the current run and does not persist
- * across replacement runs, so cross-run snapshot recovery REQUIRES a named
- * store (name or id) chosen by the operator. Throws when absent/invalid —
- * server mode must fail clearly rather than silently lose durability.
- */
-export const KV_STORE_ENV_VAR = "EDGE_READER_KV_STORE";
-
-export function resolveKvStoreIdentifier(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = env[KV_STORE_ENV_VAR]?.trim() ?? "";
-  if (raw === "" || raw.length > 128 || /\s/.test(raw) || [...raw].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
-    throw new Error(
-      `${KV_STORE_ENV_VAR} is required (named Apify Key-Value Store name or id); ` +
-        "the per-run default KV store does not persist across runs",
-    );
-  }
-  return raw;
-}
-
-/**
  * Resolve the local SQLite directory: explicit env wins, else the Apify
  * storage dir, else ".". Empty/whitespace values fall through rather than
  * producing a relative-path surprise; NUL bytes fail closed.
@@ -126,22 +105,6 @@ export function resolveStorageDir(env: NodeJS.ProcessEnv = process.env): string 
     return value;
   }
   return ".";
-}
-
-/** Adapt an SDK KeyValueStore (Actor.openKeyValueStore()) to the KvPort. setValue(key, null) deletes. */
-export function createApifyKvPort(store: {
-  getValue(key: string): Promise<unknown>;
-  setValue(key: string, value: unknown): Promise<void>;
-  keys(options: { prefix: string }): AsyncIterable<string>;
-}): KvPort {
-  return {
-    get: (key) => store.getValue(key),
-    keys: (prefix) => store.keys({ prefix }),
-    set: (key, value) => store.setValue(key, value),
-    delete: async (key) => {
-      await store.setValue(key, null);
-    },
-  };
 }
 
 export interface NodeEnvOptions {

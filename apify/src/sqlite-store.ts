@@ -14,8 +14,11 @@
  * apply in order inside a transaction.
  *
  * SCOPE: this file is bounded LOCAL transactional state only. It is not
- * shared-file synchronized between Actor runs/instances (unsafe); durable
- * snapshot content is mirrored to Apify KV by durable-store.ts.
+ * shared-file synchronized between Actor runs/instances (unsafe), and
+ * snapshots are not guaranteed to survive container replacement. There is
+ * no Key-Value-Store mirroring in the supported runtime: reopening the
+ * same local file in the same container preserves snapshots, while
+ * `openForServer` still invalidates outstanding POST tokens at startup.
  */
 
 import { DatabaseSync } from "node:sqlite";
@@ -145,9 +148,9 @@ export class SqliteSnapshotStore implements SnapshotStore {
   }
 
   /**
-   * Insert a fully-formed row (used for KV hydration). Throws on duplicate id
-   * and on any row failing strict validation — invalid rows never enter
-   * local storage (fail closed at the same boundary as KV hydration).
+   * Insert a fully-formed row. Throws on duplicate id and on any row
+   * failing strict validation — invalid rows never enter local storage
+   * (fail closed; this is the single validation boundary for inserts).
    */
   insertSnapshotRow(row: SnapshotRow): SnapshotRow {
     if (!isValidSnapshotRow(row, row.id)) {
@@ -195,7 +198,7 @@ export class SqliteSnapshotStore implements SnapshotStore {
     return row;
   }
 
-  /** Ids of expired snapshots (durable layer needs them to purge KV copies). */
+  /** Ids of expired snapshots (used by tests/diagnostics; purge is deleteExpired). */
   listExpiredSnapshotIds(nowIso: string): string[] {
     return this.db
       .prepare("SELECT id FROM snapshots WHERE expires_at <= ?")

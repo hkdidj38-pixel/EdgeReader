@@ -41,6 +41,28 @@ const staticStage = dockerfile.split(/FROM .* AS runtime-static/)[1]?.split(/\nF
 check("static stage does not copy browser binary", !/edgereader-browser/.test(staticStage));
 check("static stage does not install fontconfig", !/fontconfig/.test(staticStage));
 check("full runtime stage installs bridge binary", /COPY --from=rust-builder .*edgereader-browser/.test(dockerfile));
+// The default (last) stage is what the Apify platform builds: it must be
+// the static-only image. The browser `runtime` stage above it is an
+// explicit, non-default CI/test target only.
+const fromStages = [...dockerfile.matchAll(/^FROM .* AS (\S+)$/gm)].map((m) => m[1]);
+check("last Dockerfile stage is runtime-static (platform default)", fromStages[fromStages.length - 1] === "runtime-static");
+
+// Production entry path (main -> router/server) must not import the
+// retained experimental browser/hybrid or removed KV durable modules.
+// Those modules remain only as test-covered, non-production code.
+for (const rel of ["apify/src/main.ts", "apify/src/router.ts", "apify/src/server.ts"]) {
+  const src = readFileSync(root + rel, "utf8");
+  check(`${rel} does not import browser/hybrid/KV modules`, !/browser-adapter|hybrid-router|durable-store|EDGEREADER_BROWSER/.test(src));
+}
+// When a build exists, the shipped bundle must contain no browser gate
+// or KV-store code (the bridge is spawned only by test-covered adapter
+// code that esbuild never reaches from main.ts).
+if (existsSync(root + "apify/dist/main.js")) {
+  const bundle = readFileSync(root + "apify/dist/main.js", "utf8");
+  check("bundle has no browser gate env", !/EDGEREADER_BROWSER/.test(bundle));
+  check("bundle has no KV store code", !/openKeyValueStore|DurableSnapshotStore/.test(bundle));
+  check("bundle rejects non-static mode", /Unsupported execution mode/.test(bundle));
+}
 check("ACTOR.md exists", existsSync(root + "apify/ACTOR.md"));
 check("release contract doc exists", existsSync(root + "docs/release/STATIC-ACTOR.md"));
 

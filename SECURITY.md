@@ -10,7 +10,7 @@ The server checks the application's API keys, and snapshots are bound to an owne
 
 Static HTML can contain prompt injection. EdgeReader strips unsafe markup and labels page content as untrusted, but cannot remove every malicious instruction. Consumers must treat all page data and metadata as untrusted. Robots rules are not access authorization or legal permission.
 
-No browser execution is supported by the Actor entrypoint. The checked-in experimental bridge and its security tests are not part of the default static runtime; they must not be treated as approved for arbitrary destinations.
+No browser execution is supported by the Actor entrypoint. The checked-in experimental bridge and its security tests are not part of the default static runtime (not imported by the production entrypoint, absent from the production bundle and default Docker image) and must not be treated as approved for arbitrary destinations. Snapshots have no Key-Value-Store mirroring in the supported runtime; local SQLite is the only store, with the single-instance limits above.
 
 ## Threats and controls
 

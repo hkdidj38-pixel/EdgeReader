@@ -2,14 +2,20 @@
  * Node.js Server Actor acceptance over REAL HTTP (ephemeral port): readiness
  * probe, /health, /openapi.json, auth + tenant isolation, REST open->extract
  * lifecycle through the scripted fixture transport (1 MiB Actor profile),
- * snapshot durability across a simulated restart (new SQLite, same KV), and
- * MCP tools/list + edge_open over the same app. POST forms stay disabled.
+ * and MCP tools/list + edge_open over the same app. POST forms stay
+ * disabled. Storage is the production wiring only: a local SQLite file
+ * opened via `openForServer` (POST tokens invalidated at startup, exactly
+ * one active instance assumption). Reopening the same file simulates an
+ * in-process restart; it does NOT imply survival across container
+ * replacement.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
 import { isolateRateLimiter } from "../../src/security/rate-limit";
 import { sha256Hex } from "../../src/security/authorization";
-import { DurableSnapshotStore } from "../src/durable-store";
 import { createNodeBodyDecoder } from "../src/node-http-transport";
 import {
   buildNodeEnv,
@@ -19,14 +25,13 @@ import {
   MAX_CLEANUP_INTERVAL_MS,
   MIN_CLEANUP_INTERVAL_MS,
   resolveExecutionMode,
-  resolveKvStoreIdentifier,
   resolveStorageDir,
   startCleanupTimer,
   startEdgeReaderServer,
   type StartedServer,
 } from "../src/server";
 import { SqliteSnapshotStore } from "../src/sqlite-store";
-import { MapKvPort as MapKv, webResponseToTransport } from "./test-helpers";
+import { webResponseToTransport } from "./test-helpers";
 
 const ARTICLE =
   '<html lang="en"><head><title>Server Article</title></head><body><main><h1>Server Article</h1><p>Deterministic server paragraph with enough text to read well.</p><a href="/next">Next</a></main></body></html>';
@@ -47,16 +52,17 @@ const OTHER_KEY = "server-other-key";
 let hashedKeys = "";
 let hashedOther = "";
 
-const kv = new MapKv();
 let server: StartedServer;
 let base = "";
 let sqlite: SqliteSnapshotStore;
+let storeDir = "";
+let storePath = "";
 
-async function startWithFreshSqlite(): Promise<void> {
-  sqlite = SqliteSnapshotStore.open(":memory:");
-  const store = new DurableSnapshotStore(sqlite, kv);
+async function startServer(): Promise<void> {
+  // Production wiring: local SQLite file, tokens invalidated at startup.
+  sqlite = SqliteSnapshotStore.openForServer(storePath);
   const env = buildNodeEnv({
-    store,
+    store: sqlite,
     processEnv: {
       SERVER_SECRET: "test-server-secret",
       API_KEYS_HASHED: `${hashedKeys},${hashedOther}`,
@@ -71,12 +77,15 @@ async function startWithFreshSqlite(): Promise<void> {
 beforeAll(async () => {
   hashedKeys = await sha256Hex(API_KEY);
   hashedOther = await sha256Hex(OTHER_KEY);
-  await startWithFreshSqlite();
+  storeDir = mkdtempSync(join(tmpdir(), "edgereader-server-"));
+  storePath = join(storeDir, "edgereader.sqlite");
+  await startServer();
 });
 
 afterAll(async () => {
   await server.close();
   sqlite.close();
+  rmSync(storeDir, { recursive: true, force: true });
 });
 
 const auth = { "X-Api-Key": API_KEY, "content-type": "application/json" };
@@ -94,17 +103,6 @@ describe("server env resolvers (F2/F11)", () => {
       DEFAULT_CLEANUP_INTERVAL_MS,
     );
     expect(cleanupIntervalFromEnv({ EDGE_READER_CLEANUP_INTERVAL_MS: "60000" })).toBe(60_000);
-  });
-
-  it("KV store identifier is required and must be a single token", () => {
-    expect(() => resolveKvStoreIdentifier({})).toThrow(/EDGE_READER_KV_STORE/);
-    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "  " })).toThrow(/EDGE_READER_KV_STORE/);
-    expect(() => resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: "two words" })).toThrow(
-      /EDGE_READER_KV_STORE/,
-    );
-    expect(resolveKvStoreIdentifier({ EDGE_READER_KV_STORE: " edgereader-snapshots " })).toBe(
-      "edgereader-snapshots",
-    );
   });
 
   it("storage dir precedence and empty fallthrough", () => {
@@ -231,12 +229,16 @@ describe("Node server runtime", () => {
     expect(cross.status).toBe(404);
     expect(((await cross.json()) as { error: { code: string } }).error.code).toBe("SNAPSHOT_NOT_FOUND");
 
-    // Durability: restart with a brand-new SQLite file; KV must hydrate.
+    // In-process restart over the SAME local SQLite file (production
+    // openForServer wiring): the snapshot remains readable because the
+    // file persists in this container; POST tokens are invalidated at
+    // startup (covered in sqlite-store.test.ts). This does not imply
+    // survival across container replacement.
     const snapshotId = opened.snapshot.id;
     const token = opened.snapshot_token;
     await server.close();
     sqlite.close();
-    await startWithFreshSqlite();
+    await startServer();
     const afterRestart = await fetch(`${base}/v1/extract`, {
       method: "POST",
       headers: auth,
@@ -246,9 +248,10 @@ describe("Node server runtime", () => {
   });
 
   it("cleanup timer sweeps expired snapshots", async () => {
-    const store = new DurableSnapshotStore(SqliteSnapshotStore.open(":memory:"), new MapKv());
-    const stop = startCleanupTimer(store, 60_000);
+    const store = SqliteSnapshotStore.open(":memory:");
+    const stop = startCleanupTimer({ deleteExpired: () => store.deleteExpired() }, 60_000);
     await stop();
+    store.close();
   });
 
   // F1: on Node, caller-supplied cf-connecting-ip must not mint a fresh
