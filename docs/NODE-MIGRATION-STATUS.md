@@ -60,17 +60,22 @@ Implemented so far: Node test harness using in-memory SQLite; removal of the old
 - `npm ci`, `npm --prefix apify ci`: pass.
 - `npm run lint`, `npm run typecheck`, `npm run typecheck:node`,
   `npm run typecheck:transport`: pass.
-- `npm test`: **301 passed** (30 files).
+- `npm test`: **328 passed** (30 files).
 - `npm run test:security`: **89 passed** (8 files) — subset of the root
   total above; do not add them together.
 - `npm --prefix apify run typecheck`: pass.
-- `npm --prefix apify test` without a built bridge: **76 passed, 13
-  skipped** (89 total; skips are the real-bridge security suite).
+- `npm --prefix apify test` without a built bridge: 79 passed, 13 skipped
+  (92 total; skips are the real-bridge security suite).
 - Rust bridge built locally (rustup Rust 1.96.0, system deps via apt;
-  `cargo build --release --locked`, 22m31s) and
+  `cargo build --release --locked`) and
   `EDGEREADER_BROWSER_BINARY=apify/browser/target/release/edgereader-browser
-  npm --prefix apify test` re-run: **89 passed, 0 skipped** (8 files) —
+  npm --prefix apify test` re-run: **92 passed, 0 skipped** (8 files) —
   the 13 real-bridge security tests pass against the actual binary.
+  `cargo test --locked`: **11 passed** (incl. shared IP-vector matrix).
+- GitHub Actions at `aa5d863`: all workflows pass (Verify ×2 events,
+  CodeQL) — see PR #27. Licensing migrated to Elastic-2.0 on this branch
+  (`docs/release/LICENSING.md`); owner contributor-rights attestation
+  remains a pre-merge gate.
 - `npm run test:node`, `npm run test:transport`, `npm run test:policy`:
   pass (`result: ok`).
 - `npm run build`, `node scripts/check-static-release.mjs`: pass.
