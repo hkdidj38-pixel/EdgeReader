@@ -1,6 +1,6 @@
 /**
  * Responsibility: Phase 0 smoke test — GET /health returns { status: "ok", version }.
- * Runs offline against the local workerd instance via SELF; no network access.
+ * Runs offline against the Node application harness; no network access.
  */
 
 import { describe, expect, it } from "vitest";

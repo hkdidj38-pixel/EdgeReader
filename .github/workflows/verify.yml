@@ -1,6 +1,6 @@
 name: Verify
 
-# Independent verification lanes: Worker, document core, Node transport/policy,
+# Independent verification lanes: Node API, document core, Node transport/policy,
 # static Apify Actor. No deployment, publication, or remote migrations anywhere.
 on:
   push:
@@ -111,21 +111,22 @@ jobs:
           out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-static:test)"
           echo "$out"
           grep -q 'POLICY_DENIED' <<<"$out"
-      - name: Hybrid-mode container run under 512 MiB (static denial, no browser attempt)
+      - name: Static Actor rejects hybrid input
         run: |
           set -euo pipefail
           mkdir -p ci-out2
           chmod 777 ci-out2
           printf '%s' '{"urls":["http://127.0.0.1:9/x"],"mode":"hybrid"}' > ci-INPUT2.json
-          docker run --rm --memory=512m \
+          if docker run --rm --memory=256m \
             -e EDGEREADER_BROWSER_ENABLED=1 \
             -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
             -v "$PWD/ci-INPUT2.json:/app/INPUT.json:ro" \
             -v "$PWD/ci-out2:/app/storage" \
-            edgereader-static:test
-          grep -q '"code": "INVALID_INPUT"' ci-out2/datasets/default/000000001.json
-          grep -q '"fallbackAttempted": false' ci-out2/datasets/default/000000001.json
-          echo "512m hybrid-denial dataset:" && cat ci-out2/datasets/default/000000001.json
+            edgereader-static:test > ci-hybrid.log 2>&1; then
+            echo "Hybrid input unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'Unsupported execution mode' ci-hybrid.log
+          test ! -e ci-out2/datasets/default/000000001.json
       - name: Static-only image excludes browser binary and runs static Actor
         run: |
           set -euo pipefail
@@ -147,7 +148,6 @@ jobs:
           docker run -d --name er-server-ci --memory=256m \
             -p 127.0.0.1:4321:4321 \
             -e EDGE_READER_MODE=server \
-            -e EDGE_READER_KV_STORE=ci-ephemeral-store \
             -e ACTOR_WEB_SERVER_PORT=4321 \
             -e SERVER_SECRET=ci-ephemeral-secret \
             -e API_KEYS_HASHED="$HASH" \

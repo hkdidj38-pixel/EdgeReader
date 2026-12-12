@@ -68,7 +68,7 @@ function loggingMiddleware() {
 
 export interface CreateAppOptions {
   trackTask?: <T>(task: Promise<T>) => Promise<T>;
-  /** Trusted client-IP source for rate limiting (Node.js socket address). Default: cf-connecting-ip header. */
+  /** Trusted client-IP source for rate limiting (Node.js socket address). Default: shared unknown bucket. */
   clientIpResolver?: ClientIpResolver;
 }
 

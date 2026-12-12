@@ -35,7 +35,7 @@ export interface DocumentOutputs {
 export interface ProcessDocumentOptions {
   /**
    * Set false to skip serializing the sanitized content HTML (output field is
-   * "" then). Default true preserves the Worker snapshot contract exactly.
+   * "" then). Default true preserves the snapshot contract.
    * The Apify Actor does not consume content HTML and passes false.
    */
   includeContentHtml?: boolean;

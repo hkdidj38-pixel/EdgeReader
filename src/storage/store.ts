@@ -60,7 +60,7 @@ export interface SnapshotStore {
   consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean>;
 }
 
-/* Shared SQL (single source for the D1 and node:sqlite implementations). */
+/* Shared SQL for SQLite snapshot and authorization storage. */
 export const SNAPSHOT_COLUMNS =
   "id, owner_hash, source_url, fetched_at, expires_at, markdown, metadata_json, actions_json, limitations_json, truncated, content_html";
 export const INSERT_SNAPSHOT_SQL = `INSERT INTO snapshots

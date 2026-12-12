@@ -1,7 +1,7 @@
 /**
  * Responsibility: Durable Apify persistence layer over the local SQLite store.
  *
- * GUARANTEES / NON-GUARANTEES (explicit — D1 semantics are NOT fully portable):
+ * GUARANTEES / NON-GUARANTEES (explicit — the former shared database semantics are NOT fully portable):
  * - DURABILITY MODEL (F2): cross-run recovery works ONLY when the KvPort is
  *   backed by an explicitly configured NAMED Key-Value Store (see
  *   EDGE_READER_KV_STORE in main.ts/server.ts). The Apify SDK's default store
@@ -52,7 +52,7 @@
  *   outstanding POST token is unknown and POST fails closed
  *   (AUTHORIZATION_INVALID) instead of risking replay across instances
  *   without a cross-instance compare-and-swap primitive. This is weaker
- *   availability than D1 (tokens do not survive restart) but never weaker
+ *   availability than a shared database (tokens do not survive restart) but never weaker
  *   safety: single-use within the owning process remains atomic.
  * - Extraction RESULTS for batch runs go to the Apify Dataset (router/main);
  *   this store persists only server-mode snapshots.

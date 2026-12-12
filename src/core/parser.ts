@@ -22,7 +22,7 @@ export const MAX_ELEMENTS = 20_000;
 /**
  * Bound on element nesting depth. Legitimate documents nest far shallower;
  * past a few hundred levels the recursive markdown/readability/serialization
- * consumers approach stack limits (workerd stacks are smaller than Node's),
+ * consumers approach stack limits,
  * so over-deep input is a resource-limit failure, never a crash.
  */
 export const MAX_DEPTH = 256;

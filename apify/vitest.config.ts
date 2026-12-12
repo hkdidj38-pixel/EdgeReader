@@ -1,8 +1,6 @@
 import { defineConfig } from "vitest/config";
 
-// Actor tests run in plain Node (localhost fixtures + real local SDK storage),
-// never in the root workerd pool. This local config shadows the repo-root
-// root vitest config when running from this package directory.
+// Actor tests run in Node using localhost fixtures and local SDK storage.
 export default defineConfig({
   test: {
     environment: "node",

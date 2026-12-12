@@ -3,9 +3,8 @@
  * auth so buckets key on the authenticated principalHash + client IP) plus the anonymous
  * throttle applied on the auth-failure path. 429 responses carry Retry-After /
  * X-RateLimit-Remaining / X-RateLimit-Reset and never disclose limit values in the body.
- * IP identity comes only from a trusted source: the edge-set cf-connecting-ip header
- * (Worker default) or a runtime-injected resolver (Node.js socket remote address).
- * Client-spoofable x-forwarded-for is never trusted on either runtime.
+ * IP identity comes from a runtime-injected socket resolver, or a shared
+ * unknown bucket when no trusted resolver is available. Client headers are never trusted.
  */
 
 import type { Context, MiddlewareHandler } from "hono";
@@ -15,10 +14,10 @@ import type { RateLimiter } from "../security/rate-limit";
 /** Runtime-injected client-IP resolver (Node.js: socket remote address via @hono/node-server conninfo). */
 export type ClientIpResolver = (c: Context) => string;
 
-/** Client IP from the edge-set header only; "unknown" when absent (e.g. local dev). A resolver, when injected, wins. */
+/** Never trust caller-supplied IP headers when a socket resolver is unavailable. */
 export function clientIp(c: Context, resolver?: ClientIpResolver): string {
   if (resolver) return resolver(c);
-  return c.req.header("cf-connecting-ip") ?? "unknown";
+  return "unknown";
 }
 
 /**

@@ -6,7 +6,7 @@ Implemented so far: Node test harness using in-memory SQLite; removal of the old
 
 Remaining before release:
 
-- Resolve outdated provider references and historical documentation; the repository-wide reference check currently fails.
+- Active runtime source and configuration references were cleaned. The repository-wide reference check still finds historical instructions and audit records, retained vendored browser code, and installed or generated files. The older AGENT.md remains an outdated specification and must be reconciled before release.
 - Independently review the security-sensitive merge and test the actual hosted platform authentication, request routing and standby lifecycle. Do not remove application API-key authentication based on unverified platform assumptions.
 - Existing browser-security tests require a Rust bridge that is unavailable in this environment. These tests were not deleted; they skip without that binary. The Actor entrypoint accepts only static mode. Complete their verification or formally resolve their scope without dropping security coverage.
 - Reconcile legacy browser/KV helper code and documentation with the static-only target and verify all CI/container checks. The old browser integration was inherited with the security branch and is not activated by the Actor entrypoint.

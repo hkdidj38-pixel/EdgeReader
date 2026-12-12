@@ -1,24 +1,9 @@
 /**
- * Responsibility: Apify Server Actor (standby) HTTP runtime. Serves the one
- * shared Hono app (REST + MCP) over Node.js 24 via @hono/node-server on the
- * Apify-assigned container port, with the pinned Node transport, the 1 MiB
- * Actor fetch profile, SQLite + NAMED-KV durable snapshots (operator sets
- * EDGE_READER_KV_STORE; the per-run default KV store does not persist across
- * runs and is never used here), an hourly expired-snapshot sweeper (the
- * supported replacement for the Worker cron), the platform readiness-probe
- * short-circuit (GET / only), and bounded graceful shutdown.
- *
- * AUTH ON HOSTED APIPY: the platform authenticates the caller's Apify token
- * (Authorization: Bearer, removed before forwarding) and sets
- * X-Apify-User-ID. EdgeReader's own API-key auth is unchanged and applies on
- * top; send the EdgeReader key as X-Api-Key (or as Authorization with the
- * Apify token in X-Apify-Authorization). POST form execution stays disabled
- * unless the operator sets POST_FORMS=authorized_only.
- *
- * RATE LIMITING NOTE: buckets are per-process (per Server Actor run), as they
- * were per Worker isolate. Apify additionally rate-limits per user account at
- * the platform edge; neither is a globally distributed per-key limiter and
- * this runtime does not claim one.
+ * Node.js HTTP server for the Apify standby interface. It exposes the shared
+ * REST and MCP app with the pinned Node transport and a bounded cleanup timer.
+ * Hosted platform authentication and routing must be validated independently;
+ * application API-key authentication remains enforced. Rate limits and
+ * SQLite state are process-local, and proxy addresses may share an IP bucket.
  */
 
 import { createServer, type Server } from "node:http";
@@ -69,7 +54,7 @@ export function cleanupIntervalFromEnv(env: NodeJS.ProcessEnv = process.env): nu
 }
 
 /**
- * Hourly sweeper replacement for the Worker cron trigger. Returns an async
+ * Hourly snapshot cleanup. Returns an async
  * stop function: it clears the interval and resolves once any in-flight
  * sweep has settled, so shutdown can close SQLite deterministically instead
  * of racing a pending cleanup.

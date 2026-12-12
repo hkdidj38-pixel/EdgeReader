@@ -143,6 +143,18 @@ describe("EDR-001: authentication runs before per-owner rate limiting", () => {
     expect(throttled).toBe(1);
   });
 
+  it("rotating untrusted client-IP headers cannot bypass the anonymous policy", async () => {
+    const app = await appWithKeys();
+    let throttled = 0;
+    for (let i = 0; i < 121; i++) {
+      const res = await app.request("/v1/capabilities", {
+        headers: { "cf-connecting-ip": `203.0.113.${i + 1}` },
+      });
+      if (res.status === 429) throttled++;
+    }
+    expect(throttled).toBe(1);
+  });
+
   it("client-supplied identity headers cannot override the authenticated owner", async () => {
     const app = await appWithKeys();
     const res = await app.request("/v1/open", {

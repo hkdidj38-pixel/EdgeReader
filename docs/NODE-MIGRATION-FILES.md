@@ -1,13 +1,16 @@
 # Files changed from main
 
-Status codes: A = added, M = modified, D = deleted. This report is itself added.
+Status codes: A = added, M = modified, D = deleted.
 
 ```text
 D	.dev.vars.example
 A	.env.example
 M	.github/workflows/verify.yml
+M	.npmrc
+M	.sonarcloud.properties
 A	BOUNDARIES.md
 M	README.md
+M	SECURITY.md
 M	apify/.actor/CHANGELOG.md
 M	apify/.actor/actor.json
 M	apify/.actor/input_schema.json
@@ -138,6 +141,7 @@ A	apify/tests/test-helpers.ts
 M	apify/tsconfig.json
 M	apify/vitest.config.ts
 A	docs/ARCHITECTURE.md
+A	docs/NODE-MIGRATION-FILES.md
 A	docs/NODE-MIGRATION-STATUS.md
 M	docs/engineering/EVIDENCE.md
 A	docs/pure-apify-consolidation.md
@@ -148,9 +152,12 @@ D	migrations/0002_authorization_tokens.sql
 D	migrations/0003_snapshot_content_html.sql
 M	package-lock.json
 M	package.json
+M	public/index.html
 A	scripts/browser-benchmark.mjs
 M	scripts/check-static-release.mjs
+M	scripts/node-document-check.mjs
 D	scripts/quickstart.mjs
+M	sonar-project.properties
 M	src/app.ts
 M	src/config.ts
 M	src/core/body-codec.ts
@@ -168,6 +175,9 @@ M	src/routes/authorize.ts
 M	src/routes/capabilities.ts
 M	src/routes/extract.ts
 A	src/routes/openapi.ts
+M	src/security/authorization.ts
+M	src/security/rate-limit.ts
+M	src/security/robots.ts
 M	src/storage/snapshot-access.ts
 D	src/storage/snapshots.ts
 A	src/storage/store.ts
@@ -186,7 +196,7 @@ M	tests/unit/robots.test.ts
 M	tests/unit/url-policy.test.ts
 M	tsconfig.json
 M	vitest.config.ts
+M	vitest.coverage.config.ts
 D	worker-configuration.d.ts
 D	wrangler.toml
-A	docs/NODE-MIGRATION-FILES.md
 ```

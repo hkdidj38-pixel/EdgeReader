@@ -21,6 +21,8 @@ flowchart TD
 
 Use Node.js 24. Install dependencies in both packages with `npm ci` and `npm --prefix apify ci`. Run `npm run lint`, `npm run typecheck`, `npm test`, `npm run test:security`, `npm --prefix apify run typecheck`, `npm --prefix apify test`, and `npm run build`.
 
-Server mode uses the environment variables in `.env.example`; `API_KEYS_HASHED` and `SERVER_SECRET` must be provided as secrets. The value for `API_KEYS_HASHED` is a comma-separated list of SHA-256 hashes of client keys. Do not commit raw keys or secrets.
+Server mode uses the environment variables in `.env.example`; set them in the environment or secret manager because the file is not loaded automatically. `API_KEYS_HASHED` is a comma-separated list of SHA-256 hashes of client keys; `SERVER_SECRET` signs snapshots and authorization tokens. Do not commit raw keys or secrets. For local server mode, set `EDGE_READER_MODE=server`, then run `npm --prefix apify start` after building. Apify standby selects server mode from the platform configuration; a normal Actor run uses batch mode. Hosted standby routing remains unverified.
+
+Server snapshots and POST tokens use local SQLite. Run exactly one active server instance: state and rate limits are not shared. Tokens from the previous process are invalidated at startup; snapshots may be lost if the container is replaced. POST is disabled by default. See [BOUNDARIES.md](BOUNDARIES.md) before enabling it.
 
 See [BOUNDARIES.md](BOUNDARIES.md) for SQLite's single-instance and restart limitations, authentication, network and prompt-injection risks. The Store release and hosted behavior are not yet validated; no pay-per-event charging is implemented.

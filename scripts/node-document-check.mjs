@@ -25,7 +25,6 @@ const { ApiError } = await import(new URL("../src/core/errors.ts", import.meta.u
 const URL0 = "https://example.com/article";
 const TS = "2026-12-11T00:00:00.000Z";
 assert.equal(MAX_CONTENT_HTML_BYTES, 500 * 1024);
-assert.equal(typeof D1Database, "undefined"); // no Worker globals in this runtime
 
 // Valid document: exact golden captured from the pre-extraction pipeline.
 const valid = processDocument(

@@ -58,7 +58,7 @@ export function capabilitiesRoute(env: Env) {
           "redirect_destination_robots_enforcement",
         ],
         residual_risk:
-          "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone",
+          "SSRF protections are defense in depth; transport configuration and destination behavior remain security-critical",
       },
       trust: {
         page_content: "untrusted",

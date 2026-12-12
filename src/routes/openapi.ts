@@ -2,7 +2,7 @@
  * Responsibility: GET /openapi.json — static OpenAPI 3 description of the
  * implemented REST surface. Hand-maintained to match src/schemas/* exactly;
  * no runtime generation and no untrusted content. Describes the same routes
- * on Worker and Node.js runtimes (auth: EdgeReader API key, sent as
+ * on the Node.js runtime (auth: EdgeReader API key, sent as
  * X-Api-Key or Authorization: Bearer; on hosted Apify Server Actors the
  * platform consumes Authorization for the Apify token, so X-Api-Key is the
  * recommended EdgeReader credential header there).

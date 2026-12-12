@@ -34,7 +34,7 @@ export interface PipelineDeps {
 
 /**
  * Fetch options for a page/action request from deployment env: pinned
- * transport + decoder + fetch profile (Node.js) or Worker defaults, plus the
+ * transport + decoder + fetch profile (Node.js), plus the
  * shared destination policy. Single canonical builder for REST act and MCP
  * edge_act so both surfaces fetch identically.
  */
@@ -60,7 +60,7 @@ export function pageFetchOptionsFromEnv(
   };
 }
 
-/** Transport/limit wiring from deployment env (Node.js runtime injects pinned transport + 1 MiB profile; Worker leaves these unset). */
+/** Transport/limit wiring from deployment env (Node.js runtime injects pinned transport + 1 MiB profile). */
 export function transportDepsFromEnv(env: Env): PipelineDeps {
   const deps: PipelineDeps = {};
   if (env.transportFn) deps.transportFn = env.transportFn;

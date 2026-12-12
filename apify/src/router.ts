@@ -5,7 +5,7 @@
  * shared destination policy incl. robots (security/destination-policy) ->
  * bounded static retrieval over the pinned Node transport (core/fetcher +
  * body-codec) -> document processing (core/document). No external REST service call,
- * no D1, no snapshot tokens, no browser, no billing. Test-only dependency
+ * no snapshot tokens, no browser, no billing. Test-only dependency
  * injection (transport/limits/clock) exists on RouterDeps; it is never exposed
  * through Actor input, and user input cannot override security limits.
  */
@@ -34,11 +34,11 @@ export const MAX_ACTOR_URL_LENGTH = 8192;
 
 /**
  * Server-defined Actor resource profile (S4.1, owner-decision-gated): encoded
- * and decoded caps of 1 MiB — half the Worker limits — chosen from measured
+ * and decoded caps of 1 MiB — chosen from measured
  * fresh-process memory (see scripts/memory-benchmark.mjs): with the S4.1
  * optimizations retained, a 1 MiB envelope fits the 256 MiB target under the
  * runtime allocator settings in apify/Dockerfile, while near-2 MiB documents
- * do not. Worker limits (2 MiB / 3 MiB) are unchanged; this profile applies
+ * do not. This profile applies
  * only when the caller does not inject test limits, and Actor input cannot
  * override it (validateActorInput rejects limit fields). Documents over the
  * profile return structured RESOURCE_LIMIT_EXCEEDED outcomes.

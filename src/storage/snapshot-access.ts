@@ -3,8 +3,7 @@
  * owner-checked snapshot rows (id + signed token), single canonical POST
  * authorization mint+persist, and single canonical atomic POST token consume
  * (HMAC verify -> hash -> one conditional store UPDATE over all bindings).
- * Runtime-neutral: operates on the SnapshotStore port (D1 on Workers,
- * node:sqlite/Apify KV on Node.js). Callers map null rows to
+ * Operates on the SnapshotStore port used by the Node.js runtime. Callers map null rows to
  * SNAPSHOT_NOT_FOUND and let AUTHORIZATION_INVALID propagate.
  */
 
