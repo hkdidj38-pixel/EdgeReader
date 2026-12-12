@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: The one canonical destination policy for normal-page retrieval.
  * Evaluates robots permission for an already-canonicalized destination (origin +
  * pathname + query, preserving existing query-path semantics) via the existing

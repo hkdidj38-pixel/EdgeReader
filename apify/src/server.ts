@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Node.js HTTP server for the Apify standby interface. It exposes the shared
  * REST and MCP app with the pinned Node transport and a bounded cleanup timer.
  * Hosted platform authentication and routing must be validated independently;

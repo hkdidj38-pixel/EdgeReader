@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: GET /v1/capabilities — accurate machine-readable capability + limits +
  * SSRF residual-risk contract (AGENT.md §10). Advertises only implemented behaviour.
  */

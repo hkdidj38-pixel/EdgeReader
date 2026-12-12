@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
 // Native Node 24 check for the runtime-independent document core.
 // Imports src/core/document.ts directly (no Worker globals, D1, env config,
 // or bundler): Node's type stripping runs the .ts sources, and a resolve hook

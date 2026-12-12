@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Hono app construction + middleware only (request-id → size-limit →
  * logging → auth (with anonymous throttle) → rate-limit → routes). No business logic.
  * Auth guards every /v1/* route; /health stays public. Rate limiting runs AFTER auth and

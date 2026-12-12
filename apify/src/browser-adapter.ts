@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Spawn-boundary adapter to the one-shot Rust browser bridge
  * (apify/browser). Server-controlled gate only: the binary path and allowed
  * hosts come from server environment (EDGEREADER_BROWSER_*), never Actor

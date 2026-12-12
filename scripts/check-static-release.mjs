@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
 // Static release configuration check (S6-A): validates the Apify Actor
 // packaging contract for the static release candidate. Pure file checks —
 // no network, no credentials. Exit 1 with a message per failed assertion.

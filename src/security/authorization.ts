@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Mint and verify single-use POST authorization tokens bound to
  * snapshot / action / origin / method / fields / principal / expiry. HMAC-SHA256 via
  * Web Crypto. Raw tokens are never logged; only their SHA-256 hash

@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Select exactly one decompression pass for an already-counted,
  * encoded-entity byte stream. Runtime-neutral: the default decoder uses the
  * web DecompressionStream; a Node.js caller injects its

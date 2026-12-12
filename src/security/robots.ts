@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: RFC 9309 robots.txt parsing, group selection, path matching, and a
  * per-origin cache. Robots are fetched through core/fetcher in "robots" mode so no
  * recursive robots check occurs and no second fetch path exists.

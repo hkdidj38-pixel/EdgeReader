@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Apify SDK lifecycle for the EdgeReader Actor with two
  * execution interfaces in ONE codebase (verified against apify SDK v4 and
  * the current Server Actors docs):

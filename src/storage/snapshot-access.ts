@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Snapshot/action access resolution shared by REST and MCP —
  * owner-checked snapshot rows (id + signed token), single canonical POST
  * authorization mint+persist, and single canonical atomic POST token consume

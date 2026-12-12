@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
 // S4.1 memory benchmark (diagnostic only; not part of any production build).
 //
 // Parent mode spawns one fresh Node process per cell and aggregates:

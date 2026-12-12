@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Orchestrate the static read pipeline shared by /v1/open and /v1/act:
  * URL validation → SSRF → robots → bounded fetch → single parse → metadata → readability →
  * markdown → action map → snapshot persistence → signed reference. No fetch outside

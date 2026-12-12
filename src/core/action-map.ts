@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Generate snapshot-scoped action references (act_*) for ordinary links
  * and forms. Unsafe schemes (javascript:, data:, etc.) and unsupported form encodings are
  * rejected. Every action is bound to its source snapshot; agent-supplied URLs are never

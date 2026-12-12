@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "EdgeReader static-only Apify Actor (unmetered). Shared document core + native Node transport + destination policy. No browser, no billing.",
+  "license": "Elastic-2.0",
   "engines": {
     "node": ">=24"
   },

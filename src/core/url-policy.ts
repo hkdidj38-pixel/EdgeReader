@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: WHATWG URL parsing, canonicalization, host and IP classification. Pure, no IO.
  */
 

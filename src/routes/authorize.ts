@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: POST /v1/authorize — mint a single-use, HMAC-bound POST authorization.
  * Registered only when POST_FORMS=authorized_only; otherwise the route is not mounted.
  */

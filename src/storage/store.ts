@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Snapshot and authorization-token storage interface.
  * Reads are owner-scoped and expiry-checked; token consumption must atomically
  * enforce every binding and reject replay.

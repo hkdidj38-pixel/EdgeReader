@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Static HTML reader for Node.js and Apify, with signed snapshots.",
+  "license": "Elastic-2.0",
   "scripts": {
     "lint": "biome check src tests vitest.config.ts",
     "format": "biome check --write src tests vitest.config.ts",

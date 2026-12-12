@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Runtime-independent document processing — the single canonical
  * HTML -> outputs pass (parse -> metadata -> action map -> readability ->
  * markdown -> sanitized content HTML). No provider globals or database

@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: GET /health — liveness probe returning { status, version } only.
  * No auth, no upstream calls, no page content.
  */

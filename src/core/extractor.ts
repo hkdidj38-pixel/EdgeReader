@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Bounded CSS-selector extraction over a stored snapshot's sanitized
  * content DOM. Invalid selectors are reported per-selector rather than throwing; result
  * count and output size are bounded.

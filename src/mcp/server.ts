@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: MCP (Model Context Protocol) adapter exposing Edge Reader capabilities
  * as MCP tools. Thin adapter — same auth, same schemas, same logic as REST.
  * Uses SDK v2 with WebStandardStreamableHTTPServerTransport.

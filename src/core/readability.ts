@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Owned, deterministic heuristic to select the main readable content
  * from a parsed DOM. No third-party readability dependency. Clones before stripping
  * by default so the caller's DOM (used for metadata/action-map) is not mutated;

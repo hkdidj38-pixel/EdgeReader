@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
  * Responsibility: Extract and validate page metadata from a parsed DOM (title, meta,
  * Open Graph, canonical, author, publication time, language, declared encoding).
  * JSON-LD is treated as untrusted structured data and parsed defensively; scripts are

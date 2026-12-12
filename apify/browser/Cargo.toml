@@ -3,7 +3,10 @@ name = "edgereader-browser"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-license = "MIT"
+# Project-owned bridge crate: Elastic-2.0 (see /LICENSE). The vendored
+# oxibrowser-core/oxibrowser-render crates under vendor/ remain MIT
+# (project-oxi contributors; see ../UPSTREAM-LICENSE) and are untouched.
+license = "Elastic-2.0"
 description = "Bounded one-shot OxiBrowser bridge for the EdgeReader static Actor (fixture-gated; see ../src/browser-adapter.ts)"
 
 [[bin]]
