@@ -124,8 +124,11 @@ export function createApp(env: Env, options: CreateAppOptions = {}): Hono {
     app.post("/v1/authorize", authorizeRoute(env));
   }
 
-  // MCP endpoint — auth guards /mcp* routes as well.
+  // MCP endpoint — auth guards /mcp* routes as well, followed by the same
+  // authenticated per-key/per-IP rate limiting and concurrency cap as REST
+  // (previously MCP bypassed rateLimitMiddleware entirely).
   app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
+  app.use("/mcp*", rateLimitMiddleware(limiter, ipResolver));
 
   const mcpHandler = createMCPHandler(env, options.trackTask);
   const handleMcp = (c: Context) => mcpHandler(c.req.raw, c.get("ownerHash") as string);

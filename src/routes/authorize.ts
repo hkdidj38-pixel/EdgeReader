@@ -5,7 +5,7 @@
  * Registered only when POST_FORMS=authorized_only; otherwise the route is not mounted.
  */
 import type { Context } from "hono";
-import { type Env, resolveSnapshotStore } from "../config";
+import { type Env, loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { readJson } from "../core/request-body";
 import { AuthorizeRequestSchema } from "../schemas/authorize";
@@ -19,6 +19,14 @@ import { rowToSnapshot } from "../storage/store";
 
 export function authorizeRoute(env: Env) {
   return async (c: Context): Promise<Response> => {
+    // Per-request recheck (parity with act/MCP): mount gating alone would
+    // keep minting if POST_FORMS were flipped after app construction.
+    if (loadConfig(env).postForms !== "authorized_only") {
+      throw new ApiError(
+        "AUTHORIZATION_REQUIRED",
+        "POST authorization is not enabled on this deployment.",
+      );
+    }
     const body = validateBody(AuthorizeRequestSchema, await readJson(c));
     const ownerHash = c.get("ownerHash" as never) as string;
 

@@ -35,23 +35,25 @@ import {
 } from "../storage/snapshot-access";
 import { rowToSnapshot } from "../storage/store";
 
+// Arg schemas mirror the REST zod/mini caps (src/schemas/*) so both
+// surfaces bound every identifier/token field identically.
 const OpenArgsSchema = z.object({ url: z.string().max(8192) });
 const ExtractArgsSchema = z.object({
-  snapshot_id: z.string(),
-  snapshot_token: z.string(),
+  snapshot_id: z.string().max(200),
+  snapshot_token: z.string().max(4096),
   selectors: z.array(z.string().max(1000)).min(1).max(20),
   max_results: z.number().int().min(1).max(100).default(100),
 });
 const ActArgsSchema = z.object({
-  snapshot_id: z.string(),
-  snapshot_token: z.string(),
-  action_ref: z.string(),
+  snapshot_id: z.string().max(200),
+  snapshot_token: z.string().max(4096),
+  action_ref: z.string().max(200),
   fields: z.record(z.string(), z.string()).default({}),
-  authorization_token: z.string().optional(),
+  authorization_token: z.string().max(8192).optional(),
 });
 const AuthorizeArgsSchema = z.object({
-  snapshot_id: z.string(),
-  action_ref: z.string(),
+  snapshot_id: z.string().max(200),
+  action_ref: z.string().max(200),
   fields: z.record(z.string(), z.string()),
 });
 
@@ -59,8 +61,29 @@ function toMCPError(err: ApiError) {
   return {
     code: err.code,
     message: err.message,
+    retryable: err.retryable,
+    ...(err.retryAfterSec !== undefined ? { retry_after: err.retryAfterSec } : {}),
     ...(err.details ? { details: err.details } : {}),
   };
+}
+
+/**
+ * Map tool failures to MCP errors without leaking internals: ApiErrors keep
+ * their structured code/message (plus retry metadata, REST parity);
+ * anything else becomes a generic UPSTREAM_FAILURE — raw exception text
+ * (store errors, config errors) never reaches the client.
+ */
+function toolError(err: unknown): Error {
+  if (err instanceof ApiError) {
+    return new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
+  }
+  console.error(JSON.stringify({ event: "mcp-tool-internal-error", code: "INTERNAL" }));
+  return new Error(
+    JSON.stringify({
+      isError: true,
+      error: { code: "UPSTREAM_FAILURE", message: "Internal error", retryable: false },
+    }),
+  );
 }
 
 function makeResult(data: unknown): CallToolResult {
@@ -243,9 +266,7 @@ export function createMCPHandler(
         try {
           return await trackTask(handleOpen(env, { url }, ownerHash));
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -263,9 +284,7 @@ export function createMCPHandler(
             handleExtract(env, { snapshot_id, snapshot_token, selectors, max_results }, ownerHash),
           );
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -287,9 +306,7 @@ export function createMCPHandler(
             ),
           );
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -309,9 +326,7 @@ export function createMCPHandler(
               handleAuthorize(env, { snapshot_id, action_ref, fields }, ownerHash),
             );
           } catch (err) {
-            if (err instanceof ApiError)
-              throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-            throw err;
+            throw toolError(err);
           }
         },
       );

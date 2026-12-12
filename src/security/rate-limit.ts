@@ -58,16 +58,30 @@ export function createRateLimiter(
   const buckets = new Map<string, Window>();
   let concurrency = 0;
 
-  /** Keep bucket memory bounded: sweep expired entries, then evict oldest-first. */
+  /**
+   * Keep bucket memory bounded: sweep expired entries, then evict
+   * oldest-first among EVICTABLE classes only (`anon-ip:`/`ip:`).
+   * Live `key:`/`host:` security buckets are never evicted by a flood of
+   * distinct anonymous IPs (which would reset per-key/per-host windows);
+   * protected classes may exceed the cap rather than lose enforcement.
+   */
+  const isProtected = (bucket: string): boolean =>
+    bucket.startsWith("key:") || bucket.startsWith("host:");
   const boundBuckets = (now: number): void => {
     if (buckets.size < config.maxBuckets) return;
     for (const [bucket, w] of buckets) {
       if (w.resetAt <= now) buckets.delete(bucket);
     }
     while (buckets.size >= config.maxBuckets) {
-      const oldest = buckets.keys().next();
-      if (oldest.done) break;
-      buckets.delete(oldest.value);
+      let evicted = false;
+      for (const oldest of buckets.keys()) {
+        if (!isProtected(oldest)) {
+          buckets.delete(oldest);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
     }
   };
 
@@ -75,6 +89,10 @@ export function createRateLimiter(
     const existing = buckets.get(bucket);
     if (!existing || existing.resetAt <= now) {
       boundBuckets(now);
+      // At cap with only protected buckets left: reject NEW anonymous
+      // buckets instead of evicting live security state. Protected-class
+      // buckets (key:/host:) are admitted beyond the cap.
+      if (buckets.size >= config.maxBuckets && bucket.startsWith("anon-ip:")) return false;
       buckets.set(bucket, { count: 1, resetAt: now + config.windowMs });
       return true;
     }

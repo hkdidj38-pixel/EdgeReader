@@ -72,13 +72,26 @@ export async function consumeBoundAuthorization(
   if (!verified.valid || !verified.payload) {
     throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
   }
+  // Defense in depth: the signed payload bindings themselves (not only
+  // the DB row the conditional UPDATE checks) must match this request.
+  const fieldsHash = await hashFields(fields);
+  const p = verified.payload;
+  if (
+    p.snapshot_id !== snapshotId ||
+    p.action_ref !== action.ref ||
+    p.target_origin !== action.target_origin ||
+    p.principal_hash !== ownerHash ||
+    p.fields_hash !== fieldsHash
+  ) {
+    throw new ApiError("AUTHORIZATION_INVALID", "Authorization binding mismatch or already used.");
+  }
   const consumed = await store.consumeAuthorizationToken({
     tokenHash: await sha256Hex(authorizationToken),
     nowIso: new Date().toISOString(),
     snapshotId,
     actionRef: action.ref,
     targetOrigin: action.target_origin,
-    fieldsHash: await hashFields(fields),
+    fieldsHash,
     principalHash: ownerHash,
   });
   if (!consumed) {

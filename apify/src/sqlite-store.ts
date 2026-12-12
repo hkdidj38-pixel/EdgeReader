@@ -208,7 +208,18 @@ export class SqliteSnapshotStore implements SnapshotStore {
       .map((r) => String((r as { id: unknown }).id));
   }
 
-  async deleteExpired(nowIso = new Date().toISOString()): Promise<number> {
+  async deleteExpired(
+    nowIsoOrSignal: string | AbortSignal = new Date().toISOString(),
+    maybeSignal?: AbortSignal,
+  ): Promise<number> {
+    // Cleanup-timer contract: an AbortSignal as first argument is the
+    // cancellation signal, NOT the SQL cutoff (previously binding a signal
+    // object as the cutoff silently swept nothing). Aborted => no sweep.
+    const signal =
+      nowIsoOrSignal instanceof AbortSignal ? nowIsoOrSignal : maybeSignal;
+    const nowIso =
+      nowIsoOrSignal instanceof AbortSignal ? new Date().toISOString() : nowIsoOrSignal;
+    signal?.throwIfAborted();
     // FK order inside ONE transaction: tokens referencing expired snapshots
     // first, then the snapshots, then any remaining expired tokens (local
     // GC only). A failure mid-purge rolls the whole sweep back instead of

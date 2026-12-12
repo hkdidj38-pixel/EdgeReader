@@ -105,6 +105,32 @@ describe("SqliteSnapshotStore semantics", () => {
     expect((await s.getSnapshotRow("live", OWNER))?.id).toBe("live");
   });
 
+  // Cleanup-timer contract alignment: an AbortSignal first argument is
+  // the cancellation signal (not the SQL cutoff); aborted sweeps no-op.
+  it("deleteExpired(signal) sweeps with default cutoff; aborted signal rejects", async () => {
+    const s = fresh();
+    const expiredRow = (id: string) => ({
+      id, owner_hash: OWNER, source_url: "http://93.184.216.34/article",
+      fetched_at: new Date(Date.now() - 2000).toISOString(),
+      expires_at: new Date(Date.now() - 1000).toISOString(),
+      markdown: "m",
+      metadata_json: JSON.stringify({
+        trust_level: "untrusted",
+        source_url: "http://93.184.216.34/article",
+        encoding_used: "utf-8",
+      }),
+      actions_json: "[]", limitations_json: "[]", truncated: 0, content_html: "",
+    });
+    s.insertSnapshotRow(expiredRow("sig-old"));
+    expect(await s.deleteExpired(new AbortController().signal)).toBe(1);
+    s.insertSnapshotRow(expiredRow("sig-old2"));
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(s.deleteExpired(aborted.signal)).rejects.toThrow();
+    // Nothing was swept by the aborted call: row still sweepable by cutoff.
+    expect(await s.deleteExpired()).toBe(1);
+  });
+
   it("authorization consume is atomic: bindings, single-use, replay denied", async () => {
     const s = fresh();
     await s.insertSnapshot({ snapshot: snapshot("snap1", OWNER), contentHtml: "", ttlSeconds: 900 });

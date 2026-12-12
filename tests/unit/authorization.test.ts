@@ -47,6 +47,29 @@ describe("authorization tokens", () => {
     expect(v.reason).toBe("MALFORMED");
   });
 
+  // Strict payload shape: garbage expiry must not read as never-expiring
+  // (NaN <= now is false), and method must be exactly POST.
+  it("rejects tokens with unparseable expiry or non-POST method", async () => {
+    const badExp = await mintAuthorization(SECRET, payload({ expires_at: "not-a-date" }));
+    const v1 = await verifyAuthorization(badExp.token, SECRET);
+    expect(v1.valid).toBe(false);
+    expect(v1.reason).toBe("MALFORMED");
+    const badMethod = await mintAuthorization(
+      SECRET,
+      payload({ method: "GET" as AuthorizationPayload["method"] }),
+    );
+    const v2 = await verifyAuthorization(badMethod.token, SECRET);
+    expect(v2.valid).toBe(false);
+    expect(v2.reason).toBe("MALFORMED");
+  });
+
+  it("rejects snapshot tokens with garbage expiry", async () => {
+    const token = await mintSnapshotToken(SECRET, { id: "snap_1", owner: "owner", exp: "junk" });
+    const v = await verifySnapshotToken(token, SECRET);
+    expect(v.valid).toBe(false);
+    expect(v.reason).toBe("MALFORMED");
+  });
+
   it("rejects an expired token", async () => {
     const m = await mintAuthorization(SECRET, payload({ expires_at: "2000-01-01T00:00:00Z" }));
     const v = await verifyAuthorization(m.token, SECRET);

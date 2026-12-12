@@ -56,7 +56,12 @@ export interface ConsumeAuthorizationInput {
 export interface SnapshotStore {
   insertSnapshot(input: InsertSnapshotInput): Promise<void>;
   getSnapshotRow(id: string, ownerHash: string): Promise<SnapshotRow | null>;
-  deleteExpired(): Promise<number>;
+  /**
+   * Delete expired snapshots/tokens. Accepts an optional ISO cutoff and/or
+   * an AbortSignal (cleanup-timer contract): implementations must treat an
+   * AbortSignal first argument as the signal, never as the SQL cutoff.
+   */
+  deleteExpired(nowIsoOrSignal?: string | AbortSignal, signal?: AbortSignal): Promise<number>;
   insertAuthorizationToken(row: AuthorizationTokenRow): Promise<void>;
   /** Atomically mark the token used iff every binding matches; true iff exactly one row changed. */
   consumeAuthorizationToken(input: ConsumeAuthorizationInput): Promise<boolean>;

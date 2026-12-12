@@ -123,6 +123,10 @@ export interface NodeEnvOptions {
  * "disabled"); secrets SERVER_SECRET and API_KEYS_HASHED are required and
  * never defaulted. Throws naming only the missing variable names.
  */
+/** Minimum SERVER_SECRET length: snapshot/POST tokens are HMACs under this
+ * secret; a short secret is offline-brute-forceable from any captured token. */
+export const MIN_SERVER_SECRET_LENGTH = 32;
+
 export function buildNodeEnv(options: NodeEnvOptions): Env {
   const src = options.processEnv ?? process.env;
   const missing: string[] = [];
@@ -131,13 +135,19 @@ export function buildNodeEnv(options: NodeEnvOptions): Env {
   if (missing.length > 0) {
     throw new Error(`Missing required server env vars: ${missing.join(", ")}`);
   }
+  const serverSecret = src.SERVER_SECRET as string;
+  if (serverSecret.length < MIN_SERVER_SECRET_LENGTH) {
+    throw new Error(
+      `SERVER_SECRET must be at least ${MIN_SERVER_SECRET_LENGTH} characters (got ${serverSecret.length}).`,
+    );
+  }
   return {
     STORE: options.store,
     transportFn: options.transportFn ?? createNodeHttpTransport(),
     decodeBody: options.decodeBody ?? createNodeBodyDecoder(),
     fetchLimits: options.fetchLimits ?? ACTOR_FETCH_LIMITS,
     API_KEYS_HASHED: src.API_KEYS_HASHED as string,
-    SERVER_SECRET: src.SERVER_SECRET as string,
+    SERVER_SECRET: serverSecret,
     POST_FORMS: src.POST_FORMS ?? "disabled",
     ROBOTS_POLICY: src.ROBOTS_POLICY ?? "fail_closed",
     EGRESS_MODE: src.EGRESS_MODE ?? "public",
@@ -255,8 +265,19 @@ export async function startEdgeReaderServer(options: {
       if (timer) clearTimeout(timer);
       await drained;
       // Closing sockets does not cancel application work (including MCP
-      // tools that outlive the initial streaming response).
-      while (pending.size > 0) await Promise.allSettled(pending);
+      // tools that outlive the initial streaming response). Wait for
+      // in-flight tasks, but with a hard deadline (one more grace window):
+      // a wedged task must not block shutdown/SQLite close indefinitely.
+      const pendingDeadline = Date.now() + graceMs;
+      while (pending.size > 0 && Date.now() < pendingDeadline) {
+        let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+        const slice = new Promise<void>((resolve) => {
+          pendingTimer = setTimeout(resolve, Math.max(0, pendingDeadline - Date.now()));
+          pendingTimer.unref();
+        });
+        await Promise.race([Promise.allSettled([...pending]), slice]);
+        if (pendingTimer) clearTimeout(pendingTimer);
+      }
     },
   };
 }

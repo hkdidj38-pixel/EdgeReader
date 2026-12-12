@@ -27,6 +27,7 @@ import {
   cleanupIntervalFromEnv,
   resolveExecutionMode,
   resolveStorageDir,
+  type StartedServer,
   startCleanupTimer,
   startEdgeReaderServer,
 } from "./server";
@@ -75,26 +76,44 @@ async function runServer(): Promise<void> {
   // single process and explicitly invalidate previously issued POST tokens.
   const store = sqlite;
   const env = buildNodeEnv({ store });
-  const started = await startEdgeReaderServer({ env, port });
-  const stopCleanup = startCleanupTimer({ deleteExpired: () => store.deleteExpired() }, cleanupIntervalFromEnv());
-  console.log(JSON.stringify({ event: "actor-server-listening", port: started.port }));
-  await new Promise<void>((resolve) => {
+  // Signal handlers are registered BEFORE listen so a signal during
+  // startup cannot be missed; a SECOND signal forces immediate shutdown
+  // instead of being swallowed behind a wedged drain.
+  let started: StartedServer | undefined;
+  let stopCleanup: (() => Promise<void>) | undefined;
+  const done = new Promise<void>((resolve) => {
     let shuttingDown = false;
+    const finish = (): void => {
+      process.off("SIGTERM", shutdown);
+      process.off("SIGINT", shutdown);
+      sqlite.close();
+      resolve();
+    };
     const shutdown = (): void => {
-      if (shuttingDown) return;
+      if (shuttingDown) {
+        finish();
+        return;
+      }
       shuttingDown = true;
       // Close the listener and wait for the cleanup before closing SQLite.
       void (async () => {
-        await Promise.allSettled([started.close(), stopCleanup()]);
-        process.off("SIGTERM", shutdown);
-        process.off("SIGINT", shutdown);
-        sqlite.close();
-        resolve();
+        await Promise.allSettled([
+          started?.close() ?? Promise.resolve(),
+          stopCleanup?.() ?? Promise.resolve(),
+        ]);
+        finish();
       })();
     };
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
   });
+  started = await startEdgeReaderServer({ env, port });
+  stopCleanup = startCleanupTimer(
+    { deleteExpired: () => store.deleteExpired() },
+    cleanupIntervalFromEnv(),
+  );
+  console.log(JSON.stringify({ event: "actor-server-listening", port: started.port }));
+  await done;
 }
 
 export async function main(): Promise<void> {

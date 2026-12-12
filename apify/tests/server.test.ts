@@ -64,7 +64,7 @@ async function startServer(): Promise<void> {
   const env = buildNodeEnv({
     store: sqlite,
     processEnv: {
-      SERVER_SECRET: "test-server-secret",
+      SERVER_SECRET: "test-server-secret-test-server-secret-0123",
       API_KEYS_HASHED: `${hashedKeys},${hashedOther}`,
     } as NodeJS.ProcessEnv,
     transportFn: fixtureTransport,
@@ -109,6 +109,31 @@ describe("server env resolvers (F2/F11)", () => {
     expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: "/a", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/a");
     expect(resolveStorageDir({ EDGE_READER_SQLITE_DIR: " ", APIFY_LOCAL_STORAGE_DIR: "/b" })).toBe("/b");
     expect(resolveStorageDir({})).toBe(".");
+  });
+
+  it("buildNodeEnv rejects missing and weak SERVER_SECRET", () => {
+    const store = SqliteSnapshotStore.open(":memory:");
+    try {
+      expect(() =>
+        buildNodeEnv({ store, processEnv: { API_KEYS_HASHED: "x" } as NodeJS.ProcessEnv }),
+      ).toThrow(/SERVER_SECRET/);
+      expect(() =>
+        buildNodeEnv({
+          store,
+          processEnv: { SERVER_SECRET: "short", API_KEYS_HASHED: "x" } as NodeJS.ProcessEnv,
+        }),
+      ).toThrow(/SERVER_SECRET.*at least 32/);
+      const ok = buildNodeEnv({
+        store,
+        processEnv: {
+          SERVER_SECRET: "s".repeat(32),
+          API_KEYS_HASHED: "x",
+        } as NodeJS.ProcessEnv,
+      });
+      expect(ok.SERVER_SECRET).toHaveLength(32);
+    } finally {
+      store.close();
+    }
   });
 
   it("readiness probe predicate is GET / with header only (F9)", () => {
@@ -380,4 +405,48 @@ describe("MCP over the Node server", () => {
     expect(parsed.snapshot.markdown).toContain("Server Article");
     expect(parsed.snapshot_token).toBeTruthy();
   });
+});
+
+// Graceful shutdown must be bounded even with a wedged in-flight task:
+// socket grace + one pending-task grace window, then close resolves.
+describe("bounded shutdown with slow in-flight request", () => {
+  it("close() returns within ~2 grace windows despite a 600ms transport", async () => {
+    const slowStore = SqliteSnapshotStore.open(":memory:");
+    const slowTransport: TransportFn = async (url) => {
+      const isRobots = new URL(url).pathname === "/robots.txt";
+      if (!isRobots) await new Promise((r) => setTimeout(r, 600));
+      return webResponseToTransport(
+        new Response(isRobots ? "User-agent: *\nAllow: /\n" : ARTICLE, {
+          status: 200,
+          headers: { "content-type": isRobots ? "text/plain" : "text/html" },
+        }),
+      );
+    };
+    const env = buildNodeEnv({
+      store: slowStore,
+      processEnv: {
+        SERVER_SECRET: "test-server-secret-test-server-secret-0123",
+        API_KEYS_HASHED: hashedKeys,
+      } as NodeJS.ProcessEnv,
+      transportFn: slowTransport,
+      decodeBody: createNodeBodyDecoder(),
+    });
+    const slow = await startEdgeReaderServer({
+      env,
+      port: 0,
+      hostname: "127.0.0.1",
+      shutdownGraceMs: 50,
+    });
+    const inFlight = fetch(`http://127.0.0.1:${slow.port}/v1/open`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: PAGE_URL }),
+    }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    const startedAt = Date.now();
+    await slow.close();
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    await inFlight;
+    slowStore.close();
+  }, 10_000);
 });

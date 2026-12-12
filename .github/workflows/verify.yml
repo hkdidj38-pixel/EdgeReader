@@ -163,7 +163,7 @@ jobs:
             -p 127.0.0.1:4321:4321 \
             -e EDGE_READER_MODE=server \
             -e ACTOR_WEB_SERVER_PORT=4321 \
-            -e SERVER_SECRET=ci-ephemeral-secret \
+            -e SERVER_SECRET=ci-ephemeral-secret-ci-ephemeral-secret-0123 \
             -e API_KEYS_HASHED="$HASH" \
             edgereader-static-only:test
           trap 'docker logs er-server-ci || true; docker rm -f er-server-ci || true' EXIT
