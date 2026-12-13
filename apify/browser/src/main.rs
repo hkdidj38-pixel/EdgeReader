@@ -1154,40 +1154,19 @@ async fn run(req: Request) -> String {
     }
 }
 
-/// OX cycle-5 (G6): hard-ish data-segment ceiling for the bridge
-/// process. Linux RLIMIT_DATA bounds heap/mmap data growth; exceeding
-/// allocations abort the process (adapter maps empty stdout to
-/// INTERNAL; the Node service is unaffected). Best-effort setrlimit —
-/// failure is ignored (container cgroup + adapter RSS monitor remain).
-/// 512 MiB measured: normal fixtures (≤111 MiB RSS) and a 200 MB
-/// transient-string fixture unaffected (256/384 MiB broke that fixture:
-/// baseline DATA usage incl. thread stacks leaves <200 MiB headroom).
-/// Gradual heap growth is stopped earlier by the adapter RSS monitor
-/// (192 MiB) with a structured error; this ceiling only backstops
-/// spike allocations between monitor polls. Not a container guarantee.
-const BRIDGE_DATA_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
-
-#[cfg(unix)]
-fn apply_data_limit(bytes: u64) {
-    #[repr(C)]
-    struct Rlimit {
-        cur: u64,
-        max: u64,
-    }
-    unsafe extern "C" {
-        fn setrlimit(resource: i32, rl: *const Rlimit) -> i32;
-    }
-    const RLIMIT_DATA: i32 = 2; // Linux asm-generic RLIMIT_DATA
-    let rl = Rlimit { cur: bytes, max: bytes };
-    unsafe {
-        setrlimit(RLIMIT_DATA, &rl);
-    }
-}
+// OX cycle-5 (G6) heap-isolation note (measured, decision recorded):
+// an in-process RLIMIT_DATA ceiling was evaluated and REJECTED — Boa's
+// `"A".repeat(200_000_000)` requests a single 4.8 GB virtual allocation
+// that overcommit tolerates at low RSS; any ceiling below ~5 GiB turns
+// that into an abort, while gradual heap growth is already stopped
+// earlier by the Node adapter RSS monitor (192 MiB VmHWM, structured
+// RESOURCE_LIMIT_EXCEEDED) and, in containers, the cgroup limit.
+// Boa 0.22 RuntimeLimits exposes no heap limit (loop/stack/recursion/
+// backtrace only), so heap isolation is: deadline + RSS monitor +
+// container cgroup. See cycle-5 findings.
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    #[cfg(unix)]
-    apply_data_limit(BRIDGE_DATA_LIMIT_BYTES);
     let stdin = io::stdin();
     let mut limited = stdin.lock().take((MAX_REQUEST_LINE + 1) as u64);
     let mut buf = Vec::new();
