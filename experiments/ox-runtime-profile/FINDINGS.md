@@ -98,6 +98,51 @@ execution remains **NO-GO**; fixture/allowlist-gated experimental use
 is the current boundary. No change proposed here strengthens or
 weakens that boundary.
 
+## OX-4 resource isolation inventory (existing controls + gaps)
+
+Enforced today: per-attempt fresh subprocess (no reuse, no orphans
+observed — hang fixture aborts via JS loop cap ~113 ms, adapter SIGKILL
+deadline `timeoutMs + 2s`, stdout cap = serialized cap + 256 KiB,
+request-line cap 64 KiB in bridge, response/DOM/depth caps, tunnel byte
+caps, proxy head-read 64 KiB/5 s, connect 10 s). Structured errors for
+every limit path; bridge crash surfaces as adapter `INTERNAL` (Node
+service unaffected — subprocess boundary).
+
+Gaps (documented, not fixed pre-activation): no per-process memory
+rlimit/CPU-second budget inside the adapter (container cgroup is the
+backstop; bigdom peaks 197 MiB); no max-concurrent-browser-processes
+gate in the adapter itself (hybrid router is sequential per batch;
+server mode never spawns); no network-request-count cap beyond byte
+caps + deadlines. Any future activation must add rlimit/timeout
+evidence in the hybrid container (OX-7), not assume host limits.
+
+## OX-5 escalation policy (existing hybrid-router semantics)
+
+Static-first always; browser considered ONLY when static succeeded
+with `LOW_CONFIDENCE`, gate enabled server-side, and never after
+security/policy/resource/content failures (those pass through
+untouched). Deterministic selection (browser wins only with
+non-empty markdown and no LOW_CONFIDENCE); failures preserve the
+static result + `REQUIRES_JAVASCRIPT` limitation; `execution`
+metadata records source/fallback outcome. No LLM classification.
+This matches the OX-5 required policy shape; production entrypoint
+does not wire the hybrid router at all (batch rejects `hybrid`).
+
+## OX-6 IPC contract (existing v1, audit)
+
+Single-line JSON request/response, `version: 1` checked both sides;
+request carries validated target + budgets + policy (`allowedHosts`,
+`enforcePinned`) — all clamped to hard maxima bridge-side regardless
+of request values; response is bounded HTML + finalUrl + element
+count or a fixed-code structured error. Adapter: `spawn` with argv
+array (no shell), PATH-only env (no secrets inherited), binary path
+from server env only + existence check, stdout byte cap, deadline
+SIGKILL, stderr drained/discarded, malformed stdout → `INTERNAL`.
+Gaps vs a fuller contract: no per-request ID echo (process-per-request
+makes it unnecessary), no execution-stats fields (timing marks in
+this experiment are the candidate addition), no truncation flag
+(limit = hard error, by design).
+
 ## OX-4/5/6 status (existing implementation, verified by inspection)
 
 - Isolation: fresh subprocess per attempt, PATH-only env, no shell,
