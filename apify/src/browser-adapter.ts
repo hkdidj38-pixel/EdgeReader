@@ -17,7 +17,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 
 export interface BrowserGateConfig {
   binaryPath: string;
@@ -35,7 +35,34 @@ export interface BrowserRenderLimits {
   timeoutMs: number;
   maxResponseBytes: number;
   maxSerializedBytes: number;
+  /**
+   * OX cycle-5 (G5): bounded robots rule snapshot for the target and
+   * allowlisted origins, built by the hybrid router from the shared
+   * robots engine. The Rust bridge evaluates every browser-generated
+   * request against it (fail-closed on snapshot miss). Absent = robots
+   * mediation inactive (direct adapter callers/tests only).
+   */
+  robotsSnapshot?: RobotsSnapshot;
 }
+
+export interface RobotsOriginSnapshot {
+  origin: string;
+  allow: string[];
+  disallow: string[];
+}
+
+export interface RobotsSnapshot {
+  v: 1;
+  origins: RobotsOriginSnapshot[];
+}
+
+/// Hard RSS ceiling for one bridge process (MiB, VmHWM sampled every
+/// 25 ms on Linux; best-effort early termination, NOT an allocation
+/// boundary — see cycle-5 findings). Sized below typical container
+/// limits so a runaway heap is killed by the adapter (structured
+/// RESOURCE_LIMIT_EXCEEDED, Node service unaffected) before any
+/// cgroup OOM can threaten the orchestrator.
+export const MAX_BROWSER_RSS_MIB = 192;
 
 export type BrowserRenderOutcome =
   | { ok: true; finalUrl: string; html: string; elements: number }
@@ -52,6 +79,14 @@ const FIXED_MESSAGES: Record<string, string> = {
   BROWSER_DISABLED: "Browser gate is disabled.",
   INTERNAL: "Browser bridge failed.",
 };
+
+/// OX cycle-4 candidate (G6): hard cap on concurrently spawned bridge
+/// processes in this Node process. Hybrid batch execution is sequential,
+/// so this only bounds hypothetical parallel callers (and future server
+/// wiring); excess attempts fail fast with RESOURCE_LIMIT_EXCEEDED
+/// instead of queueing unbounded subprocess memory pressure.
+export const MAX_CONCURRENT_BROWSER_ATTEMPTS = 1;
+let browserAttemptsInFlight = 0;
 
 function fail(code: string): BrowserRenderOutcome {
   return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
@@ -104,6 +139,10 @@ export async function attemptBrowserRender(
     return fail("INVALID_URL");
   }
   if (!gate.pinned && !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
+  if (browserAttemptsInFlight >= MAX_CONCURRENT_BROWSER_ATTEMPTS) {
+    return fail("RESOURCE_LIMIT_EXCEEDED");
+  }
+  browserAttemptsInFlight++;
 
   const request = {
     version: 1,
@@ -115,6 +154,7 @@ export async function attemptBrowserRender(
     maxDepth: 512,
     allowedHosts: gate.allowedHosts,
     enforcePinned: gate.pinned === true,
+    ...(limits.robotsSnapshot ? { robotsSnapshot: limits.robotsSnapshot } : {}),
   };
   // JSON overhead over the serialized HTML is bounded by fixed fields.
   const stdoutCap = limits.maxSerializedBytes + 256 * 1024;
@@ -124,15 +164,18 @@ export async function attemptBrowserRender(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     const cleanup = (): void => {
+      if (rssTimer !== undefined) clearInterval(rssTimer);
       if (timer !== undefined) clearTimeout(timer);
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     };
     const finish = (outcome: BrowserRenderOutcome): void => {
       if (settled) return;
       settled = true;
+      browserAttemptsInFlight--;
       cleanup();
       resolve(outcome);
     };
+    let rssTimer: ReturnType<typeof setInterval> | undefined;
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(gate.binaryPath, [], {
@@ -168,6 +211,37 @@ export async function attemptBrowserRender(
         return;
       }
       signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
+      const pid: number = child.pid;
+      rssTimer = setInterval(() => {
+        let fd: number | undefined;
+        try {
+          // fd-based read of the /proc entry for a spawn-owned numeric
+          // pid (never user input): the path cannot traverse because
+          // pid is a validated positive integer and the suffix is fixed.
+          // codacy-disable-next-line -- spawn-owned validated integer pid; fixed /proc suffix, traversal impossible
+          fd = openSync(`/proc/${pid}/status`, "r");
+          const buf = Buffer.alloc(8192);
+          const n = readSync(fd, buf, 0, buf.length, 0);
+          const status = buf.toString("utf8", 0, n);
+          const m = /VmHWM:\s+(\d+) kB/.exec(status);
+          if (m && Number(m[1]) / 1024 > MAX_BROWSER_RSS_MIB) {
+            kill();
+            finish(fail("RESOURCE_LIMIT_EXCEEDED"));
+          }
+        } catch {
+          /* process exited or /proc unavailable: monitor is best-effort */
+        } finally {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              /* already closed */
+            }
+          }
+        }
+      }, 25);
     }
     child.on("error", () => finish(fail("INTERNAL")));
     child.stderr?.on("data", () => {

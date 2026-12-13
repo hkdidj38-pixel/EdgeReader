@@ -59,6 +59,45 @@ describe("browserGateFromEnv", () => {
   });
 });
 
+describe("attemptBrowserRender concurrency cap (G6)", () => {
+  it("fails fast beyond MAX_CONCURRENT_BROWSER_ATTEMPTS concurrent spawns", async () => {
+    const bin = fakeBinary("sleepy.mjs", `
+      let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
+        const req=JSON.parse(d);
+        setTimeout(()=>console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>hi</html>",elements:1})), 400);
+      });`);
+    const gate = { binaryPath: bin, allowedHosts: ["127.0.0.1"] };
+    const started = Date.now();
+    const results = await Promise.all([
+      attemptBrowserRender("http://127.0.0.1:9/a", gate, LIMITS),
+      attemptBrowserRender("http://127.0.0.1:9/b", gate, LIMITS),
+      attemptBrowserRender("http://127.0.0.1:9/c", gate, LIMITS),
+    ]);
+    const ok = results.filter((r) => r.ok);
+    const limited = results.filter((r) => !r.ok && r.code === "RESOURCE_LIMIT_EXCEEDED");
+    expect(ok).toHaveLength(1);
+    expect(limited).toHaveLength(2);
+    expect(Date.now() - started).toBeLessThan(900);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "kills a bridge process exceeding the RSS ceiling with RESOURCE_LIMIT_EXCEEDED",
+    async () => {
+      const bin = fakeBinary("hog.mjs", `
+        const b = Buffer.alloc(300 * 1024 * 1024, 1);
+        let d = ""; process.stdin.on("data", c => d += c);
+        setTimeout(() => console.log(JSON.stringify({version:1,status:"ok",finalUrl:"http://127.0.0.1:9/",html:"<html></html>",elements:0})), 30000);
+      `);
+      const gate = { binaryPath: bin, allowedHosts: ["127.0.0.1"] };
+      const started = Date.now();
+      const out = await attemptBrowserRender("http://127.0.0.1:9/hog", gate, { timeoutMs: 20_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 });
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+      expect(Date.now() - started).toBeLessThan(10_000);
+    },
+  );
+});
+
 describe("attemptBrowserRender", () => {
   it("parses a well-formed bridge response", async () => {
     const bin = fakeBinary("ok.mjs", `
