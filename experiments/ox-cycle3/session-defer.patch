@@ -1,0 +1,167 @@
+diff --git a/apify/browser/vendor/oxibrowser-core/src/config.rs b/apify/browser/vendor/oxibrowser-core/src/config.rs
+index a81458d..8aa5e4f 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/config.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/config.rs
+@@ -176,6 +176,13 @@ pub struct BrowserConfig {
+     /// Default false = upstream behavior.
+     #[serde(default)]
+     pub disable_websocket: bool,
++    /// EdgeReader OX cycle-3 local patch: defer initial window-globals
++    /// registration in create_context when the main-frame context is
++    /// created with an empty page URL (SetPageUrl re-registers with the
++    /// real URL before any page script runs in the navigation flow).
++    /// Default false = upstream behavior.
++    #[serde(default)]
++    pub defer_window_globals: bool,
+ 
+     /// JS execution timeout in milliseconds.
+     /// A single `evaluate()` call that runs longer than this will be aborted
+@@ -275,6 +282,7 @@ impl Default for BrowserConfig {
+             accept_invalid_certs: false,
+             enable_ssrf_filter: default_true(),
+             disable_websocket: false,
++            defer_window_globals: false,
+             js_timeout_ms: default_js_timeout_ms(),
+             js_max_recursion: default_js_max_recursion(),
+             js_max_loop_iterations: default_js_max_loop_iterations(),
+diff --git a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+index eb4876f..2500794 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+@@ -1381,6 +1381,8 @@ pub struct JsRuntimeConfig {
+     pub telemetry: bool,
+     /// EdgeReader S5.2 local patch: skip WebSocket registration when true.
+     pub disable_websocket: bool,
++    /// OX cycle-3: see BrowserConfig::defer_window_globals.
++    pub defer_window_globals: bool,
+ }
+ 
+ impl Default for JsRuntimeConfig {
+@@ -1402,6 +1404,7 @@ impl Default for JsRuntimeConfig {
+             ),
+             telemetry: false,
+             disable_websocket: false,
++            defer_window_globals: false,
+         }
+     }
+ }
+@@ -1422,6 +1425,7 @@ impl From<&crate::config::BrowserConfig> for JsRuntimeConfig {
+             user_agent: config.user_agent.clone(),
+             telemetry: config.telemetry,
+             disable_websocket: config.disable_websocket,
++            defer_window_globals: config.defer_window_globals,
+         }
+     }
+ }
+@@ -1476,6 +1480,7 @@ impl JsRuntime {
+         let user_agent = config.user_agent.clone();
+         let telemetry = config.telemetry;
+         let disable_websocket = config.disable_websocket;
++        let defer_window_globals = config.defer_window_globals;
+         let _local_storage = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+         // JS frames execute on this thread's native stack; boa's RuntimeLimits
+         // bound logical recursion but not per-frame native consumption, so a
+@@ -1496,6 +1501,7 @@ impl JsRuntime {
+                     user_agent,
+                     telemetry,
+                     disable_websocket,
++                    defer_window_globals,
+                 );
+             })
+             .expect("failed to spawn JS thread");
+@@ -2417,6 +2423,7 @@ fn js_thread_loop(
+     user_agent: String,
+     telemetry: bool,
+     disable_websocket: bool,
++    defer_window_globals: bool,
+ ) {
+     let fetch_tx_arc: Arc<RwLock<Option<std::sync::mpsc::Sender<FetchRequestMsg>>>> =
+         Arc::new(RwLock::new(None));
+@@ -2446,6 +2453,7 @@ fn js_thread_loop(
+         &render_doc_cell,
+         telemetry,
+         disable_websocket,
++        defer_window_globals,
+     );
+ 
+     // Per-iframe execution contexts (Phase 8). Keyed by context_id (≥ 2).
+@@ -2625,6 +2633,7 @@ fn js_thread_loop(
+                                 &render_doc_cell,
+                                 telemetry,
+                                 disable_websocket,
++                            defer_window_globals,
+                             );
+                             ctx = new_ctx;
+                             job_queue = new_queue;
+@@ -2642,6 +2651,7 @@ fn js_thread_loop(
+                                 &cf.render_doc_cell,
+                                 telemetry,
+                                 disable_websocket,
++                            defer_window_globals,
+                             );
+                             cf.ctx = new_ctx;
+                             cf.job_queue = new_queue;
+@@ -3038,6 +3048,7 @@ fn js_thread_loop(
+                     &child_render_doc,
+                     telemetry,
+                     disable_websocket,
++                    defer_window_globals,
+                 );
+                 // Build the child frame's RenderDocument + run scripts.
+                 let boar_vp = Viewport {
+@@ -4270,6 +4281,7 @@ fn create_context(
+     render_doc_cell: &Rc<RefCell<Option<RenderDocument>>>,
+     telemetry: bool,
+     disable_websocket: bool,
++    defer_window_globals: bool,
+ ) -> (Context, Rc<TokioJobQueue>) {
+     let job_queue = Rc::new(TokioJobQueue::new());
+     let mut context = Context::builder()
+@@ -5281,17 +5293,24 @@ fn create_context(
+         let _ = context.register_global_callable(js_string!("__oxi_tel"), 1, tel_fn);
+     }
+ 
+-    register_window_globals(
+-        &mut context,
+-        dom_snapshot,
+-        mutations,
+-        viewport,
+-        page_url,
+-        user_agent,
+-        fetch_tx_arc,
+-        render_doc_cell,
+-        telemetry,
+-    );
++    // OX cycle-3: with defer_window_globals, a context created for the
++    // empty-URL main frame / recreation paths skips initial registration;
++    // SetPageUrl (navigation) or SetUserAgent re-registers with the real
++    // URL before page scripts run. Child frames pass a real base_url and
++    // always register. Flag off = upstream behavior, unchanged.
++    if !(defer_window_globals && page_url.is_empty()) {
++        register_window_globals(
++            &mut context,
++            dom_snapshot,
++            mutations,
++            viewport,
++            page_url,
++            user_agent,
++            fetch_tx_arc,
++            render_doc_cell,
++            telemetry,
++        );
++    }
+ 
+     // --- atob / btoa (Base64) ---
+     let atob_fn = unsafe {
+diff --git a/apify/browser/src/main.rs b/apify/browser/src/main.rs
+index 76a0099..f37f92e 100644
+--- a/apify/browser/src/main.rs
++++ b/apify/browser/src/main.rs
+@@ -754,6 +754,7 @@ async fn run(req: Request) -> String {
+     let config = BrowserConfig {
+         // S5.2 vendored patch: no WebSocket constructor, no bridge thread.
+         disable_websocket: true,
++        defer_window_globals: true,
+         enable_ssrf_filter: pinned,
+         accept_invalid_certs: false,
+         proxy: Some(format!("http://127.0.0.1:{}", proxy_port)),
