@@ -176,6 +176,23 @@ pub struct BrowserConfig {
     /// Default false = upstream behavior.
     #[serde(default)]
     pub disable_websocket: bool,
+    /// EdgeReader OX cycle-3 local patch: defer initial window-globals
+    /// registration in create_context when the main-frame context is
+    /// created with an empty page URL (SetPageUrl re-registers with the
+    /// real URL before any page script runs in the navigation flow).
+    /// Default false = upstream behavior.
+    #[serde(default)]
+    pub defer_window_globals: bool,
+    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget.
+    /// 0 = unlimited (upstream default). Threaded to JsRuntimeConfig.
+    #[serde(default)]
+    pub dom_max_nodes: usize,
+    #[serde(default)]
+    pub dom_max_text_bytes: usize,
+    #[serde(default)]
+    pub dom_max_attr_bytes: usize,
+    #[serde(default)]
+    pub dom_max_depth: usize,
 
     /// JS execution timeout in milliseconds.
     /// A single `evaluate()` call that runs longer than this will be aborted
@@ -275,6 +292,11 @@ impl Default for BrowserConfig {
             accept_invalid_certs: false,
             enable_ssrf_filter: default_true(),
             disable_websocket: false,
+            defer_window_globals: false,
+            dom_max_nodes: 0,
+            dom_max_text_bytes: 0,
+            dom_max_attr_bytes: 0,
+            dom_max_depth: 0,
             js_timeout_ms: default_js_timeout_ms(),
             js_max_recursion: default_js_max_recursion(),
             js_max_loop_iterations: default_js_max_loop_iterations(),

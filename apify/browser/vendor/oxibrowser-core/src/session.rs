@@ -1880,6 +1880,15 @@ impl Session {
             }
         }
 
+        // OX cycle-3: DOM construction budget breach -> structured
+        // resource-limit error (mutations were no-ops past the cap; the
+        // document must not be served as a partial success).
+        if self.js_runtime.dom_budget_exceeded() {
+            return Err(CoreError::JsRuntimeLimit(
+                "DOM construction budget exceeded".to_string(),
+            ));
+        }
+
         // Screencast generation: journaling bindings leave a non-empty drain,
         // but bindings that mutate the RenderDocument directly (render-element
         // textContent/setAttribute/appendChild/style/click, etc.) only set the
@@ -2375,6 +2384,12 @@ impl Session {
     /// For CDP DOM/OXI and `extract` readers — reflects JS mutations because it
     /// is derived from the `RenderDocument` on the JS thread.
     pub async fn dom_snapshot(&mut self) -> Result<Option<crate::js::dom_snapshot::DomSnapshot>> {
+        // OX cycle-3 gate: never materialize/serve a budget-breaching DOM.
+        if self.js_runtime.dom_budget_exceeded() {
+            return Err(CoreError::JsRuntimeLimit(
+                "DOM construction budget exceeded".to_string(),
+            ));
+        }
         let url = self
             .current_url()
             .map(|u| u.as_str().to_string())
