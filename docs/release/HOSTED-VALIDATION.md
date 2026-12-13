@@ -48,6 +48,26 @@ rejects `hybrid`/browser modes; default image has no bridge binary).
    test API keys/secrets, record exact run IDs + timestamps (redacted)
    in the PR. Never paste secrets, keys, or page content.
 
+## Rollback procedures
+
+- **Hosted Actor misbehavior:** stop/disable the standby Actor version
+  (platform console), revoke its test API keys (`API_KEYS_HASHED`), and
+  rotate `SERVER_SECRET`. No data migration exists to undo: snapshots
+  and tokens are process-local SQLite and perish with the instance.
+- **Bad release:** revert to the previous Actor version/build in the
+  platform console; code rollback is a normal `git revert` of the
+  release merge on `main` (never force-push). LICENSE/ELv2 changes are
+  not retroactively reversible for copies already distributed.
+- **Secret compromise:** rotate `SERVER_SECRET` (invalidates all
+  snapshot/POST tokens by construction) and API keys; audit logs for
+  the exposure window. Tokens are single-use, ≤5 min TTL, and cleared
+  at every startup, so rotation bounds exposure to live tokens only.
+- **Resource limits:** Actor memory locked at 256 MiB in
+  `apify/.actor/actor.json`; fetch profile 1 MiB encoded/decoded,
+  5 s/hop + 10 s total per request (server profile), batch budget
+  5 min/100 URLs. If hosted accounting differs, lower via server env
+  only (`POST_FORMS` stays `disabled`; never raise limits from input).
+
 ## Known non-guarantees to re-confirm to stakeholders
 
 - Snapshots/tokens/rate limits are process-local; one active instance.

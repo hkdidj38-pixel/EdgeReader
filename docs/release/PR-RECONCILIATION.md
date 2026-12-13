@@ -1,10 +1,15 @@
 # PR reconciliation matrix — canonical PR #27
 
-As of PR #27 head `bc39c76` (`refactor/node-apify-only`, base `main`).
+As of PR #27 integration head (merge of latest `main` into
+`refactor/node-apify-only`; base `main` advanced only by two LICENSE
+commits, `3048f5d`/`1527101`, merged with semantic LICENSE resolution —
+see `docs/release/LICENSING.md`).
 Verified with `git merge-base --is-ancestor <pr-head> <pr27-head>` and
-`git rev-list --count HEAD..<pr-head>` for every open PR in the stack.
-No commits were cherry-picked blindly; nothing below needed porting
-because every head below is already an ancestor of #27.
+`git rev-list --count HEAD..<pr-head>` for every open PR in the stack,
+re-checked at the integrated head: every head below remains an ancestor
+with 0 unique commits. Preservation was re-verified in the integrated
+tree (finding evidence below re-grepped at final head), not assumed
+from ancestry alone. No commits were cherry-picked blindly.
 
 | PR | Head branch | Head | Ancestor of #27? | Commits only on PR | Disposition |
 |---|---|---|---|---|---|
@@ -61,9 +66,10 @@ that stack are retained in evolved form.
 
 1. Merge #27 to `main` with a merge commit (preserves stacked ancestry;
    do not squash — squash would orphan the ancestor relationships).
-2. Close #24 and #26 as superseded by #27 (heads already ancestors).
-3. Close #22 as superseded by #27 (static candidate shipped via #27;
-   hosted/publication gates remain separate owner decisions).
-4. Close #19, #20, #21 as superseded by #27 (browser stack retained
-   experimental/test-only inside #27; no production browser fallback).
-5. No PR in the stack should be merged individually.
+2. Verify resulting `main` tree + CI; confirm security fixes and ELv2
+   licensing survived (LICENSE copyright line + full text).
+3. Inspect actual status of #19/#20/#21/#22/#24/#26 — GitHub may
+   auto-mark ancestor PRs merged; close only those still open,
+   as superseded by #27, in order: #24, #26, #22, then #19, #20, #21.
+4. No PR in the stack should be merged individually. (Recommendation
+   only — merges/closures require explicit owner approval.)
