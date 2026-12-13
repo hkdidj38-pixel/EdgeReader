@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
 // Native Node 24 check for the runtime-independent document core.
 // Imports src/core/document.ts directly (no Worker globals, D1, env config,
 // or bundler): Node's type stripping runs the .ts sources, and a resolve hook
@@ -25,7 +27,6 @@ const { ApiError } = await import(new URL("../src/core/errors.ts", import.meta.u
 const URL0 = "https://example.com/article";
 const TS = "2026-12-11T00:00:00.000Z";
 assert.equal(MAX_CONTENT_HTML_BYTES, 500 * 1024);
-assert.equal(typeof D1Database, "undefined"); // no Worker globals in this runtime
 
 // Valid document: exact golden captured from the pre-extraction pipeline.
 const valid = processDocument(

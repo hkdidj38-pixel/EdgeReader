@@ -94,6 +94,26 @@ describe("robots fetch policy", () => {
     expect(r.allowed).toBe(true);
   });
 
+  it("cancels a robots 4xx body before applying success response checks", async () => {
+    let cancelled = false;
+    const body = new ReadableStream({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const r = await fetchRobots("http://example.com", {
+      fetchFn: async () =>
+        new Response(body, {
+          status: 404,
+          headers: { "content-type": "application/octet-stream", "content-length": "614400" },
+        }),
+      fetchOptions: { ssrfCheckFn: allowSsrf },
+      useCache: false,
+    });
+    expect(r).toMatchObject({ status: "unavailable", allowed: true });
+    expect(cancelled).toBe(true);
+  });
+
   it("5xx fails closed", async () => {
     const r = await fetchRobots("http://example.com", {
       fetchFn: robotsFetch("err", 503),
@@ -185,6 +205,23 @@ describe("robots fetch policy", () => {
       useCache: false,
     });
     expect(allowed.allowed).toBe(true);
+  });
+
+  // Duplicate groups at equal specificity merge their rules (RFC 9309):
+  // keeping only first/last silently dropped earlier Disallow rules.
+  it("merges duplicate wildcard groups", () => {
+    const g = parseRobots("User-agent: *\nDisallow: /first\n\nUser-agent: *\nDisallow: /second\n");
+    expect(isPathAllowed(g, "EdgeReader", "/first").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/second").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/third").allowed).toBe(true);
+  });
+
+  it("merges duplicate specific-agent groups", () => {
+    const g = parseRobots(
+      "User-agent: EdgeReader\nDisallow: /a\n\nUser-agent: EdgeReader\nDisallow: /b\n\nUser-agent: *\nAllow: /\n",
+    );
+    expect(isPathAllowed(g, "EdgeReader", "/a").allowed).toBe(false);
+    expect(isPathAllowed(g, "EdgeReader", "/b").allowed).toBe(false);
   });
 
   // F10: cache is hard-bounded; inserting past the bound evicts oldest-first.

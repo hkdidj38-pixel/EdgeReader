@@ -1,7 +1,9 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Mint and verify single-use POST authorization tokens bound to
  * snapshot / action / origin / method / fields / principal / expiry. HMAC-SHA256 via
- * Web Crypto (Workers-supported). Raw tokens are never logged; only their SHA-256 hash
+ * Web Crypto. Raw tokens are never logged; only their SHA-256 hash
  * is persisted. Token format: "v1.<base64url(payload)>.<base64url(hmac)>".
  */
 
@@ -151,11 +153,57 @@ export interface VerifyResult {
   payload?: AuthorizationPayload;
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v !== "";
+}
+
+function hasFiniteExpiry(v: unknown): v is string {
+  return typeof v === "string" && Number.isFinite(Date.parse(v));
+}
+
+/**
+ * Strict payload shape: every binding field must be a non-empty string,
+ * method must be POST, and expiry must parse to a finite time. Previously
+ * a garbage expiry parsed to NaN and `NaN <= now` was false, reading as
+ * never-expiring at this layer (the DB expiry backstopped it; defense in
+ * depth now rejects malformed payloads outright).
+ */
+function parseAuthorizationPayload(raw: string): AuthorizationPayload {
+  const p: unknown = JSON.parse(raw);
+  if (!isRecord(p)) throw new Error("payload not object");
+  if (
+    !isNonEmptyString(p["snapshot_id"]) ||
+    !isNonEmptyString(p["action_ref"]) ||
+    !isNonEmptyString(p["target_origin"]) ||
+    p["method"] !== "POST" ||
+    !isNonEmptyString(p["fields_hash"]) ||
+    !isNonEmptyString(p["principal_hash"]) ||
+    !isNonEmptyString(p["nonce"]) ||
+    !hasFiniteExpiry(p["expires_at"])
+  ) {
+    throw new Error("payload shape invalid");
+  }
+  return p as unknown as AuthorizationPayload;
+}
+
+function parseSnapshotPayload(raw: string): SnapshotTokenPayload {
+  const p: unknown = JSON.parse(raw);
+  if (!isRecord(p)) throw new Error("payload not object");
+  if (!isNonEmptyString(p["id"]) || !isNonEmptyString(p["owner"]) || !hasFiniteExpiry(p["exp"])) {
+    throw new Error("payload shape invalid");
+  }
+  return p as unknown as SnapshotTokenPayload;
+}
+
 export async function verifyAuthorization(token: string, secret: string): Promise<VerifyResult> {
   const result = await verifyTokenPayload<AuthorizationPayload>(
     token,
     secret,
-    (raw) => JSON.parse(raw) as AuthorizationPayload,
+    parseAuthorizationPayload,
   );
   if (!result.valid || !result.payload) return result;
   if (new Date(result.payload.expires_at).getTime() <= Date.now()) {
@@ -192,7 +240,7 @@ export async function verifySnapshotAccess(
   const result = await verifyTokenPayload<SnapshotTokenPayload>(
     token,
     secret,
-    (raw) => JSON.parse(raw) as SnapshotTokenPayload,
+    parseSnapshotPayload,
   );
   if (!result.valid || !result.payload) return false;
   if (new Date(result.payload.exp).getTime() <= Date.now()) return false;
@@ -212,7 +260,7 @@ export async function verifySnapshotToken(
   const result = await verifyTokenPayload<SnapshotTokenPayload>(
     token,
     secret,
-    (raw) => JSON.parse(raw) as SnapshotTokenPayload,
+    parseSnapshotPayload,
   );
   if (!result.valid || !result.payload) return result;
   if (new Date(result.payload.exp).getTime() <= Date.now()) {

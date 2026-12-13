@@ -51,4 +51,25 @@ describe("ssrf precheck", () => {
     const r = await ssrfCheck("example.com", resolver(["::ffff:127.0.0.1"], []));
     expect(r.decision).toBe("deny");
   });
+
+  // A hard DNS error in one family (e.g. SERVFAIL on resolve4) must fail
+  // closed even when the other family returns public answers.
+  it("denies when one family hard-errors but the other answers public", async () => {
+    const r = await ssrfCheck("example.com", resolver([], ["2606:2800:220:1::1"], true, false));
+    expect(r.decision).toBe("deny");
+    expect(r.reason).toBe("DNS_ERROR");
+    const r6 = await ssrfCheck("example.com", resolver(["93.184.216.34"], [], false, true));
+    expect(r6.decision).toBe("deny");
+    expect(r6.reason).toBe("DNS_ERROR");
+  });
+
+  it("allows single-stack hosts (ENODATA in the missing family)", async () => {
+    const enodata = () => Object.assign(new Error("no data"), { code: "ENODATA" });
+    const v4only: Resolver = {
+      resolve4: (_h, cb) => cb(null, ["93.184.216.34"]),
+      resolve6: (_h, cb) => cb(enodata(), []),
+    };
+    const r = await ssrfCheck("example.com", v4only);
+    expect(r.decision).toBe("allow");
+  });
 });

@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Deterministic HTML → Markdown walker with escaping. Never emits raw
  * HTML, never executes scripts, strips unsafe link schemes, and enforces an output byte
  * cap with explicit truncation reporting. Identical input yields identical output.

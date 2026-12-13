@@ -1,9 +1,11 @@
 /**
- * Responsibility: isolate-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
+ * Responsibility: process-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
  * and per-destination-host buckets plus a global concurrency cap. Buckets are bounded
  * (expired entries are swept, then oldest-first eviction) so key cardinality cannot grow
- * memory indefinitely. Best-effort within a single Worker isolate (no Durable Objects in
- * v1): this is NOT a globally distributed limiter. Rejections map to 429 with Retry-After;
+ * memory indefinitely. Best-effort within a single Node process: this is NOT
+ * a globally distributed limiter. Rejections map to 429 with Retry-After;
  * no limit values are disclosed in response bodies.
  */
 
@@ -56,16 +58,30 @@ export function createRateLimiter(
   const buckets = new Map<string, Window>();
   let concurrency = 0;
 
-  /** Keep bucket memory bounded: sweep expired entries, then evict oldest-first. */
+  /**
+   * Keep bucket memory bounded: sweep expired entries, then evict
+   * oldest-first among EVICTABLE classes only (`anon-ip:`/`ip:`).
+   * Live `key:`/`host:` security buckets are never evicted by a flood of
+   * distinct anonymous IPs (which would reset per-key/per-host windows);
+   * protected classes may exceed the cap rather than lose enforcement.
+   */
+  const isProtected = (bucket: string): boolean =>
+    bucket.startsWith("key:") || bucket.startsWith("host:");
   const boundBuckets = (now: number): void => {
     if (buckets.size < config.maxBuckets) return;
     for (const [bucket, w] of buckets) {
       if (w.resetAt <= now) buckets.delete(bucket);
     }
     while (buckets.size >= config.maxBuckets) {
-      const oldest = buckets.keys().next();
-      if (oldest.done) break;
-      buckets.delete(oldest.value);
+      let evicted = false;
+      for (const oldest of buckets.keys()) {
+        if (!isProtected(oldest)) {
+          buckets.delete(oldest);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
     }
   };
 
@@ -73,6 +89,10 @@ export function createRateLimiter(
     const existing = buckets.get(bucket);
     if (!existing || existing.resetAt <= now) {
       boundBuckets(now);
+      // At cap with only protected buckets left: reject NEW anonymous
+      // buckets instead of evicting live security state. Protected-class
+      // buckets (key:/host:) are admitted beyond the cap.
+      if (buckets.size >= config.maxBuckets && bucket.startsWith("anon-ip:")) return false;
       buckets.set(bucket, { count: 1, resetAt: now + config.windowMs });
       return true;
     }
@@ -125,8 +145,8 @@ let isolateLimiter: RateLimiter | null = null;
 
 /**
  * The limiter shared by the middleware and the outbound fetch path. Module scope (like the
- * robots cache): one instance per Worker isolate, so buckets survive across requests even
- * though `createApp` is built per request. Deliberately isolate-local best-effort.
+ * robots cache): one instance per Node process, so buckets survive across requests.
+ * Deliberately process-local best-effort.
  */
 export function isolateRateLimiter(): RateLimiter {
   if (isolateLimiter === null) isolateLimiter = createRateLimiter(DEFAULT_RATE_LIMIT);

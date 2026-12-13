@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: The one canonical destination policy for normal-page retrieval.
  * Evaluates robots permission for an already-canonicalized destination (origin +
  * pathname + query, preserving existing query-path semantics) via the existing
@@ -38,6 +40,8 @@ export interface DestinationPolicyDeps {
    * Server-defined only; never caller-supplied.
    */
   fetchLimits?: Partial<FetchLimits>;
+  /** Threaded into the robots fetch so single-label hosts allowed by deployment config are not re-rejected there. */
+  allowSingleLabelHosts?: boolean;
 }
 
 /** Build the shared destination policy consulted before every page request hop. */
@@ -62,6 +66,7 @@ export function createDestinationPolicy(
           ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
           ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
           ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
+          ...(deps.allowSingleLabelHosts ? { allowSingleLabelHosts: true } : {}),
         },
       });
       if (robots.allowed) return { allowed: true };

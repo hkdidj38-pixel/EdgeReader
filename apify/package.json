@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "EdgeReader static-only Apify Actor (unmetered). Shared document core + native Node transport + destination policy. No browser, no billing.",
+  "license": "Elastic-2.0",
   "engines": {
     "node": ">=24"
   },
@@ -14,9 +15,11 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
+    "@hono/node-server": "^2.1.11",
     "apify": "4.0.0"
   },
   "devDependencies": {
+    "@types/node": "^24.19.5",
     "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "vitest": "4.1.12"

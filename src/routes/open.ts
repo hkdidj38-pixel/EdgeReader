@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: POST /v1/open — validate request, run the read pipeline, persist a
  * snapshot, and return its signed reference. No fetch/parse/DB logic here.
  */

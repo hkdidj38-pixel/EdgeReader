@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Single ApiError type + code→HTTP status mapping + Hono error middleware
  * (AGENT.md §9). API-level unsupported → HTTP error; page-level limitation → 200 + limits.
  * Never leaks upstream bodies, stack traces, or internal URLs.
@@ -58,12 +60,14 @@ export class ApiError extends Error {
   readonly retryable: boolean;
   readonly details?: Record<string, unknown>;
   readonly snapshotId?: string;
+  readonly retryAfterSec?: number;
 
   constructor(
     code: ErrorCode,
     message: string,
     details?: Record<string, unknown>,
     snapshotId?: string,
+    retryAfterSec?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -72,6 +76,7 @@ export class ApiError extends Error {
     this.retryable = RETRYABLE.has(code);
     if (details) this.details = details;
     if (snapshotId) this.snapshotId = snapshotId;
+    if (retryAfterSec !== undefined) this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -106,6 +111,12 @@ export function validateBody<T>(schema: ZodLike<T>, data: unknown): T {
 export function errorResponse(err: unknown, c: Context): Response {
   const requestId = (c.get("requestId" as never) as string | undefined) ?? "req_unknown";
   if (err instanceof ApiError) {
+    if (err.code === "RATE_LIMITED") {
+      const retryAfterSec = err.retryAfterSec ?? 1;
+      c.header("Retry-After", String(retryAfterSec));
+      c.header("X-RateLimit-Remaining", "0");
+      c.header("X-RateLimit-Reset", String(Math.ceil(Date.now() / 1000) + retryAfterSec));
+    }
     return c.json(toApiErrorBody(err, requestId), err.status as never);
   }
   console.error(

@@ -1,9 +1,11 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: POST /v1/extract — verify snapshot token + ownership + expiry, then run
  * bounded CSS-selector extraction over the stored sanitized content.
  */
 import type { Context } from "hono";
-import type { Env } from "../config";
+import { type Env, resolveSnapshotStore } from "../config";
 import { ApiError, validateBody } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
 import { parseHtml } from "../core/parser";
@@ -17,7 +19,7 @@ export function extractRoute(env: Env) {
     const ownerHash = c.get("ownerHash" as never) as string;
 
     const row = await resolveSnapshotRow(
-      env.DB,
+      resolveSnapshotStore(env),
       env.SERVER_SECRET,
       body.snapshot_id,
       body.snapshot_token,

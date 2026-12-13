@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Hono app construction + middleware only (request-id → size-limit →
  * logging → auth (with anonymous throttle) → rate-limit → routes). No business logic.
  * Auth guards every /v1/* route; /health stays public. Rate limiting runs AFTER auth and
@@ -9,12 +11,17 @@ import { type Env, loadConfig } from "./config";
 import { ApiError, errorResponse } from "./core/errors";
 import { createMCPHandler } from "./mcp/server";
 import { authMiddleware } from "./middleware/auth";
-import { anonymousThrottle, rateLimitMiddleware } from "./middleware/rate-limit";
+import {
+  anonymousThrottle,
+  type ClientIpResolver,
+  rateLimitMiddleware,
+} from "./middleware/rate-limit";
 import { actRoute } from "./routes/act";
 import { authorizeRoute } from "./routes/authorize";
 import { capabilitiesRoute } from "./routes/capabilities";
 import { extractRoute } from "./routes/extract";
 import { openRoute } from "./routes/open";
+import { openapiRoute } from "./routes/openapi";
 import { isolateRateLimiter } from "./security/rate-limit";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -61,9 +68,16 @@ function loggingMiddleware() {
   };
 }
 
-export function createApp(env: Env): Hono {
+export interface CreateAppOptions {
+  trackTask?: <T>(task: Promise<T>) => Promise<T>;
+  /** Trusted client-IP source for rate limiting (Node.js socket address). Default: shared unknown bucket. */
+  clientIpResolver?: ClientIpResolver;
+}
+
+export function createApp(env: Env, options: CreateAppOptions = {}): Hono {
   const app = new Hono();
   const limiter = isolateRateLimiter();
+  const ipResolver = options.clientIpResolver;
 
   app.use("*", async (c, next) => {
     c.set("requestId" as never, `req_${crypto.randomUUID()}` as never);
@@ -91,12 +105,15 @@ export function createApp(env: Env): Hono {
 
   // Auth first: establishes the trusted principal identity. The anonymous throttle gives
   // unauthenticated requests a separate per-IP policy on the denial path.
-  app.use("/v1/*", authMiddleware(env, anonymousThrottle(limiter)));
+  app.use("/v1/*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
 
   // Rate limiting runs on the authenticated principal — never before auth.
-  app.use("/v1/*", rateLimitMiddleware(limiter));
+  app.use("/v1/*", rateLimitMiddleware(limiter, ipResolver));
 
+  // Root also answers the Apify Server Actor readiness probe (GET /).
+  app.get("/", (c) => c.json({ status: "ok", version: "1.0.0" }));
   app.get("/health", (c) => c.json({ status: "ok", version: "1.0.0" }));
+  app.get("/openapi.json", openapiRoute);
   app.get("/v1/capabilities", capabilitiesRoute(env));
 
   app.post("/v1/open", openRoute(env));
@@ -107,10 +124,13 @@ export function createApp(env: Env): Hono {
     app.post("/v1/authorize", authorizeRoute(env));
   }
 
-  // MCP endpoint — auth guards /mcp* routes as well.
-  app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter)));
+  // MCP endpoint — auth guards /mcp* routes as well, followed by the same
+  // authenticated per-key/per-IP rate limiting and concurrency cap as REST
+  // (previously MCP bypassed rateLimitMiddleware entirely).
+  app.use("/mcp*", authMiddleware(env, anonymousThrottle(limiter, ipResolver)));
+  app.use("/mcp*", rateLimitMiddleware(limiter, ipResolver));
 
-  const mcpHandler = createMCPHandler(env);
+  const mcpHandler = createMCPHandler(env, options.trackTask);
   const handleMcp = (c: Context) => mcpHandler(c.req.raw, c.get("ownerHash") as string);
   app.all("/mcp", handleMcp);
   app.all("/mcp/*", handleMcp);

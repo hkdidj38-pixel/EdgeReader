@@ -66,24 +66,37 @@ describe("rate limiter identity buckets", () => {
     expect(limiter.checkIdentity("k", "ip").allowed).toBe(true);
   });
 
-  it("bounds bucket memory: expired entries are swept, then oldest-first eviction", () => {
+  it("bounds bucket memory: expired swept, evictable evicted, protected retained", () => {
     let now = 0;
     const limiter = createRateLimiter(tinyConfig({ maxBuckets: 4, perKey: 100 }), () => now);
-    // Fill 4 buckets.
+    // Fill: key:a, ip:ip1, key:b, ip:ip2 — host inserts evict oldest
+    // evictable (ip:) buckets, keeping the count at the cap.
     limiter.checkIdentity("a", "ip1");
     limiter.checkIdentity("b", "ip2");
     limiter.checkHost("h1.example");
     limiter.checkHost("h2.example");
     expect(limiter.bucketCount()).toBe(4);
-    // A 5th bucket evicts the oldest (a / ip1).
+    // All remaining buckets are protected (key:/host:): a new identity is
+    // admitted beyond the cap rather than evicting live security buckets.
     limiter.checkIdentity("c", "ip3");
-    expect(limiter.bucketCount()).toBe(4);
-    // "a"'s bucket was evicted, so owner a gets a fresh window (allowed again).
+    expect(limiter.bucketCount()).toBe(6);
     expect(limiter.checkIdentity("a", "ip1").allowed).toBe(true);
     // Advancing time past the window and adding a bucket sweeps expired entries first.
     now += 61_000;
     limiter.checkIdentity("d", "ip4");
     expect(limiter.bucketCount()).toBeLessThanOrEqual(4);
+  });
+
+  // Flood resistance: a burst of distinct anonymous IPs must not evict a
+  // live per-key bucket (which would reset that owner's window).
+  it("anonymous flood cannot evict a live per-key bucket", () => {
+    const limiter = createRateLimiter(tinyConfig({ maxBuckets: 4, perKey: 2, perIp: 100 }));
+    expect(limiter.checkIdentity("victim", "203.0.113.9").allowed).toBe(true);
+    expect(limiter.checkIdentity("victim", "203.0.113.9").allowed).toBe(true);
+    expect(limiter.checkIdentity("victim", "203.0.113.9").allowed).toBe(false);
+    for (let i = 0; i < 32; i++) limiter.checkAnonymous(`198.51.100.${i}`);
+    // Victim's bucket survived the flood: still denied in this window.
+    expect(limiter.checkIdentity("victim", "203.0.113.9").allowed).toBe(false);
   });
 
   it("enforces the concurrency cap", () => {

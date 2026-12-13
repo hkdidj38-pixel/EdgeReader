@@ -192,14 +192,6 @@ Base S5.2 head `bc54827991a64880bd7b13b87bfe3ce345f6f702` (PR #21). Branch `rele
 
 **Decisions:** A Static local release candidate **GO**. B Static hosted validation **PENDING** (owner authorization + private hosted run). C Static commercial publication **PENDING** (B + pricing approval). D Fixture-gated hybrid **GO**. E Arbitrary-URL hybrid **NO-GO**. Rollback: revert S6-A commits (docs/config/CI/hardening only; no runtime behavior change for static default path beyond the existsSync gate check).
 
-## S6.1 integration candidate (static closure, strategy B)
-
-Candidate branch `integration/static-release-candidate-v0.1` from `aad297725dbbad07b1455a90d34c68537dbf656c` (post-#18 tree; ancestry main→#14→#15→#16→#17→#18) plus selective S6-A artifacts (release docs/config/check, classifier vectors TS side, `runtime-static` stage, docs records). Browser PRs #19–#21 are intentionally **excluded** (no `apify/browser/`, adapter, or hybrid code in the tree; input schema exposes `static` only) — smallest safe candidate; browser stack remains independently mergeable afterwards. PR #17's red CI is resolved by construction (candidate starts from the post-fix tree; no failing intermediate proposed for merge — see `docs/release/INTEGRATION-PLAN.md` fold-in step for the stacked-PR path).
-
-Candidate gate (local, Node 24.22.1): lint 0 (70 files), typecheck ×4 lanes 0, worker **272/272** (incl. vectors conformance), security **87/87**, transport 25, policy 26, document node lane, dry-run 0 (1,674.48 KiB), apify ci/typecheck/**28/28** (browser-specific suites absent by design on the static closure — reconciled: static coverage identical to S4.1's 28; no static assertion removed), build 0, `check-static-release` ok, `bench:memory` peaks ≤178 MiB (dense worst; batch-100 plateau). Billing inactivity: zero `charge` references in `apify/src`/`src` (grep-verified); only `dataset.pushData(item)` without event name exists. Docker/image verification via candidate CI (static target build + isolation + 256 MiB run); local Docker unavailable.
-
-Decisions: **A Static local release candidate: GO. B Hosted validation: PENDING owner authorization. C Publication: PENDING. D Fixture hybrid: GO (stack branches). E Arbitrary-URL hybrid: NO-GO.**
-
 ## Experimental static and billing behavior
 
 - Pure core typechecked with Node 24 and Web types. Existing orchestration does not: [configuration](../../src/config.ts) and [snapshot storage](../../src/storage/snapshots.ts) use Worker D1, and the current fetch pipeline includes a stream type mismatch on the Node-only lane.

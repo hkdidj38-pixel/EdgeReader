@@ -125,6 +125,7 @@ describe("input validation", () => {
 
   it.each([
     ["browser mode", { urls: ["https://example.com/"], mode: "browser" }],
+    ["hybrid mode", { urls: ["https://example.com/"], mode: "hybrid" }],
     ["custom headers", { urls: ["https://example.com/"], headers: { Cookie: "x" } }],
     ["policy override", { urls: ["https://example.com/"], robotsPolicy: "fail_open_on_unreachable" }],
     ["limit override", { urls: ["https://example.com/"], timeoutMs: 1 }],

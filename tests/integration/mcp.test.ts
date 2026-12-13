@@ -2,22 +2,13 @@
  * Responsibility: MCP Streamable HTTP integration tests — stateless transport through
  * full Hono middleware chain. Offline, no live network calls.
  */
-import { applyD1Migrations, env, SELF } from "cloudflare:test";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import m1 from "../../migrations/0001_initial.sql?raw";
-import m2 from "../../migrations/0002_authorization_tokens.sql?raw";
-import m3 from "../../migrations/0003_snapshot_content_html.sql?raw";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApp } from "../../src/app";
+import { resetIsolateRateLimiterForTests } from "../../src/security/rate-limit";
+import { env as harnessEnv, SELF } from "../helpers/node-harness";
 
 const ORIGIN = "https://93.184.216.34";
-const DB = (env as unknown as { DB: D1Database }).DB;
-
-function splitSql(sql: string): string[] {
-  return sql
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
 
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>MCP Test Page</title></head><body><article><h1>MCP Heading</h1><p>Body paragraph for MCP integration test.</p><a href="/next">Next</a></article></body></html>`;
 const NEXT = `<!doctype html><html><head><title>Next</title></head><body><article><h1>Next Heading</h1><p>Next body content.</p></article></body></html>`;
@@ -46,14 +37,6 @@ const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
     return new Response("private", { status: 200, headers: { "content-type": "text/html" } });
   }
   return new Response("not found", { status: 404 });
-});
-
-beforeAll(async () => {
-  await applyD1Migrations(DB, [
-    { name: "0001_initial", queries: splitSql(m1) },
-    { name: "0002_authorization_tokens", queries: splitSql(m2) },
-    { name: "0003_snapshot_content_html", queries: splitSql(m3) },
-  ]);
 });
 
 beforeEach(() => {
@@ -299,14 +282,101 @@ describe("MCP /mcp endpoint — stateless Streamable HTTP", () => {
       }),
     });
   });
+
+  // Authenticated MCP rate limiting (parity with REST /v1/*): the isolate
+  // limiter is reset around this test so its 61 requests cannot leak into
+  // neighboring tests sharing the per-key bucket.
+  it("authenticated MCP calls are rate limited like REST (429)", async () => {
+    resetIsolateRateLimiterForTests();
+    try {
+      let lastStatus = 0;
+      for (let i = 0; i < 61; i++) {
+        const res = await mcpRequest(jsonRpc(i, "tools/list"));
+        lastStatus = res.status;
+        await res.text();
+      }
+      expect(lastStatus).toBe(429);
+    } finally {
+      resetIsolateRateLimiterForTests();
+    }
+  }, 30_000);
+
+  it("MCP arg schemas enforce REST length caps before handlers run", async () => {
+    const res = await mcpRequest(
+      jsonRpc(9, "tools/call", {
+        name: "edge_extract",
+        arguments: {
+          snapshot_id: "x".repeat(201),
+          snapshot_token: "t",
+          selectors: ["h1"],
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text.toLowerCase()).toContain("error");
+    expect(text).not.toContain("Snapshot not found");
+  });
+
+  it("MCP sanitizes non-ApiError internals to a generic UPSTREAM_FAILURE", async () => {
+    const brokenApp = createApp({ ...harnessEnv, STORE: undefined as never });
+    const res = await brokenApp.fetch(
+      new Request("https://edge-reader.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-api-key",
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify(
+          jsonRpc(5, "tools/call", {
+            name: "edge_open",
+            arguments: { url: `${ORIGIN}/page` },
+          }),
+        ),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain("UPSTREAM_FAILURE");
+    expect(text).not.toContain("STORE not configured");
+  });
 });
 
 describe("MCP edge_authorize conditional visibility", () => {
-  // This test would need a separate worker env with POST_FORMS=authorized_only
-  // For now we verify the logic in server.ts handles it correctly via unit test
-  it("server registers edge_authorize only when POST_FORMS=authorized_only", async () => {
-    // The conditional is in server.ts — covered by typecheck and logic review
-    // Integration test would require spinning up a second worker instance
-    expect(true).toBe(true);
+  async function listTools(postForms: string): Promise<string[]> {
+    resetIsolateRateLimiterForTests();
+    const app = createApp({ ...harnessEnv, POST_FORMS: postForms });
+    const call = async (payload: unknown): Promise<Record<string, unknown>> => {
+      const res = await app.fetch(
+        new Request("https://edge-reader.test/mcp", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-api-key",
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify(payload),
+        }),
+      );
+      expect(res.status).toBe(200);
+      return parseSSEResponse(res);
+    };
+    await call(
+      jsonRpc(1, "initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: {} },
+        clientInfo: { name: "test", version: "1.0" },
+      }),
+    );
+    const list = await call(jsonRpc(2, "tools/list"));
+    return (list as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+  }
+
+  it("registers edge_authorize only when POST_FORMS=authorized_only", async () => {
+    expect(await listTools("disabled")).not.toContain("edge_authorize");
+    const enabled = await listTools("authorized_only");
+    expect(enabled).toContain("edge_authorize");
+    expect(enabled).toContain("edge_open");
   });
 });

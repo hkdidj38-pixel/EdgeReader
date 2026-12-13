@@ -44,6 +44,16 @@ describe("parser", () => {
     expect("error" in m).toBe(true);
   });
 
+  it.each(["script", "style"])("counts %s elements and checks their depth", (tag) => {
+    const element = `<${tag}></${tag}>`;
+    expect(parseHtml(`<div>${element}</div>`)).toMatchObject({
+      elementCount: 2,
+      maxDepth: 2,
+    });
+    const deep = parseHtml("<div>".repeat(MAX_DEPTH) + element + "</div>".repeat(MAX_DEPTH));
+    expect(deep).toEqual({ error: { code: "RESOURCE_LIMIT_EXCEEDED" } });
+  });
+
   it("rejects excessive DOM with RESOURCE_LIMIT_EXCEEDED", () => {
     let html = "<html><body>";
     for (let i = 0; i < 12000; i++) html += `<div><span>${i}</span></div>`;

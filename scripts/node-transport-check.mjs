@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
 // Native Node 24 verification for the S2 raw HTTP transport (fixture-only).
 //
 // Two levels, both against a controlled localhost server (no external network):

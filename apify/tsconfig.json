@@ -16,7 +16,11 @@
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "hono": ["../node_modules/hono"],
+      "hono/*": ["../node_modules/hono/*"]
+    }
   },
   "include": ["src", "tests"]
 }

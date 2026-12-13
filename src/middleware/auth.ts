@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: API-key auth middleware guarding every /v1/* route. Accepts
  * `Authorization: Bearer <key>` or `X-Api-Key: <key>`, SHA-256 hashes the presented
  * key, and compares it (case-insensitive hex) against the deployment's

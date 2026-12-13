@@ -1,6 +1,12 @@
 /**
- * Responsibility: Env parsing: limits, egress_mode, robots_policy, post_forms. Deployment config only; no per-request overrides.
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
+ * Runtime configuration and injected storage and pinned transport.
  */
+
+import type { BodyDecoder } from "./core/body-codec";
+import type { FetchLimits, TransportFn } from "./core/fetcher";
+import type { SnapshotStore } from "./storage/store";
 
 export type PostFormsMode = "disabled" | "authorized_only";
 export type RobotsPolicy = "fail_closed" | "fail_open_on_unreachable";
@@ -14,9 +20,12 @@ export interface Config {
   snapshotTtlSeconds: number;
 }
 
-/** Worker bindings + vars (wrangler.toml [vars] + secrets + D1). */
+/** Deployment variables and runtime wiring. */
 export interface Env {
-  DB: D1Database;
+  STORE?: SnapshotStore;
+  transportFn?: TransportFn;
+  decodeBody?: BodyDecoder;
+  fetchLimits?: Partial<FetchLimits>;
   API_KEYS_HASHED: string;
   SERVER_SECRET: string;
   POST_FORMS: string;
@@ -24,6 +33,12 @@ export interface Env {
   EGRESS_MODE: string;
   ALLOW_SINGLE_LABEL_HOSTS: string;
   SNAPSHOT_TTL_SECONDS: string;
+}
+
+/** Resolve the injected snapshot store, failing closed if absent. */
+export function resolveSnapshotStore(env: Env): SnapshotStore {
+  if (env.STORE) return env.STORE;
+  throw new Error("Missing snapshot store: set STORE.");
 }
 
 export function loadConfig(env: Env): Config {

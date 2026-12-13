@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: MCP (Model Context Protocol) adapter exposing Edge Reader capabilities
  * as MCP tools. Thin adapter — same auth, same schemas, same logic as REST.
  * Uses SDK v2 with WebStandardStreamableHTTPServerTransport.
@@ -12,41 +14,46 @@ import {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Env } from "../config";
-import { loadConfig } from "../config";
+import { loadConfig, resolveSnapshotStore } from "../config";
 import { ApiError } from "../core/errors";
 import { extractSelectors } from "../core/extractor";
 import { fetchPage } from "../core/fetcher";
-import { openUrl, persistSignedSnapshot, processDocument } from "../core/pipeline";
+import {
+  fetchFailureToApiError,
+  openUrl,
+  pageFetchOptionsFromEnv,
+  persistSignedSnapshot,
+  processDocument,
+} from "../core/pipeline";
 import { MAX_REQUEST_BODY_BYTES } from "../core/request-body";
 import { canonicalize } from "../core/url-policy";
+import { AUTHORIZATION_TTL_MS, hashFields } from "../security/authorization";
 import {
-  AUTHORIZATION_TTL_MS,
-  hashFields,
-  mintAuthorization,
-  sha256Hex,
-  verifyAuthorization,
-} from "../security/authorization";
-import { createDestinationPolicy } from "../security/destination-policy";
-import { resolveSnapshotRow } from "../storage/snapshot-access";
-import { getSnapshotRow, rowToSnapshot } from "../storage/snapshots";
+  consumeBoundAuthorization,
+  mintAndPersistAuthorization,
+  resolveSnapshotRow,
+} from "../storage/snapshot-access";
+import { rowToSnapshot } from "../storage/store";
 
+// Arg schemas mirror the REST zod/mini caps (src/schemas/*) so both
+// surfaces bound every identifier/token field identically.
 const OpenArgsSchema = z.object({ url: z.string().max(8192) });
 const ExtractArgsSchema = z.object({
-  snapshot_id: z.string(),
-  snapshot_token: z.string(),
+  snapshot_id: z.string().max(200),
+  snapshot_token: z.string().max(4096),
   selectors: z.array(z.string().max(1000)).min(1).max(20),
   max_results: z.number().int().min(1).max(100).default(100),
 });
 const ActArgsSchema = z.object({
-  snapshot_id: z.string(),
-  snapshot_token: z.string(),
-  action_ref: z.string(),
+  snapshot_id: z.string().max(200),
+  snapshot_token: z.string().max(4096),
+  action_ref: z.string().max(200),
   fields: z.record(z.string(), z.string()).default({}),
-  authorization_token: z.string().optional(),
+  authorization_token: z.string().max(8192).optional(),
 });
 const AuthorizeArgsSchema = z.object({
-  snapshot_id: z.string(),
-  action_ref: z.string(),
+  snapshot_id: z.string().max(200),
+  action_ref: z.string().max(200),
   fields: z.record(z.string(), z.string()),
 });
 
@@ -54,8 +61,29 @@ function toMCPError(err: ApiError) {
   return {
     code: err.code,
     message: err.message,
+    retryable: err.retryable,
+    ...(err.retryAfterSec !== undefined ? { retry_after: err.retryAfterSec } : {}),
     ...(err.details ? { details: err.details } : {}),
   };
+}
+
+/**
+ * Map tool failures to MCP errors without leaking internals: ApiErrors keep
+ * their structured code/message (plus retry metadata, REST parity);
+ * anything else becomes a generic UPSTREAM_FAILURE — raw exception text
+ * (store errors, config errors) never reaches the client.
+ */
+function toolError(err: unknown): Error {
+  if (err instanceof ApiError) {
+    return new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
+  }
+  console.error(JSON.stringify({ event: "mcp-tool-internal-error", code: "INTERNAL" }));
+  return new Error(
+    JSON.stringify({
+      isError: true,
+      error: { code: "UPSTREAM_FAILURE", message: "Internal error", retryable: false },
+    }),
+  );
 }
 
 function makeResult(data: unknown): CallToolResult {
@@ -71,7 +99,7 @@ async function handleOpen(env: Env, args: z.infer<typeof OpenArgsSchema>, ownerH
 
 async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, ownerHash: string) {
   const row = await resolveSnapshotRow(
-    env.DB,
+    resolveSnapshotStore(env),
     env.SERVER_SECRET,
     args.snapshot_id,
     args.snapshot_token,
@@ -95,8 +123,9 @@ async function handleExtract(env: Env, args: z.infer<typeof ExtractArgsSchema>, 
 
 async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHash: string) {
   const config = loadConfig(env);
+  const store = resolveSnapshotStore(env);
   const row = await resolveSnapshotRow(
-    env.DB,
+    store,
     env.SERVER_SECRET,
     args.snapshot_id,
     args.snapshot_token,
@@ -139,35 +168,15 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
     if (config.postForms !== "authorized_only" || !args.authorization_token) {
       throw new ApiError("AUTHORIZATION_REQUIRED", "POST requires a valid authorization token.");
     }
-    const verified = await verifyAuthorization(args.authorization_token, env.SERVER_SECRET);
-    if (!verified.valid || !verified.payload)
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization token invalid.");
-    const tokenHash = await sha256Hex(args.authorization_token);
-    const fieldsHash = await hashFields(fields);
-    const stored = await env.DB.prepare(
-      `SELECT snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used
-       FROM authorization_tokens WHERE token_hash=?`,
-    )
-      .bind(tokenHash)
-      .first<Record<string, unknown>>();
-    if (
-      !stored ||
-      stored.snapshot_id !== args.snapshot_id ||
-      stored.action_ref !== action.ref ||
-      stored.target_origin !== action.target_origin ||
-      stored.method !== "POST" ||
-      stored.fields_hash !== fieldsHash ||
-      stored.principal_hash !== ownerHash
-    ) {
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization binding mismatch.");
-    }
-    const consumed = await env.DB.prepare(
-      `UPDATE authorization_tokens SET used=1 WHERE token_hash=? AND used=0 AND expires_at > ?`,
-    )
-      .bind(tokenHash, new Date().toISOString())
-      .run();
-    if ((consumed.meta?.changes ?? 0) !== 1)
-      throw new ApiError("AUTHORIZATION_INVALID", "Authorization already used or expired.");
+    await consumeBoundAuthorization(
+      store,
+      env.SERVER_SECRET,
+      args.authorization_token,
+      args.snapshot_id,
+      action,
+      fields,
+      ownerHash,
+    );
     method = "POST";
     targetUrl = action.target_url;
     requestBody = new URLSearchParams(fields).toString();
@@ -180,25 +189,12 @@ async function handleAct(env: Env, args: z.infer<typeof ActArgsSchema>, ownerHas
 
   // Shared destination policy (robots) evaluated by the fetcher before the
   // initial request and every redirect destination — identical to REST /v1/act.
-  const fetched = await fetchPage(target.toString(), {
-    method,
-    body: requestBody ?? "",
-    destinationPolicy: createDestinationPolicy({ robotsPolicy: config.robotsPolicy }),
-  });
+  const fetched = await fetchPage(
+    target.toString(),
+    pageFetchOptionsFromEnv(env, { method, body: requestBody ?? "" }),
+  );
   if (!fetched.ok) {
-    const map: Record<string, ApiError["code"]> = {
-      INVALID_INPUT: "INVALID_INPUT",
-      UNSUPPORTED_CONTENT_TYPE: "UNSUPPORTED_CONTENT_TYPE",
-      UPSTREAM_FAILURE: "UPSTREAM_FAILURE",
-      TIMEOUT: "TIMEOUT",
-      RESOURCE_LIMIT_EXCEEDED: "RESOURCE_LIMIT_EXCEEDED",
-      ROBOTS_DISALLOWED: "ROBOTS_DISALLOWED",
-      ROBOTS_UNREACHABLE: "ROBOTS_UNREACHABLE",
-    };
-    throw new ApiError(
-      map[fetched.code] ?? "UPSTREAM_FAILURE",
-      `Act fetch failed: ${fetched.code}`,
-    );
+    throw fetchFailureToApiError(fetched, `Act fetch failed: ${fetched.code}`);
   }
 
   const fetchedAt = new Date().toISOString();
@@ -223,7 +219,8 @@ async function handleAuthorize(
   args: z.infer<typeof AuthorizeArgsSchema>,
   ownerHash: string,
 ) {
-  const row = await getSnapshotRow(env.DB, args.snapshot_id, ownerHash);
+  const store = resolveSnapshotStore(env);
+  const row = await store.getSnapshotRow(args.snapshot_id, ownerHash);
   if (!row) throw new ApiError("SNAPSHOT_NOT_FOUND", "Snapshot not found.");
   const snapshot = rowToSnapshot(row);
   const action = snapshot.actions.find((a) => a.ref === args.action_ref);
@@ -235,7 +232,7 @@ async function handleAuthorize(
 
   const fieldsHash = await hashFields(args.fields);
   const expiresAt = new Date(Date.now() + AUTHORIZATION_TTL_MS).toISOString();
-  const minted = await mintAuthorization(env.SERVER_SECRET, {
+  const minted = await mintAndPersistAuthorization(store, env.SERVER_SECRET, {
     snapshot_id: args.snapshot_id,
     action_ref: action.ref,
     target_origin: action.target_origin,
@@ -246,26 +243,13 @@ async function handleAuthorize(
     expires_at: expiresAt,
   });
 
-  await env.DB.prepare(
-    `INSERT INTO authorization_tokens (token_hash, snapshot_id, action_ref, target_origin, method, fields_hash, principal_hash, expires_at, used)
-     VALUES (?,?,?,?,?,?,?,?,0)`,
-  )
-    .bind(
-      minted.tokenHash,
-      minted.payload.snapshot_id,
-      minted.payload.action_ref,
-      minted.payload.target_origin,
-      minted.payload.method,
-      minted.payload.fields_hash,
-      minted.payload.principal_hash,
-      minted.payload.expires_at,
-    )
-    .run();
-
   return makeResult({ authorization_token: minted.token, expires_at: expiresAt });
 }
 
-export function createMCPHandler(env: Env) {
+export function createMCPHandler(
+  env: Env,
+  trackTask: <T>(task: Promise<T>) => Promise<T> = (task) => task,
+): (request: Request, ownerHash: string) => Promise<Response> {
   return async (request: Request, ownerHash: string): Promise<Response> => {
     // Create fresh server + transport per request (stateless)
     const server = new McpServer({ name: "edge-reader", version: "1.0.0" });
@@ -280,11 +264,9 @@ export function createMCPHandler(env: Env) {
       },
       async ({ url }) => {
         try {
-          return await handleOpen(env, { url }, ownerHash);
+          return await trackTask(handleOpen(env, { url }, ownerHash));
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -298,15 +280,11 @@ export function createMCPHandler(env: Env) {
       },
       async ({ snapshot_id, snapshot_token, selectors, max_results }) => {
         try {
-          return await handleExtract(
-            env,
-            { snapshot_id, snapshot_token, selectors, max_results },
-            ownerHash,
+          return await trackTask(
+            handleExtract(env, { snapshot_id, snapshot_token, selectors, max_results }, ownerHash),
           );
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -320,15 +298,15 @@ export function createMCPHandler(env: Env) {
       },
       async ({ snapshot_id, snapshot_token, action_ref, fields, authorization_token }) => {
         try {
-          return await handleAct(
-            env,
-            { snapshot_id, snapshot_token, action_ref, fields, authorization_token },
-            ownerHash,
+          return await trackTask(
+            handleAct(
+              env,
+              { snapshot_id, snapshot_token, action_ref, fields, authorization_token },
+              ownerHash,
+            ),
           );
         } catch (err) {
-          if (err instanceof ApiError)
-            throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-          throw err;
+          throw toolError(err);
         }
       },
     );
@@ -344,11 +322,11 @@ export function createMCPHandler(env: Env) {
         },
         async ({ snapshot_id, action_ref, fields }) => {
           try {
-            return await handleAuthorize(env, { snapshot_id, action_ref, fields }, ownerHash);
+            return await trackTask(
+              handleAuthorize(env, { snapshot_id, action_ref, fields }, ownerHash),
+            );
           } catch (err) {
-            if (err instanceof ApiError)
-              throw new Error(JSON.stringify({ isError: true, error: toMCPError(err) }));
-            throw err;
+            throw toolError(err);
           }
         },
       );

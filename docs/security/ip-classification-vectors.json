@@ -432,6 +432,26 @@
     {
       "ip": "2001:4860:4860::8844",
       "blocked": false
+    },
+    {
+      "ip": "::7f00:1",
+      "blocked": true
+    },
+    {
+      "ip": "::127.0.0.1",
+      "blocked": true
+    },
+    {
+      "ip": "0:0:0:0:0:0:7f00:1",
+      "blocked": true
+    },
+    {
+      "ip": "::ffff:0:1",
+      "blocked": true
+    },
+    {
+      "ip": "::1:0:0:0:0",
+      "blocked": false
     }
   ]
 }

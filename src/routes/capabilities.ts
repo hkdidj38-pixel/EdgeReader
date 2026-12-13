@@ -1,4 +1,6 @@
 /**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: GET /v1/capabilities — accurate machine-readable capability + limits +
  * SSRF residual-risk contract (AGENT.md §10). Advertises only implemented behaviour.
  */
@@ -37,7 +39,10 @@ export function capabilitiesRoute(env: Env) {
         cross_origin_post: false,
       },
       limits: {
-        max_decompressed_bytes: DEFAULT_FETCH_LIMITS.maxDecompressedBytes,
+        max_decompressed_bytes:
+          env.fetchLimits?.maxDecompressedBytes ?? DEFAULT_FETCH_LIMITS.maxDecompressedBytes,
+        max_compressed_bytes:
+          env.fetchLimits?.maxCompressedBytes ?? DEFAULT_FETCH_LIMITS.maxCompressedBytes,
         max_redirects: DEFAULT_FETCH_LIMITS.maxRedirects,
         total_timeout_ms: DEFAULT_FETCH_LIMITS.totalTimeoutMs,
         snapshot_ttl_seconds: config.snapshotTtlSeconds,
@@ -55,7 +60,7 @@ export function capabilitiesRoute(env: Env) {
           "redirect_destination_robots_enforcement",
         ],
         residual_risk:
-          "DNS rebinding / TOCTOU cannot be fully eliminated with Workers fetch() alone",
+          "SSRF protections are defense in depth; transport configuration and destination behavior remain security-critical",
       },
       trust: {
         page_content: "untrusted",
