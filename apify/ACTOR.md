@@ -1,6 +1,6 @@
 # EdgeReader Static
 
-Static web extraction for AI agents: give it URLs, get clean Markdown, page metadata, and an action map for every page — fetched through a security gauntlet (URL canonicalization, SSRF/DNS checks, robots.txt, redirect revalidation, connection-time IP pinning), never through a browser.
+A lightweight, security-oriented static web access runtime for AI agents, providing Markdown extraction, structured navigation, REST, MCP and batch processing. Give it URLs, get clean Markdown, page metadata, and an action map for every page — fetched through a security gauntlet (URL canonicalization, SSRF/DNS checks, robots.txt, redirect revalidation, connection-time IP pinning), never through a browser. It is not a full browser, search engine, or JavaScript rendering service.
 
 ## What it does
 
@@ -59,5 +59,7 @@ The same Actor also serves HTTP requests (Server Actor / standby mode). The batc
 
 - Endpoints: `POST /v1/open`, `POST /v1/act`, `POST /v1/extract`, `GET /v1/capabilities`, `GET /health`, `GET /openapi.json`, and MCP at `/mcp` (tools `edge_open`, `edge_act`, `edge_extract`; `edge_authorize` only in operator-enabled authorized POST mode, which is off by default).
 - Authentication: the platform validates your Apify token before requests reach the Actor. EdgeReader additionally requires its own API key — send it as the `X-Api-Key` header (the platform consumes `Authorization: Bearer` for the Apify token; if you use `Authorization` for EdgeReader, put the Apify token in `X-Apify-Authorization` instead). Snapshots are owner-scoped to that key with HMAC-signed tokens. Hosted platform authentication and owner isolation have not yet been independently verified — do not remove the application API-key check.
-- Persistence: snapshots are stored in local SQLite. They are not guaranteed to survive container replacement. Single-use POST authorization tokens are invalidated before the server starts; this setup requires a single server instance.
+- Persistence: snapshots are stored in local SQLite. They are not guaranteed to survive container replacement, idle stop, or platform run migration. Single-use POST authorization tokens are invalidated before the server starts; this setup requires a single server instance.
 - Form submission stays disabled unless the operator enables `POST_FORMS=authorized_only` (single-use HMAC-bound tokens still apply; sensitive forms remain denied).
+- MCP clients (e.g. Kilo Code): point the client at `<server-interface-url>/mcp` with headers `Authorization: Bearer <APIFY_API_TOKEN>` (consumed by the platform) and `X-Api-Key: <EDGEREADER_CLIENT_KEY>`. A copy-paste Kilo Code template and the full hosted-validation checklist are in the repository's `docs/release/HOSTED-VALIDATION.md`.
+- Pricing: no pay-per-event charging is configured in this codebase; runs consume platform usage (compute/storage) billed to the run owner's account. Any future pricing requires measured hosted costs and a separate owner decision.
