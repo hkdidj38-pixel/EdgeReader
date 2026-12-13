@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: bounded request-body reading for JSON routes — streams the body with a
  * hard cap on ACTUAL bytes consumed (not just the declared Content-Length) and cancels
  * the stream the moment the cap is exceeded. The app-level middleware keeps only the

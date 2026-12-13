@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+// Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
 // Native Node 24 verification for S3 shared destination enforcement (fixture-only).
 //
 // Part A — shared policy through the real fetcher loop (fake page transport +

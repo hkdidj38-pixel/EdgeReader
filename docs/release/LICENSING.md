@@ -1,85 +1,113 @@
 # Licensing migration audit — MIT → Elastic License 2.0
 
-Status: applied on PR #27 branch (not merged). Owner approval to merge
-remains outstanding; merge/deploy/publish are not authorized by this doc.
+Status: applied on PR #27 branch (not merged). This document records the
+audit and the owner's licensing authorization. It is not legal advice;
+merge/deploy/publish remain subject to separate owner approval.
 
-## Findings (main vs PR #27 before this change)
+## Owner authorization (recorded 2026-12-12)
 
-- `LICENSE` was byte-identical MIT on `main` and on PR #27
-  (`git diff origin/main HEAD -- LICENSE` empty): merging #27 as-is
-  would have retained MIT. This change replaces it on the #27 branch,
-  so the merge tree carries ELv2, not MIT.
-- Neither `package.json` (root or `apify/`) declared a license field.
-- `apify/browser/Cargo.toml` (project-owned bridge crate) declared MIT;
-  vendored `oxibrowser-core`/`oxibrowser-render` declare MIT upstream.
+The repository owner and maintainer, **yuvraj Singh (hkdidj38-pixel)**,
+authorizes the migration of project-owned code from MIT to the Elastic
+License 2.0 (ELv2), to the extent the owner possesses the necessary
+relicensing rights. The owner states that **Codex, Vibe, Kilo Code and
+Dot were AI engineering tools operating under the owner's direction**
+during development of this project, and that the presence of AI coding
+agent identities in Git history must not by itself be treated as an
+unresolved external human contributor conflict.
 
-## Changes applied
+Git authorship is preserved exactly as-is (no history rewrite, no
+authorship concealment). This authorization is the owner's statement of
+rights; it is **distinguished from independently verified legal
+ownership**, which this audit does not claim (see Remaining
+uncertainties).
 
-- `LICENSE`: official Elastic License 2.0 text. Source: Elastic's
-  licensing page (`https://www.elastic.co/licensing/elastic-license`),
-  cross-verified token-identical (modulo whitespace) against the SPDX
-  canonical plain text (`spdx/license-list-data`, `Elastic-2.0.txt`,
-  sha256 of fetched SPDX file
+## What changed
+
+- `LICENSE`: owner's copyright line from the latest `main`
+  (`Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel)`, main commits
+  `3048f5d`/`1527101`) followed by the official Elastic License 2.0
+  text. Source: Elastic's licensing page
+  (`https://www.elastic.co/licensing/elastic-license`), cross-verified
+  token-identical (modulo whitespace) against the SPDX canonical plain
+  text (`spdx/license-list-data`, `Elastic-2.0.txt`, sha256 of fetched
+  SPDX file
   `6448026f2e06ab3da9ed8ddda686694bba37179e88db92dea6d4aab516c957ea`).
-  The LICENSE file itself is unmodified license text (no added copyright
-  line inside it).
-- SPDX identifier `Elastic-2.0` added: root `package.json`,
-  `apify/package.json`, Apify Actor description (`apify/.actor/actor.json`),
-  bridge crate (`apify/browser/Cargo.toml` → `Elastic-2.0`), README
-  Licensing section, and `SPDX-License-Identifier: Elastic-2.0` headers
-  on project-owned sources (`src/`, `apify/src/`, `scripts/`,
-  `apify/browser/src/main.rs`), copyright `(c) 2026 hkdidj38-pixel`.
+  Merge resolution (PR #27): main carried only a 74-byte LICENSE stub
+  (copyright line + `...`); the PR carried the full text. Semantic
+  resolution kept the owner's copyright line and the full official text.
+- SPDX identifier `Elastic-2.0`: root `package.json`, `apify/package.json`,
+  Actor config (`apify/.actor/actor.json`), bridge crate
+  (`apify/browser/Cargo.toml`), container image labels
+  (`org.opencontainers.image.licenses` in `apify/Dockerfile` runtime
+  stages), README Licensing section, and
+  `SPDX-License-Identifier: Elastic-2.0` headers on project-owned
+  sources (`src/`, `apify/src/`, `scripts/`, `apify/browser/src/main.rs`),
+  copyright `(c) 2026 yuvraj Singh (hkdidj38-pixel)`.
 - EdgeReader is described as **source-available**, not OSI-approved
-  open source, in README / Actor config / this document.
+  open source, in README / Actor config / this document. Objective
+  (owner-stated): keep source publicly accessible while protecting
+  commercial value against unauthorized hosted-service redistribution
+  prohibited by ELv2.
 
-## Preserved third-party licensing (untouched)
+## Third-party license inventory (preserved, untouched)
 
 - Vendored OxiBrowser (`apify/browser/vendor/**`): MIT, copyright
   project-oxi contributors — `UPSTREAM-LICENSE` and vendor manifests
-  unchanged (verified: no diff under `vendor/`).
-- npm/Rust dependencies retain their own licenses; moving the project
-  license does not relicense dependencies. The production bundle's
-  dependency notices are those of the respective upstreams.
+  unchanged (verified: no diff under `vendor/`). The minimal vendored
+  patch is documented in `apify/browser/VENDOR-PATCH.md`.
+- npm/Rust dependencies retain their own licenses (see lockfiles);
+  relicensing project-owned code does not relicense dependencies, and
+  every third-party copyright/license notice remains as distributed by
+  its upstream. No exclusive copyright is claimed over third-party or
+  AI-generated material beyond the owner's stated rights basis.
 
-## Contributor-rights audit — UNRESOLVED attestation required
+## Contributor provenance
 
-Git authorship over the relevant history contains **no human external
-contributor identity**, but several non-owner author identities whose
-rights position the owner must attest to before merge/publish:
-
-| Identity | Commits (main / #27-only) | Nature |
+| Identity | Commits (main / #27-only) | Context (owner-stated) |
 |---|---|---|
 | `hkdidj38-pixel` (2 emails) | 59 / 26 | Repository owner |
-| `kiloconnect[bot]`, `kilo-code-bot[bot]` | 22 / 0 | Owner's Kilo agent sessions |
-| `Vibe Nuage Agent` / `Vibe Code` (Mistral) | 6 / 0 | Agent commits (quickstart/sonar/README fixes) |
-| `dot <dot@localhost>` | 3 / 0 | Docs-only commits (2026-12-10) |
-| `Codex <codex@openai.com>` | 0 / 3 | The #27 migration WIP commits from the handoff bundle |
+| `kiloconnect[bot]`, `kilo-code-bot[bot]` | 22 / 0 | Kilo Code agent sessions under owner direction |
+| `Vibe Nuage Agent` / `Vibe Code` (Mistral) | 6 / 0 | Vibe AI agent commits under owner direction |
+| `dot <dot@localhost>` | 3 / 0 | Dot AI tool, docs-only commits (2026-12-10) |
+| `Codex <codex@openai.com>` | 0 / 3 | Codex agent commits (handoff bundle WIP) |
 
-This audit cannot, from git data alone, establish that the owner holds
-rights to relicense agent/authored contributions under ELv2 (agency,
-work-for-hire, or assignment). **Blocker for merge:** owner attestation
-that all contributions by the above identities were made at the owner's
-direction in the owner's repository and that the owner may relicense
-them; if any contribution came from a person/entity the owner does not
-hold such rights for, obtain written consent or exclude/replace that
-contribution before merging. Until attested, treat the relicensing as
-owner-asserted, not independently verified.
+No human external contributor identity appears in Git authorship.
 
 ## Prior versions
 
 Versions previously distributed under MIT retain their original MIT
-licensing rights for those versions (`Copyright (c) 2026 hkdidj38-pixel`
-as in the superseded MIT LICENSE, preserved in git history on `main`).
-ELv2 applies to the project-owned code in this tree from the change
-introduced here; it does not retroactively revoke MIT rights already
-granted for earlier distributions.
+licensing rights for those versions (superseded MIT LICENSE,
+`Copyright (c) 2026 hkdidj38-pixel`, preserved in git history). ELv2
+applies to project-owned code in this tree from the licensing change;
+it does not retroactively revoke MIT rights already granted.
 
-## Consistency verification
+## Verified findings
 
-- `LICENSE` present and ELv2; `git grep` for `Elastic-2.0` covers root/
-  apify manifests, Actor config, bridge Cargo, README, and SPDX headers.
-- Remaining `MIT` license declarations are third-party only
-  (vendored OxiBrowser manifests + `UPSTREAM-LICENSE`, dependency
-  manifests) — expected and preserved.
-- Historical documents may still mention MIT/the old license; they are
-  preserved evidence, not operative licensing terms.
+- Pre-change, `LICENSE` was byte-identical MIT on `main` and PR #27 —
+  merging PR #27 unmodified would have retained MIT. After the merge
+  resolution above, the integrated tree carries the owner's copyright
+  line plus the full official ELv2 text, not MIT and not the stub.
+- `Elastic-2.0` is consistent across LICENSE, both package manifests,
+  Actor config, bridge Cargo manifest, container labels, README, and
+  SPDX source headers (spot-verified by grep; see PR report).
+- Remaining `MIT` license declarations in tracked files are third-party
+  only (vendored OxiBrowser + `UPSTREAM-LICENSE`, dependency-locked
+  metadata) — expected and preserved. Historical documents mentioning
+  MIT are preserved evidence, not operative terms.
+
+## Remaining genuine legal uncertainties
+
+1. This audit relies on the owner's authorization for AI-tool commits.
+   Whether each tool's terms, the owner's account terms, or applicable
+   law assign/confirm sufficient rights in agent-produced code for
+   ELv2 relicensing has **not** been independently legally verified.
+2. No CLA, assignment, or contributor agreement exists in this
+   repository; future external contributions would need one (or an
+   inbound=outbound policy) before being accepted under ELv2.
+3. Dependency licenses (notably the Apify SDK/crawlee and cheerio
+   chains) were inventoried by manifest, not by full legal review of
+   every transitive notice; distribution should ship upstream notices
+   as generated (e.g. from lockfiles) at release time.
+4. ELv2 is a source-available license, not OSI-approved; downstream
+   packagers/distributions must not be described as "open source"
+   under that term.

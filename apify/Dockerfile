@@ -40,6 +40,7 @@ RUN npm --prefix apify run build
 # glibc-linked bridge (S5 CI finding), and bookworm's older glibc/libpng
 # names mismatch the builder. Build explicitly: --target runtime.
 FROM node:24-trixie-slim AS runtime
+LABEL org.opencontainers.image.licenses="Elastic-2.0"
 # Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
 # (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -71,6 +72,7 @@ CMD ["node", "dist/main.js"]
 # binary path env is unset, so hybrid mode in this image can never launch a
 # browser (S5.2 isolation).
 FROM node:24-alpine AS runtime-static
+LABEL org.opencontainers.image.licenses="Elastic-2.0"
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

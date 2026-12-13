@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+// Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
 // S5 comparative hybrid benchmark (diagnostic only; fixture-only).
 //
 // Spawns the real Rust bridge per attempt against a localhost fixture server

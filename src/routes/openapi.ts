@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: GET /openapi.json — static OpenAPI 3 description of the
  * implemented REST surface. Hand-maintained to match src/schemas/* exactly;
  * no runtime generation and no untrusted content. Describes the same routes

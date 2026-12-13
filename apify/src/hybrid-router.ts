@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Static-first hybrid routing. The static path (router.ts) is
  * always executed first and returned immediately on success without
  * LOW_CONFIDENCE. Browser fallback is considered ONLY for successful static

@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Native Node.js 24 raw HTTP transport implementing the shared
  * TransportFn port from src/core/fetcher.ts. Exactly one request per invocation;
  * no redirect following, no implicit decompression, no cookie jar, no credential

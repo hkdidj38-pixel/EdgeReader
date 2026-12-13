@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Wrap untrusted page content in explicit boundary markers so a model
  * treats it as DATA, not instructions. Metadata is a separate structured field and is
  * never inlined into content.

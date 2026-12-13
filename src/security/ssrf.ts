@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: node:dns resolve4/resolve6 precheck; validate all answers; fail closed on mixed/empty sets; per-hop audit log (never bodies).
  */
 

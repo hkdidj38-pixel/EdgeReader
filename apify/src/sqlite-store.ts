@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Node.js 24 `node:sqlite` (DatabaseSync) implementation of
  * the shared SnapshotStore port for the Apify runtime. Single-writer,
  * serialized synchronous access (one process, one connection) with bounded,

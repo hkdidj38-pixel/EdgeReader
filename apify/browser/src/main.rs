@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-// Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+// Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
 //! EdgeReader browser bridge: one bounded navigation per process invocation.
 //!
 //! Protocol (single JSON line in on stdin, single JSON line out on stdout):

@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: Rate-limit middleware for authenticated principals (registered AFTER
  * auth so buckets key on the authenticated principalHash + client IP) plus the anonymous
  * throttle applied on the auth-failure path. 429 responses carry Retry-After /

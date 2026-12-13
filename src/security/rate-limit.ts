@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: process-local fixed-window limiter with per-key, per-IP, per-anonymous-IP
  * and per-destination-host buckets plus a global concurrency cap. Buckets are bounded
  * (expired entries are swept, then oldest-first eviction) so key cardinality cannot grow

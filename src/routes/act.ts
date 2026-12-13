@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 hkdidj38-pixel. All rights reserved.
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
  * Responsibility: POST /v1/act — resolve a snapshot-scoped action ref (never a client URL),
  * verify snapshot token + ownership + expiry, enforce POST authorization, apply destination
  * security + robots, execute only the supported operation, and return a new snapshot.
