@@ -69,6 +69,24 @@ struct Request {
     /// hosts with resolve-once/dial-IP. Absent/false keeps fixture-allowlist
     /// pre-navigation refusal (S5 behavior).
     enforce_pinned: Option<bool>,
+    /// OX cycle-5 (G5): bounded robots snapshot built by Node from the
+    /// shared robots engine. Absent = robots mediation inactive.
+    robots_snapshot: Option<RobotsSnapshotIn>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RobotsOriginIn {
+    origin: String,
+    allow: Vec<String>,
+    disallow: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RobotsSnapshotIn {
+    v: u32,
+    origins: Vec<RobotsOriginIn>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +179,37 @@ fn validate_request(req: &Request) -> Result<Url, String> {
             ));
         }
     }
+    if let Some(snap) = &req.robots_snapshot {
+        if snap.v != 1 || snap.origins.len() > 8 {
+            return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot"));
+        }
+        let mut total_rules = 0usize;
+        for o in &snap.origins {
+            total_rules += o.allow.len() + o.disallow.len();
+            let parsed_origin = Url::parse(&o.origin);
+            match parsed_origin {
+                Ok(u)
+                    if (u.scheme() == "http" || u.scheme() == "https")
+                        && u.username().is_empty()
+                        && u.password().is_none() => {}
+                _ => return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot")),
+            }
+            if o.allow.len() + o.disallow.len() > 512
+                || o.allow.iter().chain(o.disallow.iter()).any(|r| r.len() > 2048)
+            {
+                return Err(error_json(
+                    "RESOURCE_LIMIT_EXCEEDED",
+                    "robots snapshot too large",
+                ));
+            }
+        }
+        if total_rules > 2048 {
+            return Err(error_json(
+                "RESOURCE_LIMIT_EXCEEDED",
+                "robots snapshot too large",
+            ));
+        }
+    }
     Ok(parsed)
 }
 
@@ -245,6 +294,199 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// OX cycle-4: centralized request-policy hook (bridge impl), evaluated
+/// by oxibrowser-core HttpClient BEFORE wreq dispatch and per redirect
+/// hop. Defense-in-depth alongside (never instead of) the enforcing
+/// proxy: this hook sees method/scheme/port/literal-IP/credentials for
+/// EVERY browser HTTP request (navigation, subresources fetched by the
+/// session layer, JS fetch/XHR); the proxy remains the boundary that
+/// resolves once, classifies every address, and dials validated IPs.
+/// OX cycle-5: minimal RFC 9309 path matcher mirroring the TypeScript
+/// engine semantics (src/security/robots.ts `isPathAllowed`):
+/// percent-decode the path (Latin-1 char expansion, as TS), patterns are
+/// raw; longest matching pattern wins (UTF-16 length), Allow wins ties;
+/// empty pattern = no rule; trailing `$` anchors; `*` is a wildcard.
+/// Pinned by docs/security/robots-vectors.json generated from the TS engine.
+fn robots_percent_decode_chars(input: &str) -> Vec<char> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<char> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(s, 16)
+        {
+            out.push(v as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn robots_glob_match(pat: &[char], text: &[char], anchored: bool) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
+    let mut steps = 0usize;
+    while ti < text.len() {
+        steps += 1;
+        if steps > 1_000_000 {
+            return false;
+        }
+        if pi == pat.len() {
+            return !anchored;
+        }
+        if pat[pi] == '*' {
+            star_p = pi;
+            star_t = ti;
+            pi += 1;
+        } else if pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if star_p != usize::MAX {
+            pi = star_p + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn robots_allows(allow: &[String], disallow: &[String], raw_path: &str) -> bool {
+    let path = robots_percent_decode_chars(raw_path);
+    let mut best: Option<(usize, bool)> = None;
+    let consider = |pattern: &str, allowed: bool, best: &mut Option<(usize, bool)>| {
+        if pattern.is_empty() {
+            return;
+        }
+        let anchored = pattern.ends_with('$');
+        let body: Vec<char> = if anchored {
+            pattern[..pattern.len() - 1].chars().collect()
+        } else {
+            pattern.chars().collect()
+        };
+        if !robots_glob_match(&body, &path, anchored) {
+            return;
+        }
+        let len = pattern.encode_utf16().count();
+        let replace = match *best {
+            None => true,
+            Some((best_len, _)) => len > best_len || (len == best_len && allowed),
+        };
+        if replace {
+            *best = Some((len, allowed));
+        }
+    };
+    for d in disallow {
+        consider(d, false, &mut best);
+    }
+    for a in allow {
+        consider(a, true, &mut best);
+    }
+    best.map(|(_, allowed)| allowed).unwrap_or(true)
+}
+
+fn origin_of(url: &Url) -> String {
+    let host = host_of(url);
+    let host_disp = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    match url.port() {
+        Some(port) => format!("{}://{}:{port}", url.scheme(), host_disp),
+        None => format!("{}://{}", url.scheme(), host_disp),
+    }
+}
+
+#[derive(Debug)]
+struct BridgeRequestPolicy {
+    pinned: bool,
+    allowed_hosts: Vec<String>,
+    robots: Option<RobotsSnapshotIn>,
+}
+
+impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
+    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
+        let m = method.trim().to_ascii_uppercase();
+        if m != "GET" && m != "HEAD" {
+            return false;
+        }
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return false;
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        // Credential headers are denied at the policy boundary (the
+        // cookie provider is also detached under a policy): page JS
+        // must not smuggle Cookie/Authorization through fetch/XHR.
+        if headers.iter().any(|(name, _)| {
+            let n = name.trim().to_ascii_lowercase();
+            n == "cookie" || n == "authorization" || n == "proxy-authorization"
+        }) {
+            return false;
+        }
+        let host = host_of(url);
+        if host.is_empty() {
+            return false;
+        }
+        let fixture = self.allowed_hosts.iter().any(|h| h == &host);
+        if fixture {
+            // Operator-allowlisted tier (ephemeral fixture listeners):
+            // destination allowed on any port; robots gate below applies.
+            return self.robots_allows_url(url);
+        }
+        if !self.pinned {
+            return false;
+        }
+        // Pinned tier: literal blocked IPs denied here as well as at the
+        // proxy; hostnames are resolved+classified by the proxy.
+        if let Ok(ip) = host.parse::<IpAddr>()
+            && is_blocked_ip(ip)
+        {
+            return false;
+        }
+        let port_ok = match url.port() {
+            None => true,
+            Some(80) | Some(443) => true,
+            _ => false,
+        };
+        port_ok && self.robots_allows_url(url)
+    }
+}
+
+impl BridgeRequestPolicy {
+    /// G5 gate: with a snapshot installed, every request must match a
+    /// snapshotted origin (fail closed on miss) and pass its rules.
+    /// Without a snapshot the gate is inactive (legacy/direct callers).
+    fn robots_allows_url(&self, url: &Url) -> bool {
+        let Some(snap) = &self.robots else {
+            return true;
+        };
+        let origin = origin_of(url);
+        let Some(entry) = snap.origins.iter().find(|o| o.origin == origin) else {
+            return false;
+        };
+        let mut path = url.path().to_string();
+        if let Some(q) = url.query() {
+            path.push('?');
+            path.push_str(q);
+        }
+        robots_allows(&entry.allow, &entry.disallow, &path)
+    }
+}
+
+const HARD_MAX_PROXY_REQUESTS: usize = 256;
+
 #[derive(Clone)]
 struct ProxyPolicy {
     allowed_hosts: Vec<String>,
@@ -254,6 +496,11 @@ struct ProxyPolicy {
     /// this to [80, 443] (never request-controlled); fixtures may list their
     /// ephemeral listener port explicitly (F7).
     allowed_ports: Vec<u16>,
+    /// OX cycle-4: hard cap on proxy-handled connections per bridge
+    /// process (navigation + subresources + JS fetch storms). Excess
+    /// connections receive 403 without dialing.
+    max_requests: usize,
+    request_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Resolve once, classify every address (pinned tier), dial the first validated.
@@ -376,6 +623,16 @@ async fn tunnel_capped(
 }
 
 async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
+    // OX cycle-4: count every connection (denied ones included) so a
+    // request storm is capped regardless of destination policy outcome.
+    let n = policy
+        .request_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    if n > policy.max_requests {
+        write_forbidden(&mut client).await;
+        return;
+    }
     // Read request head (bounded, timed).
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -741,6 +998,8 @@ async fn run(req: Request) -> String {
         // Operator-allowlisted fixture hosts are exempt inside
         // resolve_and_pin (ephemeral fixture listeners).
         allowed_ports: vec![80, 443],
+        max_requests: HARD_MAX_PROXY_REQUESTS,
+        request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     })
     .await;
     let Some(proxy_port) = proxy_port else {
@@ -762,6 +1021,17 @@ async fn run(req: Request) -> String {
         http_password: None,
         cookie_file: None,
         enable_rendering: false,
+        // OX cycle-4: mediate every HttpClient dispatch (incl. redirect
+        // hops) before TLS; cookie provider is detached under a policy.
+        request_policy: Some(Arc::new(BridgeRequestPolicy {
+            pinned,
+            allowed_hosts: req
+                .allowed_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect(),
+            robots: req.robots_snapshot.clone(),
+        })),
         max_sessions: 1,
         default_timeout: timeout,
         navigation_timeout_ms: req.timeout_ms,
@@ -883,6 +1153,17 @@ async fn run(req: Request) -> String {
         Err(_) => error_json("TIMEOUT", "browser execution timed out"),
     }
 }
+
+// OX cycle-5 (G6) heap-isolation note (measured, decision recorded):
+// an in-process RLIMIT_DATA ceiling was evaluated and REJECTED — Boa's
+// `"A".repeat(200_000_000)` requests a single 4.8 GB virtual allocation
+// that overcommit tolerates at low RSS; any ceiling below ~5 GiB turns
+// that into an abort, while gradual heap growth is already stopped
+// earlier by the Node adapter RSS monitor (192 MiB VmHWM, structured
+// RESOURCE_LIMIT_EXCEEDED) and, in containers, the cgroup limit.
+// Boa 0.22 RuntimeLimits exposes no heap limit (loop/stack/recursion/
+// backtrace only), so heap isolation is: deadline + RSS monitor +
+// container cgroup. See cycle-5 findings.
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -1072,6 +1353,8 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
+            max_requests: 256,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let port = start_proxy(policy).await.unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1112,6 +1395,8 @@ mod tests {
             pinned: false,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
+            max_requests: 256,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let port = start_proxy(policy).await.unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1152,6 +1437,8 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![80, 443],
+            max_requests: 256,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         assert!(resolve_and_pin("93.184.216.34", 22, &policy).await.is_none());
         assert!(resolve_and_pin("93.184.216.34", 8443, &policy).await.is_none());
@@ -1166,6 +1453,8 @@ mod tests {
             pinned: false,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![443],
+            max_requests: 256,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         assert!(resolve_and_pin("127.0.0.1", 54321, &fixture).await.is_some());
     }
@@ -1192,6 +1481,8 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![443],
+            max_requests: 256,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let port = start_proxy(policy).await.unwrap();
 
@@ -1362,5 +1653,194 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["status"], "ok", "out: {out}");
         assert!(parsed["html"].as_str().unwrap().contains("Hydrated marker"), "out: {out}");
+    }
+
+    #[test]
+    fn request_policy_truth_table() {
+        use oxibrowser_core::network::client::RequestPolicy as _;
+        let pinned = BridgeRequestPolicy { pinned: true, allowed_hosts: vec![], robots: None };
+        let fixture = BridgeRequestPolicy {
+            pinned: false,
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            robots: None,
+        };
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(pinned.evaluate("GET", &u("https://example.com/page"), &[]));
+        assert!(pinned.evaluate("head", &u("http://example.com/"), &[]));
+        assert!(!pinned.evaluate("POST", &u("https://example.com/"), &[]));
+        assert!(!pinned.evaluate("DELETE", &u("https://example.com/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("https://example.com:8443/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("http://127.0.0.1/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("http://[::1]/"), &[]));
+        assert!(pinned.evaluate("GET", &u("http://8.8.8.8/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("https://user:pass@example.com/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("ws://example.com/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("file:///etc/passwd"), &[]));
+        assert!(fixture.evaluate("GET", &u("http://127.0.0.1:54321/page"), &[]));
+        assert!(!fixture.evaluate("GET", &u("http://example.com/"), &[]));
+        assert!(!fixture.evaluate("POST", &u("http://127.0.0.1:54321/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("Cookie".into(), "a=b".into())]));
+        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("authorization".into(), "Bearer x".into())]));
+        assert!(pinned.evaluate("GET", &u("https://example.com/"), &[("X-Custom".into(), "v".into())]));
+    }
+
+    #[tokio::test]
+    async fn proxy_request_cap_denies_beyond_limit() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"OK").await;
+                });
+            }
+        });
+        let policy = ProxyPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            pinned: false,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![origin_port],
+            max_requests: 2,
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let port = start_proxy(policy).await.unwrap();
+        let mut codes = Vec::new();
+        for _ in 0..3 {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client
+                .write_all(format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            codes.push(String::from_utf8_lossy(&resp[..n]).into_owned());
+        }
+        assert!(codes[0].contains("200"), "first: {}", codes[0]);
+        assert!(codes[1].contains("200"), "second: {}", codes[1]);
+        assert!(codes[2].contains("403"), "third must be capped: {}", codes[2]);
+        server_task.abort();
+    }
+
+    #[test]
+    fn robots_matcher_matches_ts_vectors() {
+        // Vectors generated from the TypeScript engine (isPathAllowed)
+        // by a throwaway vitest in the TS candidate tree — do not edit
+        // expectations by hand; regenerate from TS if semantics change.
+        #[derive(serde::Deserialize)]
+        struct VectorFile {
+            cases: Vec<VectorCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct VectorCase {
+            allow: Vec<String>,
+            disallow: Vec<String>,
+            path: String,
+            allowed: bool,
+        }
+        let raw = include_str!("../../../docs/security/robots-vectors.json");
+        let parsed: VectorFile = serde_json::from_str(raw).expect("vectors JSON parses");
+        assert!(parsed.cases.len() >= 20, "vector matrix too small");
+        for case in &parsed.cases {
+            assert_eq!(
+                robots_allows(&case.allow, &case.disallow, &case.path),
+                case.allowed,
+                "robots mismatch: allow={:?} disallow={:?} path={}",
+                case.allow,
+                case.disallow,
+                case.path
+            );
+        }
+    }
+
+    #[test]
+    fn robots_snapshot_gate_denies_miss_and_disallowed() {
+        use oxibrowser_core::network::client::RequestPolicy as _;
+        let snap: RobotsSnapshotIn = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "origins": [
+                {"origin": "http://127.0.0.1:4321", "allow": [], "disallow": ["/private"]},
+                {"origin": "http://8.8.8.8", "allow": [], "disallow": []}
+            ]
+        }))
+        .unwrap();
+        let policy = BridgeRequestPolicy {
+            pinned: false,
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            robots: Some(snap),
+        };
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(policy.evaluate("GET", &u("http://127.0.0.1:4321/public"), &[]));
+        assert!(!policy.evaluate("GET", &u("http://127.0.0.1:4321/private/x"), &[]));
+        // Snapshot miss (unknown origin) fails closed.
+        assert!(!policy.evaluate("GET", &u("http://127.0.0.1:9999/public"), &[]));
+    }
+
+    #[tokio::test]
+    async fn robots_snapshot_blocks_js_fetch_to_disallowed_path() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        let hits: StdArc<StdMutex<std::collections::HashMap<String, u32>>> =
+            StdArc::new(StdMutex::new(std::collections::HashMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let hits_c = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = text
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    *hits_c.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let body = if path.starts_with("/private") {
+                        "SECRET-ROBOTS-DENIED".to_string()
+                    } else {
+                        "<html><body><main><p>shell</p><script>fetch('/private/secret').catch(()=>{});const a=document.createElement('article');a.textContent='Public hydrated text';document.querySelector('main').appendChild(a);</script></main></body></html>".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 10000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"],
+            "robotsSnapshot": {
+                "v": 1,
+                "origins": [
+                    {"origin": format!("http://127.0.0.1:{port}"), "allow": [], "disallow": ["/private"]}
+                ]
+            }
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "ok", "out: {out}");
+        let html = parsed["html"].as_str().unwrap();
+        assert!(html.contains("Public hydrated text"), "html: {html}");
+        assert!(!html.contains("SECRET-ROBOTS-DENIED"), "html: {html}");
+        let hits_map = hits.lock().unwrap();
+        assert_eq!(hits_map.get("/private/secret").copied().unwrap_or(0), 0, "hits: {hits_map:?}");
     }
 }

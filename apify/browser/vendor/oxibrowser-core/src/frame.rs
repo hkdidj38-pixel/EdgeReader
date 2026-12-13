@@ -54,9 +54,26 @@ pub struct Frame {
 /// `!Send`) `RenderDocument` and converting. Kept as a sync helper so the
 /// `!Send` value never crosses an await point.
 fn snapshot_from_html(url: &Url, html: &str) -> Result<DomSnapshot> {
+    snapshot_from_html_with_budget(url, html, oxibrowser_render::DomBudget::UNLIMITED)
+}
+
+/// OX cycle-4: budgeted variant — the Frame snapshot build goes through
+/// the same construction budget as the live RenderDocument (pre-parse
+/// estimate + post-parse counters), so navigation cannot allocate an
+/// unbounded second document alongside the JS-thread one.
+fn snapshot_from_html_with_budget(
+    url: &Url,
+    html: &str,
+    budget: oxibrowser_render::DomBudget,
+) -> Result<DomSnapshot> {
     let viewport = oxibrowser_render::Viewport::default();
-    let rd = oxibrowser_render::RenderDocument::from_html(html, Some(url.as_str()), viewport)
-        .map_err(|e| CoreError::PageError(e.to_string()))?;
+    let rd = oxibrowser_render::RenderDocument::from_html_with_budget(
+        html,
+        Some(url.as_str()),
+        viewport,
+        budget,
+    )
+    .map_err(|e| CoreError::PageError(e.to_string()))?;
     let title = rd
         .query_selector("title")
         .map(|id| rd.node_text(id))
@@ -67,8 +84,18 @@ impl Frame {
     /// Parse HTML into a Frame with its DOM snapshot.
     #[tracing::instrument(skip(html), err)]
     pub async fn from_html(url: Url, html: &str) -> Result<Self> {
+        Self::from_html_with_budget(url, html, oxibrowser_render::DomBudget::UNLIMITED).await
+    }
+
+    /// Budgeted variant (see `snapshot_from_html_with_budget`).
+    #[tracing::instrument(skip(html, budget), err)]
+    pub async fn from_html_with_budget(
+        url: Url,
+        html: &str,
+        budget: oxibrowser_render::DomBudget,
+    ) -> Result<Self> {
         let id = FrameId::next();
-        let snapshot = snapshot_from_html(&url, html)?;
+        let snapshot = snapshot_from_html_with_budget(&url, html, budget)?;
         tracing::debug!(id = %id, url = %url, "frame created");
         Ok(Self {
             id,
