@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
+import { clearRobotsCache } from "../../src/security/robots";
 import { processUrlHybrid, type HybridDeps } from "../src/hybrid-router";
 import { OUTPUT_FIELDS } from "../src/router";
 
@@ -128,6 +129,38 @@ describe("hybrid routing", () => {
     expect(item.markdown).toContain("Hydrated article paragraph");
     expect(item.limitations.some((l) => l.code === "LOW_CONFIDENCE")).toBe(false);
     expect(count()).toBe(before + 1);
+  });
+
+  it("G5: fresh robots re-check denying the target prevents browser spawn", async () => {
+    clearRobotsCache();
+    const before = count();
+    let robotsCalls = 0;
+    const base = responseTransport(new Map([[`${A}/low`, { status: 200, body: STATIC_LOW }]]));
+    const transport: TransportFn = async (url, init) => {
+      if (new URL(url).pathname.endsWith("/robots.txt")) {
+        robotsCalls++;
+        if (robotsCalls > 1) {
+          const res = new Response("User-agent: *\nDisallow: /\n", {
+            headers: { "content-type": "text/plain" },
+          });
+          let c = false;
+          return { status: res.status, headers: res.headers, body: res.body, async cancel() { if (c) return; c = true; try { await res.body?.cancel(); } catch {} } };
+        }
+      }
+      return base(url, init);
+    };
+    const item = await processUrlHybrid(`${A}/low`, 0, [...OUTPUT_FIELDS], "hybrid", {
+      transportFn: transport,
+      ssrfCheckFn: async () => ({ decision: "allow" as const, reason: "fixture", resolved: [] }),
+      now: () => NOW,
+      browserGate: makeGate(),
+    });
+    expect(item.status).toBe("ok");
+    expect(item.execution?.fallbackAttempted).toBe(false);
+    expect(item.execution?.fallbackError).toBe("ROBOTS_DISALLOWED");
+    expect(item.execution?.selectedSource).toBe("static");
+    expect(item.limitations.some((l) => l.code === "REQUIRES_JAVASCRIPT")).toBe(true);
+    expect(count()).toBe(before);
   });
 
   it("disabled gate records BROWSER_DISABLED and spawns nothing", async () => {

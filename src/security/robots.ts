@@ -252,19 +252,29 @@ export interface FetchRobotsOptions {
   useCache?: boolean;
 }
 
-/** Fetch (or read cached) robots.txt for an origin and decide one path. */
-export async function fetchRobots(
+export interface RobotsGroupsResult {
+  status: "ok" | "unavailable" | "unreachable";
+  groups: RobotsGroup[];
+  crawlDelay: number | null;
+}
+
+/**
+ * Fetch (or read cached) the parsed robots groups for an origin.
+ * OX cycle-5: extracted from fetchRobots so the hybrid browser tier can
+ * snapshot the selected rules for in-process (Rust) policy evaluation
+ * without a second robots implementation. Cache/failure semantics are
+ * identical to fetchRobots (shared cache, fail-closed unreachable).
+ */
+export async function fetchRobotsGroups(
   origin: string,
   options: FetchRobotsOptions = {},
-): Promise<RobotsResult> {
-  const userAgent = options.userAgent ?? ROBOTS_USER_AGENT;
-  const path = options.path ?? "/";
+): Promise<RobotsGroupsResult> {
   const policy = options.config?.robotsPolicy ?? "fail_closed";
   const useCache = options.useCache ?? true;
 
   const cached = useCache ? cache.get(origin) : undefined;
   if (cached && cached.expiresAt > Date.now()) {
-    return decide(cached.groups, cached.status, cached.crawlDelay, userAgent, path);
+    return { status: cached.status, groups: cached.groups, crawlDelay: cached.crawlDelay };
   }
   if (cached) cache.delete(origin); // expired: drop before refetch
 
@@ -282,11 +292,8 @@ export async function fetchRobots(
   };
   if (options.fetchFn) opts.fetchFn = options.fetchFn;
   if (options.fetchOptions) Object.assign(opts, options.fetchOptions);
-  // Robots fetch bounds (F10): robots.txt is at most ROBOTS_MAX_BYTES of
-  // rules, so the transfer is capped AT THE FETCHER — never by downloading a
-  // page-profile body (Actor 1 MiB) and measuring afterwards.
-  // Caller-profile limits (e.g. the Actor's 1 MiB profile, threaded through
-  // destination-policy) can only tighten these caps, never loosen them.
+  // Robots fetch bounds (F10): see fetchRobots history — caps clamp at the
+  // fetcher and caller profile can only tighten them.
   const callerLimits = options.fetchOptions?.limits ?? {};
   opts.limits = {
     ...callerLimits,
@@ -304,11 +311,11 @@ export async function fetchRobots(
   if (!outcome.ok) {
     // 5xx / network / timeout / decode → fail closed unless configured open.
     if (outcome.code === "RESOURCE_LIMIT_EXCEEDED") {
-      return { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+      return { status: "unreachable", groups: [], crawlDelay: null };
     }
     return policy === "fail_open_on_unreachable"
-      ? { status: "unavailable", allowed: true, matchedRule: null, crawlDelay: null }
-      : { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+      ? { status: "unavailable", groups: [], crawlDelay: null }
+      : { status: "unreachable", groups: [], crawlDelay: null };
   }
 
   if (outcome.status >= 400 && outcome.status < 500) {
@@ -319,11 +326,11 @@ export async function fetchRobots(
       expiresAt: Date.now() + CACHE_TTL_MS,
     };
     if (useCache) setCacheEntry(origin, entry);
-    return { status: "unavailable", allowed: true, matchedRule: null, crawlDelay: null };
+    return { status: "unavailable", groups: [], crawlDelay: null };
   }
 
   if (outcome.body.length > ROBOTS_MAX_BYTES) {
-    return { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+    return { status: "unreachable", groups: [], crawlDelay: null };
   }
 
   const groups = parseRobots(outcome.body);
@@ -335,7 +342,21 @@ export async function fetchRobots(
     expiresAt: Date.now() + CACHE_TTL_MS,
   };
   if (useCache) setCacheEntry(origin, entry);
-  return decide(groups, "ok", crawlDelay, userAgent, path);
+  return { status: "ok", groups, crawlDelay };
+}
+
+/** Fetch (or read cached) robots.txt for an origin and decide one path. */
+export async function fetchRobots(
+  origin: string,
+  options: FetchRobotsOptions = {},
+): Promise<RobotsResult> {
+  const userAgent = options.userAgent ?? ROBOTS_USER_AGENT;
+  const path = options.path ?? "/";
+  const loaded = await fetchRobotsGroups(origin, options);
+  if (loaded.status === "unreachable") {
+    return { status: "unreachable", allowed: false, matchedRule: null, crawlDelay: null };
+  }
+  return decide(loaded.groups, loaded.status, loaded.crawlDelay, userAgent, path);
 }
 
 function decide(
