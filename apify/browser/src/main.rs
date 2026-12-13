@@ -1159,9 +1159,13 @@ async fn run(req: Request) -> String {
 /// allocations abort the process (adapter maps empty stdout to
 /// INTERNAL; the Node service is unaffected). Best-effort setrlimit —
 /// failure is ignored (container cgroup + adapter RSS monitor remain).
-/// 256 MiB measured: normal fixtures (≤111 MiB RSS) unaffected;
-/// heap-loop aborts ≈210 MiB RSS instead of growing unbounded.
-const BRIDGE_DATA_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// 512 MiB measured: normal fixtures (≤111 MiB RSS) and a 200 MB
+/// transient-string fixture unaffected (256/384 MiB broke that fixture:
+/// baseline DATA usage incl. thread stacks leaves <200 MiB headroom).
+/// Gradual heap growth is stopped earlier by the adapter RSS monitor
+/// (192 MiB) with a structured error; this ceiling only backstops
+/// spike allocations between monitor polls. Not a container guarantee.
+const BRIDGE_DATA_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(unix)]
 fn apply_data_limit(bytes: u64) {
