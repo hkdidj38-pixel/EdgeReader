@@ -1173,7 +1173,7 @@ fn apply_data_limit(bytes: u64) {
     unsafe extern "C" {
         fn setrlimit(resource: i32, rl: *const Rlimit) -> i32;
     }
-    const RLIMIT_DATA: i32 = 11;
+    const RLIMIT_DATA: i32 = 2; // Linux asm-generic RLIMIT_DATA
     let rl = Rlimit { cur: bytes, max: bytes };
     unsafe {
         setrlimit(RLIMIT_DATA, &rl);
