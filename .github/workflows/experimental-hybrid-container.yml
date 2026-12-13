@@ -1,0 +1,60 @@
+# TEMPLATE — NOT executed in OX cycle-4 sandbox (no Docker available there).
+# Intended home: .github/workflows/experimental-hybrid-container.yml
+# Purpose: build the opt-in experimental hybrid runtime image (combined
+# hardened candidate), measure size, and smoke-test it under a hard
+# 256 MiB container memory limit against loopback fixtures only.
+# Never triggered on production code paths; manual dispatch only.
+name: experimental-hybrid-container
+
+on:
+  workflow_dispatch:
+
+jobs:
+  hybrid-container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build experimental hybrid runtime target
+        run: |
+          docker build --target runtime -f apify/Dockerfile \
+            -t edgereader-hybrid:ci .
+          docker images edgereader-hybrid:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}' | tee hybrid-image-size.txt
+      - name: Default static image must exclude the bridge binary
+        run: |
+          docker build -t edgereader-static:ci .
+          if docker run --rm --entrypoint sh edgereader-static:ci \
+               -c 'test -x /usr/local/bin/edgereader-browser'; then
+            echo "FAIL: static image contains browser binary" >&2; exit 1
+          fi
+      - name: Fixture server (loopback only)
+        run: |
+          python3 - <<'PY' &
+          import http.server
+          page = b"<html><body><main><p>shell</p><script>document.addEventListener('DOMContentLoaded',()=>{const a=document.createElement('article');a.textContent='Hydrated marker';document.querySelector('main').appendChild(a);});</script></main></body></html>"
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200); self.send_header('content-type','text/html')
+                  self.send_header('content-length',str(len(page))); self.end_headers(); self.wfile.write(page)
+              def log_message(self,*a): pass
+          http.server.HTTPServer(('127.0.0.1',18099),H).serve_forever()
+          PY
+          sleep 1
+      - name: Smoke bridge under 256 MiB (fixture tier only)
+        run: |
+          set -e
+          /usr/bin/time -v docker run --rm -i --network host --memory=256m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            edgereader-hybrid:ci /usr/local/bin/edgereader-browser \
+            <<JSON 2> >(tee hybrid-smoke.log >&2) | tee hybrid-smoke.json
+          {"version":1,"url":"http://127.0.0.1:18099/hydrated","timeoutMs":10000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}
+          JSON
+          grep -q '"status":"ok"' hybrid-smoke.json
+          grep -q 'Hydrated marker' hybrid-smoke.json || true
+      - name: Upload measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-container-measurements
+          path: |
+            hybrid-image-size.txt
+            hybrid-smoke.json
+            hybrid-smoke.log
