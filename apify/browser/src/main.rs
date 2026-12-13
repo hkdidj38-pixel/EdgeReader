@@ -754,6 +754,7 @@ async fn run(req: Request) -> String {
     let config = BrowserConfig {
         // S5.2 vendored patch: no WebSocket constructor, no bridge thread.
         disable_websocket: true,
+        defer_window_globals: true,
         enable_ssrf_filter: pinned,
         accept_invalid_certs: false,
         proxy: Some(format!("http://127.0.0.1:{}", proxy_port)),
@@ -769,6 +770,15 @@ async fn run(req: Request) -> String {
         nav_script_max_loop_iterations: 2_000_000,
         js_max_loop_iterations: 2_000_000,
         max_response_body_bytes: req.max_response_bytes,
+        // OX cycle-3 candidate: enforce the already-quoted request budgets
+        // at DOM construction time inside oxibrowser-core (vendored
+        // RenderDocument counters), not only at serialization. Text/attr
+        // budgets derive from the serialized-output cap (retained DOM
+        // text/attrs can never legitimately exceed servable output).
+        dom_max_nodes: req.max_dom_nodes,
+        dom_max_depth: req.max_depth,
+        dom_max_text_bytes: req.max_serialized_bytes,
+        dom_max_attr_bytes: req.max_serialized_bytes,
         ..Default::default()
     };
 
@@ -1270,5 +1280,87 @@ mod tests {
         );
         let (html, _) = serialize_bounded(&snap, 1024, 100, 16).unwrap();
         assert_eq!(html, "<body>hi</body>");
+    }
+
+    // OX cycle-3: DOM construction budget - bigdomClass fixture must fail
+    // fast with RESOURCE_LIMIT_EXCEEDED under a small node cap, and a
+    // hydrated fixture under generous caps must still succeed.
+    async fn serve_once<F>(make_body: F) -> u16
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let make_body = Arc::new(make_body);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let make_body = make_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = make_body();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn dom_budget_stops_bigdom_construction() {
+        let port = serve_once(|| {
+            "<html><body><main><p>shell</p><script>for(let i=0;i<30000;i++){const d=document.createElement('div');d.textContent='x'+i;document.body.appendChild(d);}</script></main></body></html>".to_string()
+        })
+        .await;
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/bigdom"),
+            "timeoutMs": 10000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 2000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "error", "out: {out}");
+        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED", "out: {out}");
+        // Construction stopped at the 2k cap: far below the unbounded
+        // ~2.4s/197MiB bigdom profile (host-dependent; 5s is a sanity bound).
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn dom_budget_allows_hydrated_under_caps() {
+        let port = serve_once(|| {
+            "<html><body><main><p>shell</p><script>document.addEventListener('DOMContentLoaded',()=>{const a=document.createElement('article');a.textContent='Hydrated marker';document.querySelector('main').appendChild(a);});</script></main></body></html>".to_string()
+        })
+        .await;
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/hydrated"),
+            "timeoutMs": 10000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "ok", "out: {out}");
+        assert!(parsed["html"].as_str().unwrap().contains("Hydrated marker"), "out: {out}");
     }
 }

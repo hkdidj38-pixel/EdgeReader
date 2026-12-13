@@ -1381,6 +1381,15 @@ pub struct JsRuntimeConfig {
     pub telemetry: bool,
     /// EdgeReader S5.2 local patch: skip WebSocket registration when true.
     pub disable_websocket: bool,
+    /// OX cycle-3: see BrowserConfig::defer_window_globals.
+    pub defer_window_globals: bool,
+    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget
+    /// (0 = unlimited). Copied from BrowserConfig; enforced inside
+    /// oxibrowser_render::RenderDocument on the JS thread.
+    pub dom_max_nodes: usize,
+    pub dom_max_text_bytes: usize,
+    pub dom_max_attr_bytes: usize,
+    pub dom_max_depth: usize,
 }
 
 impl Default for JsRuntimeConfig {
@@ -1402,6 +1411,11 @@ impl Default for JsRuntimeConfig {
             ),
             telemetry: false,
             disable_websocket: false,
+            defer_window_globals: false,
+            dom_max_nodes: 0,
+            dom_max_text_bytes: 0,
+            dom_max_attr_bytes: 0,
+            dom_max_depth: 0,
         }
     }
 }
@@ -1422,6 +1436,11 @@ impl From<&crate::config::BrowserConfig> for JsRuntimeConfig {
             user_agent: config.user_agent.clone(),
             telemetry: config.telemetry,
             disable_websocket: config.disable_websocket,
+            defer_window_globals: config.defer_window_globals,
+            dom_max_nodes: config.dom_max_nodes,
+            dom_max_text_bytes: config.dom_max_text_bytes,
+            dom_max_attr_bytes: config.dom_max_attr_bytes,
+            dom_max_depth: config.dom_max_depth,
         }
     }
 }
@@ -1445,6 +1464,9 @@ pub struct JsRuntime {
     /// it on the JS thread without journaling a [`DomMutation`]; the main
     /// thread takes it to detect document changes (screencast generation).
     dom_dirty: Arc<AtomicBool>,
+    /// OX cycle-3: latched when the JS thread's RenderDocument reports a
+    /// DOM construction budget breach (synced at each JS-loop iteration).
+    dom_budget_exceeded: Arc<AtomicBool>,
     /// Global variables tracked on the Rust side.
     globals: RwLock<HashMap<String, Value>>,
     /// Runtime configuration (limits, timeouts).
@@ -1467,15 +1489,24 @@ impl JsRuntime {
         let console_output = Arc::new(RwLock::new(Vec::<String>::new()));
         let mutations = Arc::new(RwLock::new(Vec::<DomMutation>::new()));
         let dom_dirty = Arc::new(AtomicBool::new(false));
+        let dom_budget_exceeded = Arc::new(AtomicBool::new(false));
 
         // Spawn JS thread
         let console_output_clone = console_output.clone();
         let mutations_clone = mutations.clone();
         let dom_dirty_clone = dom_dirty.clone();
+        let dom_budget_exceeded_clone = dom_budget_exceeded.clone();
+        let dom_budget = oxibrowser_render::DomBudget {
+            max_nodes: config.dom_max_nodes,
+            max_text_bytes: config.dom_max_text_bytes,
+            max_attr_bytes: config.dom_max_attr_bytes,
+            max_depth: config.dom_max_depth,
+        };
         let viewport = (config.viewport_width, config.viewport_height);
         let user_agent = config.user_agent.clone();
         let telemetry = config.telemetry;
         let disable_websocket = config.disable_websocket;
+        let defer_window_globals = config.defer_window_globals;
         let _local_storage = Arc::new(RwLock::new(HashMap::<String, String>::new()));
         // JS frames execute on this thread's native stack; boa's RuntimeLimits
         // bound logical recursion but not per-frame native consumption, so a
@@ -1496,6 +1527,9 @@ impl JsRuntime {
                     user_agent,
                     telemetry,
                     disable_websocket,
+                    defer_window_globals,
+                    dom_budget,
+                    dom_budget_exceeded_clone,
                 );
             })
             .expect("failed to spawn JS thread");
@@ -1505,6 +1539,7 @@ impl JsRuntime {
             console_output,
             mutations,
             dom_dirty,
+            dom_budget_exceeded,
             globals: RwLock::new(HashMap::new()),
             config,
             fetch_tx: None,
@@ -1710,6 +1745,12 @@ impl JsRuntime {
     /// directly (see `create_render_element_object`) and therefore never
     /// journal a [`DomMutation`]. Callers OR this with a non-empty
     /// `drain_mutations()` to decide whether an eval changed the document.
+    /// OX cycle-3: true once the live document breached its DOM
+    /// construction budget. Sticky for the life of this runtime.
+    pub fn dom_budget_exceeded(&self) -> bool {
+        self.dom_budget_exceeded.load(Ordering::Relaxed)
+    }
+
     pub fn take_dom_dirty(&mut self) -> bool {
         self.dom_dirty.swap(false, Ordering::Relaxed)
     }
@@ -2417,6 +2458,9 @@ fn js_thread_loop(
     user_agent: String,
     telemetry: bool,
     disable_websocket: bool,
+    defer_window_globals: bool,
+    dom_budget: oxibrowser_render::DomBudget,
+    dom_budget_exceeded: Arc<AtomicBool>,
 ) {
     let fetch_tx_arc: Arc<RwLock<Option<std::sync::mpsc::Sender<FetchRequestMsg>>>> =
         Arc::new(RwLock::new(None));
@@ -2446,6 +2490,7 @@ fn js_thread_loop(
         &render_doc_cell,
         telemetry,
         disable_websocket,
+        defer_window_globals,
     );
 
     // Per-iframe execution contexts (Phase 8). Keyed by context_id (≥ 2).
@@ -2625,6 +2670,7 @@ fn js_thread_loop(
                                 &render_doc_cell,
                                 telemetry,
                                 disable_websocket,
+                            defer_window_globals,
                             );
                             ctx = new_ctx;
                             job_queue = new_queue;
@@ -2642,6 +2688,7 @@ fn js_thread_loop(
                                 &cf.render_doc_cell,
                                 telemetry,
                                 disable_websocket,
+                            defer_window_globals,
                             );
                             cf.ctx = new_ctx;
                             cf.job_queue = new_queue;
@@ -2864,7 +2911,7 @@ fn js_thread_loop(
                     height: viewport.1.max(64),
                     scale: 1.0,
                 };
-                match RenderDocument::from_html_with_fonts(&html, base_url.as_deref(), vp, &fonts) {
+                match RenderDocument::from_html_with_fonts_and_budget(&html, base_url.as_deref(), vp, &fonts, dom_budget) {
                     Ok(doc) => {
                         native_document_id = NEXT_NATIVE_DOCUMENT.fetch_add(1, Ordering::Relaxed);
                         LISTENER_REGISTRY
@@ -3038,6 +3085,7 @@ fn js_thread_loop(
                     &child_render_doc,
                     telemetry,
                     disable_websocket,
+                    defer_window_globals,
                 );
                 // Build the child frame's RenderDocument + run scripts.
                 let boar_vp = Viewport {
@@ -3045,7 +3093,7 @@ fn js_thread_loop(
                     height: vp.1.max(64),
                     scale: 1.0,
                 };
-                match RenderDocument::from_html(&html, Some(&base_url), boar_vp) {
+                match RenderDocument::from_html_with_budget(&html, Some(&base_url), boar_vp, dom_budget) {
                     Ok(doc) => {
                         *child_render_doc.borrow_mut() = Some(doc);
                         crate::js::dom_snapshot::clear_shadow_roots();
@@ -3121,6 +3169,25 @@ fn js_thread_loop(
             }
             JsCommand::Shutdown => {
                 break;
+            }
+        }
+        // OX cycle-3: sync DOM budget latch from JS-thread documents
+        // (main frame + child frames) to the async-side runtime flag.
+        {
+            let exceeded = render_doc_cell
+                .borrow()
+                .as_ref()
+                .map(|d| d.budget_exceeded())
+                .unwrap_or(false)
+                || child_frames.values().any(|cf| {
+                    cf.render_doc_cell
+                        .borrow()
+                        .as_ref()
+                        .map(|d| d.budget_exceeded())
+                        .unwrap_or(false)
+                });
+            if exceeded {
+                dom_budget_exceeded.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -4270,6 +4337,7 @@ fn create_context(
     render_doc_cell: &Rc<RefCell<Option<RenderDocument>>>,
     telemetry: bool,
     disable_websocket: bool,
+    defer_window_globals: bool,
 ) -> (Context, Rc<TokioJobQueue>) {
     let job_queue = Rc::new(TokioJobQueue::new());
     let mut context = Context::builder()
@@ -5281,17 +5349,24 @@ fn create_context(
         let _ = context.register_global_callable(js_string!("__oxi_tel"), 1, tel_fn);
     }
 
-    register_window_globals(
-        &mut context,
-        dom_snapshot,
-        mutations,
-        viewport,
-        page_url,
-        user_agent,
-        fetch_tx_arc,
-        render_doc_cell,
-        telemetry,
-    );
+    // OX cycle-3: with defer_window_globals, a context created for the
+    // empty-URL main frame / recreation paths skips initial registration;
+    // SetPageUrl (navigation) or SetUserAgent re-registers with the real
+    // URL before page scripts run. Child frames pass a real base_url and
+    // always register. Flag off = upstream behavior, unchanged.
+    if !(defer_window_globals && page_url.is_empty()) {
+        register_window_globals(
+            &mut context,
+            dom_snapshot,
+            mutations,
+            viewport,
+            page_url,
+            user_agent,
+            fetch_tx_arc,
+            render_doc_cell,
+            telemetry,
+        );
+    }
 
     // --- atob / btoa (Base64) ---
     let atob_fn = unsafe {
