@@ -25,8 +25,8 @@ pub mod gl;
 pub use blitz_dom::{BaseDocument, NodeData};
 
 pub use document::{
-    CaptureOpts, NodeId, RenderDocument, RenderError, Viewport, color_scheme_override_dark,
-    set_color_scheme_override,
+    CaptureOpts, DOM_BUDGET_EXCEEDED_ID, DomBudget, NodeId, NoFetchNetProvider, RenderDocument,
+    RenderError, Viewport, color_scheme_override_dark, set_color_scheme_override,
 };
 pub use paint::blank_png;
 pub use paint::encode_png;

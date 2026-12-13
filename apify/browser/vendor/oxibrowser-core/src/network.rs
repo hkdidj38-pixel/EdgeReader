@@ -13,6 +13,7 @@ pub mod robots;
 pub mod ws;
 
 pub use client::HttpClient;
+pub use client::RequestPolicy;
 pub use cookie::CookieJar;
 pub use intercept::{
     InterceptAction, InterceptedBody, InterceptedResponse, PausedRequest, PausedRequestRegistry,

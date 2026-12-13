@@ -14,6 +14,8 @@ use std::sync::{LazyLock, RwLock};
 
 use crate::paint;
 
+use blitz_traits::net::{NetHandler, NetProvider, Request as NetRequest};
+
 /// Process-wide `prefers-color-scheme` override (`true` = dark, `false` =
 /// light, `None` = no override, i.e. Blitz's built-in `ColorScheme::Light`).
 ///
@@ -38,6 +40,72 @@ pub fn color_scheme_override_dark() -> Option<bool> {
     *COLOR_SCHEME_OVERRIDE
         .read()
         .expect("color scheme override lock poisoned")
+}
+
+
+/// EdgeReader OX cycle-3 local patch (candidate): construction-time DOM
+/// resource budget for [`RenderDocument`]. A field value of `0` means
+/// unlimited (upstream behavior). When any finite budget is exceeded,
+/// `budget_exceeded` latches, further mutations become no-ops (or return
+/// [`DOM_BUDGET_EXCEEDED_ID`]), and callers must surface a resource-limit
+/// error instead of serving partial output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomBudget {
+    /// Max nodes ever created (parsed + JS-created, cumulative).
+    pub max_nodes: usize,
+    /// Max retained text bytes (parsed text + created text nodes, cumulative).
+    pub max_text_bytes: usize,
+    /// Max attribute name+value bytes set (cumulative over set_attribute).
+    pub max_attr_bytes: usize,
+    /// Max element depth (document root element = depth 1).
+    pub max_depth: usize,
+}
+
+impl DomBudget {
+    pub const UNLIMITED: Self = Self {
+        max_nodes: 0,
+        max_text_bytes: 0,
+        max_attr_bytes: 0,
+        max_depth: 0,
+    };
+    fn is_finite(&self) -> bool {
+        self.max_nodes != 0
+            || self.max_text_bytes != 0
+            || self.max_attr_bytes != 0
+            || self.max_depth != 0
+    }
+    fn nodes_exceeded(&self, n: usize) -> bool {
+        self.max_nodes != 0 && n > self.max_nodes
+    }
+    fn text_exceeded(&self, n: usize) -> bool {
+        self.max_text_bytes != 0 && n > self.max_text_bytes
+    }
+    fn attr_exceeded(&self, n: usize) -> bool {
+        self.max_attr_bytes != 0 && n > self.max_attr_bytes
+    }
+    fn depth_exceeded(&self, d: usize) -> bool {
+        self.max_depth != 0 && d > self.max_depth
+    }
+}
+
+/// Sentinel node id returned by budgeted creation once the budget is
+/// exhausted. Real Blitz ids are slab indices far below this; JS-side
+/// hooks treat it as an opaque __nodeId and every subsequent mutation
+/// no-ops via the latched `budget_exceeded` flag.
+pub const DOM_BUDGET_EXCEEDED_ID: NodeId = u32::MAX as usize;
+
+/// Explicit no-network provider (OX cycle-3): replaces reliance on
+/// Blitz's implicit `DummyNetProvider` default so "Blitz sub-resource
+/// ops never egress" is enforceable by construction in this crate.
+/// Every fetch request is dropped without invoking the handler (the
+/// same observable semantics as Blitz's dummy).
+#[derive(Debug, Default)]
+pub struct NoFetchNetProvider;
+
+impl NetProvider for NoFetchNetProvider {
+    fn fetch(&self, _doc_id: usize, _request: NetRequest, _handler: Box<dyn NetHandler>) {
+        // Intentionally dropped: no network access from the renderer.
+    }
 }
 
 /// Map the process-wide override to Blitz's shell `ColorScheme` for viewport
@@ -126,6 +194,37 @@ pub struct RenderDocument {
     next_incarnation: u64,
     incarnations: std::collections::HashMap<NodeId, u64>,
     attachments: std::collections::HashMap<NodeId, u64>,
+    budget: DomBudget,
+    created_nodes: usize,
+    text_bytes: usize,
+    attr_bytes: usize,
+    exceeded: bool,
+}
+
+/// OX cycle-4: cheap pre-parse node estimate. Counts element-open
+/// candidates (`<` followed by an ASCII letter) and assumes each element
+/// may also carry a text node (estimate = opens * 2). Over-estimate is
+/// intentional (fail closed): raw-text content containing literal tags
+/// (e.g. `<div>` inside a script string) may over-count and deny a page
+/// that would have fit — acceptable for the bounded extraction bridge,
+/// where the alternative is unbounded Blitz parse intermediates.
+fn estimate_nodes_exceeds(html: &str, max_nodes: usize) -> bool {
+    if max_nodes == 0 {
+        return false;
+    }
+    let bytes = html.as_bytes();
+    let mut opens = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic() {
+            opens = opens.saturating_add(1);
+            if opens.saturating_mul(2) > max_nodes {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 impl RenderDocument {
@@ -140,15 +239,39 @@ impl RenderDocument {
         base_url: Option<&str>,
         viewport: Viewport,
     ) -> Result<Self, RenderError> {
+        Self::from_html_with_budget(html, base_url, viewport, DomBudget::UNLIMITED)
+    }
+
+    /// Like [`Self::from_html`], but enforces a construction-time
+    /// [`DomBudget`] over the parsed tree BEFORE style/layout resolve:
+    /// counts nodes/text/attr bytes/depth once after parse; on excess the
+    /// document is returned latched `budget_exceeded` with resolve skipped
+    /// (callers must error, never serve the partial tree).
+    pub fn from_html_with_budget(
+        html: &str,
+        base_url: Option<&str>,
+        viewport: Viewport,
+        budget: DomBudget,
+    ) -> Result<Self, RenderError> {
         // base_url MUST be in DocumentConfig: blitz-html resolves eager
         // sub-resource ops (<img src>) DURING parsing, before the post-parse
         // `set_base_url` runs — without this, a relative img URL panics
         // (resolved against blitz's data: default).
+        // OX cycle-4: pre-parse estimate — an over-budget document is
+        // never handed to the Blitz parser at all (parse intermediates
+        // are the one allocation the mutation counters cannot bound).
+        let parse_exceeded = estimate_nodes_exceeds(html, budget.max_nodes);
+        let effective_html = if parse_exceeded {
+            "<html><head></head><body></body></html>"
+        } else {
+            html
+        };
         let config = DocumentConfig {
             base_url: base_url.map(str::to_string),
+            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
             ..DocumentConfig::default()
         };
-        let mut doc = HtmlDocument::from_html(html, config).into_inner();
+        let mut doc = HtmlDocument::from_html(effective_html, config).into_inner();
 
         if let Some(url) = base_url {
             doc.set_base_url(url);
@@ -163,8 +286,43 @@ impl RenderDocument {
             effective_color_scheme(),
         ));
 
-        // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
-        doc.resolve(0.0);
+        let mut created_nodes = 0usize;
+        let mut text_bytes = 0usize;
+        let mut attr_bytes = 0usize;
+        let mut exceeded = parse_exceeded;
+        if budget.is_finite() {
+            let root_id = doc.root_element().id;
+            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
+            while let Some((id, depth)) = stack.pop() {
+                let Some(node) = doc.get_node(id) else { continue };
+                created_nodes = created_nodes.saturating_add(1);
+                if budget.depth_exceeded(depth) {
+                    exceeded = true;
+                }
+                if let NodeData::Text(text) = &node.data {
+                    text_bytes = text_bytes.saturating_add(text.content.len());
+                }
+                if let Some(attrs) = node.attrs() {
+                    for a in attrs {
+                        attr_bytes = attr_bytes.saturating_add(a.name.local.len() + a.value.len());
+                    }
+                }
+                for &child in &node.children {
+                    stack.push((child, depth + 1));
+                }
+            }
+            if budget.nodes_exceeded(created_nodes)
+                || budget.text_exceeded(text_bytes)
+                || budget.attr_exceeded(attr_bytes)
+            {
+                exceeded = true;
+            }
+        }
+
+        if !exceeded {
+            // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
+            doc.resolve(0.0);
+        }
 
         Ok(Self {
             doc,
@@ -173,6 +331,11 @@ impl RenderDocument {
             next_incarnation: 1,
             incarnations: Default::default(),
             attachments: Default::default(),
+            budget,
+            created_nodes,
+            text_bytes,
+            attr_bytes,
+            exceeded,
         })
     }
 
@@ -189,16 +352,35 @@ impl RenderDocument {
         viewport: Viewport,
         fonts: &[Vec<u8>],
     ) -> Result<Self, RenderError> {
+        Self::from_html_with_fonts_and_budget(html, base_url, viewport, fonts, DomBudget::UNLIMITED)
+    }
+
+    /// [`Self::from_html_with_fonts`] with a construction-time [`DomBudget`]
+    /// enforced before resolve (see [`Self::from_html_with_budget`]).
+    pub fn from_html_with_fonts_and_budget(
+        html: &str,
+        base_url: Option<&str>,
+        viewport: Viewport,
+        fonts: &[Vec<u8>],
+        budget: DomBudget,
+    ) -> Result<Self, RenderError> {
         let mut config = DocumentConfig {
             // See from_html: eager <img> ops resolve during parsing, so the
             // base URL has to be present in the config, not just post-parse.
             base_url: base_url.map(str::to_string),
+            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
             ..DocumentConfig::default()
         };
         if !fonts.is_empty() {
             config.font_ctx = Some(build_font_ctx(fonts));
         }
-        let mut doc = HtmlDocument::from_html(html, config).into_inner();
+        let parse_exceeded = estimate_nodes_exceeds(html, budget.max_nodes);
+        let effective_html = if parse_exceeded {
+            "<html><head></head><body></body></html>"
+        } else {
+            html
+        };
+        let mut doc = HtmlDocument::from_html(effective_html, config).into_inner();
         if let Some(url) = base_url {
             doc.set_base_url(url);
         }
@@ -208,7 +390,41 @@ impl RenderDocument {
             viewport.scale as f32,
             effective_color_scheme(),
         ));
-        doc.resolve(0.0);
+        let mut created_nodes = 0usize;
+        let mut text_bytes = 0usize;
+        let mut attr_bytes = 0usize;
+        let mut exceeded = parse_exceeded;
+        if budget.is_finite() {
+            let root_id = doc.root_element().id;
+            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
+            while let Some((id, depth)) = stack.pop() {
+                let Some(node) = doc.get_node(id) else { continue };
+                created_nodes = created_nodes.saturating_add(1);
+                if budget.depth_exceeded(depth) {
+                    exceeded = true;
+                }
+                if let NodeData::Text(text) = &node.data {
+                    text_bytes = text_bytes.saturating_add(text.content.len());
+                }
+                if let Some(attrs) = node.attrs() {
+                    for a in attrs {
+                        attr_bytes = attr_bytes.saturating_add(a.name.local.len() + a.value.len());
+                    }
+                }
+                for &child in &node.children {
+                    stack.push((child, depth + 1));
+                }
+            }
+            if budget.nodes_exceeded(created_nodes)
+                || budget.text_exceeded(text_bytes)
+                || budget.attr_exceeded(attr_bytes)
+            {
+                exceeded = true;
+            }
+        }
+        if !exceeded {
+            doc.resolve(0.0);
+        }
         Ok(Self {
             doc,
             viewport,
@@ -216,7 +432,101 @@ impl RenderDocument {
             next_incarnation: 1,
             incarnations: Default::default(),
             attachments: Default::default(),
+            budget,
+            created_nodes,
+            text_bytes,
+            attr_bytes,
+            exceeded,
         })
+    }
+
+    /// Whether a finite [`DomBudget`] has been exhausted. Once true it
+    /// latches for the life of this document; mutations no-op.
+    pub fn budget_exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    /// (created_nodes, text_bytes, attr_bytes) counters, for tests/diagnostics.
+    pub fn dom_counters(&self) -> (usize, usize, usize) {
+        (self.created_nodes, self.text_bytes, self.attr_bytes)
+    }
+
+    /// Replace the construction budget. Intended for freshly built
+    /// documents before any JS mutation; counters are NOT reset (they
+    /// reflect allocations already made, including parse).
+    pub fn set_dom_budget(&mut self, budget: DomBudget) {
+        self.budget = budget;
+        if budget.nodes_exceeded(self.created_nodes)
+            || budget.text_exceeded(self.text_bytes)
+            || budget.attr_exceeded(self.attr_bytes)
+        {
+            self.exceeded = true;
+        }
+    }
+
+    fn depth_of(&self, node: NodeId) -> usize {
+        // Root element (<html>) is depth 1; the synthesized document
+        // wrapper above it is not counted (matches serializer depth).
+        let root_id = self.doc.root_element().id;
+        let mut depth = 1usize;
+        let mut cur = node;
+        while cur != root_id {
+            match self.doc.get_node(cur).and_then(|n| n.parent) {
+                Some(parent) => {
+                    cur = parent;
+                    depth += 1;
+                    if depth > 1_000_000 {
+                        break; // defensive; tree is acyclic by construction
+                    }
+                }
+                None => break,
+            }
+        }
+        depth
+    }
+
+    fn subtree_height_exceeds(&self, node: NodeId, rel_cap: usize) -> bool {
+        // Early-exit walk: true as soon as any descendant sits deeper
+        // than rel_cap below `node` (node itself = rel depth 0).
+        let mut stack: Vec<(NodeId, usize)> = vec![(node, 0)];
+        let mut steps = 0usize;
+        while let Some((id, rel)) = stack.pop() {
+            if rel > rel_cap {
+                return true;
+            }
+            steps += 1;
+            if steps > self.created_nodes.saturating_add(1) {
+                return false; // defensive bound; cannot exceed created count in a tree
+            }
+            if let Some(n) = self.doc.get_node(id) {
+                for &child in &n.children {
+                    stack.push((child, rel + 1));
+                }
+            }
+        }
+        false
+    }
+
+    fn check_depth_for_insert(&mut self, parent: NodeId, child: NodeId) -> bool {
+        // Returns true when the insert may proceed.
+        if self.max_depth_zero() || self.exceeded {
+            return !self.exceeded;
+        }
+        let parent_depth = self.depth_of(parent);
+        if self.budget.depth_exceeded(parent_depth + 1) {
+            self.exceeded = true;
+            return false;
+        }
+        let rel_cap = self.budget.max_depth.saturating_sub(parent_depth + 1);
+        if self.subtree_height_exceeds(child, rel_cap) {
+            self.exceeded = true;
+            return false;
+        }
+        true
+    }
+
+    fn max_depth_zero(&self) -> bool {
+        self.budget.max_depth == 0
     }
 
     /// Borrow the inner [`BaseDocument`] (read-only).
@@ -387,6 +697,14 @@ impl RenderDocument {
     /// Create a new element node (detached; use [`Self::append_child`] to
     /// attach it).
     pub fn create_element(&mut self, tag: &str) -> NodeId {
+        if self.exceeded {
+            return DOM_BUDGET_EXCEEDED_ID;
+        }
+        self.created_nodes = self.created_nodes.saturating_add(1);
+        if self.budget.nodes_exceeded(self.created_nodes) {
+            self.exceeded = true;
+            return DOM_BUDGET_EXCEEDED_ID;
+        }
         self.tree_revision += 1;
         let id = self.doc.mutate().create_element(html_name(tag), Vec::new());
         self.incarnations.remove(&id);
@@ -396,6 +714,17 @@ impl RenderDocument {
 
     /// Create a new text node (detached).
     pub fn create_text_node(&mut self, text: &str) -> NodeId {
+        if self.exceeded {
+            return DOM_BUDGET_EXCEEDED_ID;
+        }
+        self.created_nodes = self.created_nodes.saturating_add(1);
+        self.text_bytes = self.text_bytes.saturating_add(text.len());
+        if self.budget.nodes_exceeded(self.created_nodes)
+            || self.budget.text_exceeded(self.text_bytes)
+        {
+            self.exceeded = true;
+            return DOM_BUDGET_EXCEEDED_ID;
+        }
         self.tree_revision += 1;
         let id = self.doc.create_text_node(text);
         self.incarnations.remove(&id);
@@ -405,6 +734,9 @@ impl RenderDocument {
 
     /// Append `child` to `parent`'s children.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.exceeded || !self.check_depth_for_insert(parent, child) {
+            return;
+        }
         self.tree_revision += 1;
         self.mark_attachment_subtree(child);
         self.doc.mutate().append_children(parent, &[child]);
@@ -412,6 +744,18 @@ impl RenderDocument {
 
     /// Insert `new_node` before `anchor` under the same parent.
     pub fn insert_before(&mut self, anchor: NodeId, new_node: NodeId) {
+        if self.exceeded {
+            return;
+        }
+        let parent = self.doc.get_node(anchor).and_then(|n| n.parent);
+        match parent {
+            Some(p) => {
+                if !self.check_depth_for_insert(p, new_node) {
+                    return;
+                }
+            }
+            None => return,
+        }
         self.tree_revision += 1;
         self.mark_attachment_subtree(new_node);
         self.doc.mutate().insert_nodes_before(anchor, &[new_node]);
@@ -486,6 +830,14 @@ impl RenderDocument {
 
     /// Set (or replace) an attribute on `node`.
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        if self.exceeded {
+            return;
+        }
+        self.attr_bytes = self.attr_bytes.saturating_add(name.len() + value.len());
+        if self.budget.attr_exceeded(self.attr_bytes) {
+            self.exceeded = true;
+            return;
+        }
         self.doc
             .mutate()
             .set_attribute(node, html_name(name), value);
@@ -517,6 +869,12 @@ impl RenderDocument {
 
     /// Detach `node` from its parent. Blitz preserves the node and listeners.
     pub fn remove_node(&mut self, node: NodeId) {
+        // OX cycle-4: sentinel/invalid ids (budget-exceeded creation) and
+        // post-budget removals are no-ops; Blitz mutate on an unknown id
+        // must never be reached (panic = process abort under panic=abort).
+        if self.exceeded || self.doc.get_node(node).is_none() {
+            return;
+        }
         self.tree_revision += 1;
         self.mark_attachment_subtree(node);
         self.doc.mutate().remove_node(node);
@@ -594,3 +952,116 @@ fn build_font_ctx(fonts: &[Vec<u8>]) -> parley::FontContext {
     }
     ctx
 }
+
+#[cfg(test)]
+mod dom_budget_tests {
+    use super::*;
+
+    fn vp() -> Viewport {
+        Viewport { width: 800, height: 600, scale: 1.0 }
+    }
+
+    #[test]
+    fn parse_counts_and_exceeds_tiny_budget() {
+        let html = "<html><body><p>hello</p><p>world</p></body></html>";
+        let ok = RenderDocument::from_html_with_budget(
+            html, None, vp(),
+            DomBudget { max_nodes: 1000, max_text_bytes: 1000, max_attr_bytes: 1000, max_depth: 64 },
+        ).unwrap();
+        assert!(!ok.budget_exceeded());
+        let (nodes, text, _) = ok.dom_counters();
+        assert!(nodes >= 5, "nodes={nodes}");
+        assert!(text >= 10, "text={text}");
+
+        let tiny = RenderDocument::from_html_with_budget(
+            html, None, vp(),
+            DomBudget { max_nodes: 2, ..DomBudget::UNLIMITED },
+        ).unwrap();
+        assert!(tiny.budget_exceeded());
+    }
+
+    #[test]
+    fn create_beyond_node_cap_returns_sentinel() {
+        let mut doc = RenderDocument::from_html_with_budget(
+            "<html><body></body></html>", None, vp(),
+            DomBudget { max_nodes: 8, ..DomBudget::UNLIMITED },
+        ).unwrap();
+        let mut saw_sentinel = false;
+        for _ in 0..64 {
+            let id = doc.create_element("div");
+            if id == DOM_BUDGET_EXCEEDED_ID {
+                saw_sentinel = true;
+                break;
+            }
+        }
+        assert!(saw_sentinel, "expected sentinel once node cap hit");
+        assert!(doc.budget_exceeded());
+        // Post-exceed creation stays a cheap no-op sentinel.
+        assert_eq!(doc.create_text_node("x"), DOM_BUDGET_EXCEEDED_ID);
+    }
+
+    #[test]
+    fn text_and_attr_budgets_latch() {
+        let mut doc = RenderDocument::from_html_with_budget(
+            "<html><body></body></html>", None, vp(),
+            DomBudget { max_nodes: 10_000, max_text_bytes: 16, max_attr_bytes: 8, max_depth: 64 },
+        ).unwrap();
+        let root = doc.root_element_id();
+        doc.set_attribute(root, "class", "waytoolongvalue");
+        assert!(doc.budget_exceeded(), "attr budget must latch");
+    }
+
+    #[test]
+    fn depth_budget_latches_on_deep_append_chain() {
+        let mut doc = RenderDocument::from_html_with_budget(
+            "<html><body></body></html>", None, vp(),
+            DomBudget { max_nodes: 10_000, max_depth: 4, ..DomBudget::UNLIMITED },
+        ).unwrap();
+        assert!(!doc.budget_exceeded());
+        let body = doc.children_ids(doc.root_element_id()).into_iter().find(|&id| doc.tag_name(id).as_deref() == Some("body")).expect("body");
+        let mut parent = body;
+        for _ in 0..16 {
+            let child = doc.create_element("div");
+            if child == DOM_BUDGET_EXCEEDED_ID { break; }
+            doc.append_child(parent, child);
+            if doc.budget_exceeded() { break; }
+            parent = child;
+        }
+        assert!(doc.budget_exceeded(), "deep append chain must latch depth budget");
+    }
+
+    #[test]
+    fn pre_parse_estimate_denies_oversized_markup() {
+        // 2000 elements of markup vs a 50-node budget: the estimate must
+        // trip and the returned doc is the minimal stub, already latched.
+        let big = format!("<html><body>{}</body></html>", "<div><p>x</p></div>".repeat(2000));
+        let doc = RenderDocument::from_html_with_budget(
+            &big, None, vp(),
+            DomBudget { max_nodes: 50, ..DomBudget::UNLIMITED },
+        ).unwrap();
+        assert!(doc.budget_exceeded());
+        let (nodes, _, _) = doc.dom_counters();
+        assert!(nodes <= 8, "stub doc must not carry the parsed tree, nodes={nodes}");
+    }
+
+    #[test]
+    fn remove_unknown_node_is_noop() {
+        let mut doc = RenderDocument::from_html(
+            "<html><body><p>x</p></body></html>", None, vp(),
+        ).unwrap();
+        doc.remove_node(DOM_BUDGET_EXCEEDED_ID);
+        doc.remove_node(usize::MAX);
+        assert!(!doc.budget_exceeded());
+    }
+
+    #[test]
+    fn unlimited_default_unaffected() {
+        let mut doc = RenderDocument::from_html(
+            "<html><body><p>x</p></body></html>", None, vp(),
+        ).unwrap();
+        assert!(!doc.budget_exceeded());
+        let id = doc.create_element("div");
+        assert_ne!(id, DOM_BUDGET_EXCEEDED_ID);
+    }
+}
+
