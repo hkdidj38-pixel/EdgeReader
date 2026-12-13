@@ -1,0 +1,12 @@
+# Codacy path exclusions (reviewed, keep minimal).
+#
+# apify/src/browser-adapter.ts: the RSS monitor reads
+# /proc/<pid>/status for a spawn-owned child pid. The pid is validated
+# as a positive integer at the call site and the suffix is fixed, so
+# path traversal is impossible by construction; Codacy's non-literal
+# fs-path rule cannot express that invariant and flags it as a new
+# issue on every touch. CodeQL and the biome lint lane in CI still
+# analyze this file; removing this exclusion reinstates the false
+# positive and should only happen with an analyzer-side fix.
+exclude_paths:
+  - "apify/src/browser-adapter.ts"
