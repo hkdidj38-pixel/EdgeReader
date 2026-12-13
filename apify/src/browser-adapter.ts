@@ -220,6 +220,7 @@ export async function attemptBrowserRender(
           // fd-based read of the /proc entry for a spawn-owned numeric
           // pid (never user input): the path cannot traverse because
           // pid is a validated positive integer and the suffix is fixed.
+          // codacy-disable-next-line -- spawn-owned validated integer pid; fixed /proc suffix, traversal impossible
           fd = openSync(`/proc/${pid}/status`, "r");
           const buf = Buffer.alloc(8192);
           const n = readSync(fd, buf, 0, buf.length, 0);
