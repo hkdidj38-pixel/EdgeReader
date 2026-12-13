@@ -136,11 +136,22 @@ impl wreq::cookie::CookieStore for JarCookieStore {
 }
 
 /// HTTP client wrapper with cookie support and configurable defaults.
+/// OX cycle-4 local patch: centralized pre-dispatch request policy.
+/// Implemented by the embedding (EdgeReader bridge) and evaluated by
+/// HttpClient at every send site plus inside the redirect policy,
+/// BEFORE wreq/TLS dispatch. `evaluate` receives the effective method
+/// (uppercasing is the implementor's contract) and the target URL.
+/// Returning false denies the request with a NetworkError (fail closed).
+pub trait RequestPolicy: Send + Sync + std::fmt::Debug {
+    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool;
+}
+
 pub struct HttpClient {
     client: Client,
     config: BrowserConfig,
     cookie_jar: Arc<RwLock<CookieJar>>,
     ip_filter: Arc<IpFilter>,
+    request_policy: Option<Arc<dyn RequestPolicy>>,
 }
 
 /// Outcome of [`HttpClient::fetch_with_challenge_retry`].
@@ -217,6 +228,8 @@ impl HttpClient {
             Arc::new(IpFilter::new())
         };
         let redirect_filter = ip_filter.clone();
+        let request_policy: Option<Arc<dyn RequestPolicy>> = config.request_policy.clone();
+        let redirect_policy_hook = request_policy.clone();
 
         let mut builder = Client::builder()
             .emulation(Emulation::Chrome149)
@@ -237,7 +250,6 @@ impl HttpClient {
             // redirect hops, which never pass through this wrapper) and
             // feeds every response's Set-Cookie back into it. The redirect
             // policy stays SSRF-only.
-            .cookie_provider(JarCookieStore(Arc::clone(&cookie_jar)))
             .redirect(wreq::redirect::Policy::custom(move |attempt| {
                 let url = match Url::parse(&attempt.uri.to_string()) {
                     Ok(u) => u,
@@ -247,8 +259,30 @@ impl HttpClient {
                     tracing::warn!("SSRF blocked: redirect to {} rejected (blocked IP)", url);
                     return attempt.stop();
                 }
+                // OX cycle-4: per-hop request-policy evaluation. Method
+                // invariant: with a policy installed the bridge admits
+                // only GET/HEAD initial requests, and wreq preserves
+                // GET/HEAD across 301/302/303 (307/308 preserve as-is),
+                // so evaluating the hop as GET is sound under the hook.
+                if let Some(policy) = &redirect_policy_hook
+                    && !policy.evaluate("GET", &url, &[])
+                {
+                    tracing::warn!("request policy blocked redirect to {}", url);
+                    // Error (not stop): a denied hop must fail the request,
+                    // never surface the 3xx response as a successful page.
+                    return attempt.error("request policy denied redirect");
+                }
                 attempt.follow()
             }));
+        // OX cycle-4: with a request policy installed, wreq's cookie
+        // provider is NOT attached — cookie injection would happen
+        // inside wreq, invisible to (and after) the policy hook.
+        // The jar still records Set-Cookie from wrapper responses.
+        let mut builder = if request_policy.is_some() {
+            builder
+        } else {
+            builder.cookie_provider(JarCookieStore(Arc::clone(&cookie_jar)))
+        };
 
         if config.accept_invalid_certs {
             builder = builder.tls_cert_verification(false);
@@ -272,6 +306,7 @@ impl HttpClient {
             config: config.clone(),
             cookie_jar,
             ip_filter,
+            request_policy,
         })
     }
 
@@ -283,6 +318,24 @@ impl HttpClient {
             return Err(CoreError::NetworkError(format!(
                 "SSRF blocked: hostname {} resolves to a blocked IP address",
                 host
+            )));
+        }
+        Ok(())
+    }
+
+    /// OX cycle-4: centralized pre-dispatch policy evaluation.
+    /// No policy installed = upstream behavior (allow).
+    fn check_request_policy(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Result<()> {
+        if let Some(policy) = &self.request_policy
+            && !policy.evaluate(method, url, headers)
+        {
+            return Err(CoreError::NetworkError(format!(
+                "request policy denied: {method} {url}"
             )));
         }
         Ok(())
@@ -316,6 +369,11 @@ impl HttpClient {
         ov: Option<&RequestOverrides>,
     ) -> Result<Response> {
         self.check_ssrf(url)?;
+        self.check_request_policy(
+            "GET",
+            url,
+            ov.map(|o| o.extra_headers.as_slice()).unwrap_or(&[]),
+        )?;
 
         tracing::debug!(url = %url, "HTTP request started");
 
@@ -364,6 +422,7 @@ impl HttpClient {
         use wreq::header::{HeaderName, HeaderValue};
 
         self.check_ssrf(url)?;
+        self.check_request_policy(method, url, headers)?;
 
         tracing::debug!(url = %url, method = %method, "HTTP request started");
 
@@ -706,6 +765,7 @@ impl HttpClient {
                 let effective_post = post_data_mod.as_deref();
 
                 self.check_ssrf(&effective_url)?;
+                self.check_request_policy(effective_method, &effective_url, &headers_mod)?;
 
                 let mut req_builder = if effective_method == "POST" {
                     let body = effective_post.unwrap_or_default();
@@ -877,6 +937,7 @@ impl HttpClient {
         ov: Option<&RequestOverrides>,
     ) -> Result<Response> {
         self.check_ssrf(url)?;
+        self.check_request_policy("POST", url, &[])?;
 
         let mut request = self.client.post(url.as_str()).body(body);
         request = apply_request_overrides(request, ov);
@@ -906,6 +967,7 @@ impl HttpClient {
         ov: Option<&RequestOverrides>,
     ) -> Result<Response> {
         self.check_ssrf(url)?;
+        self.check_request_policy("POST", url, &[])?;
 
         let mut request = self.client.post(url.as_str()).json(json);
         request = apply_request_overrides(request, ov);
@@ -935,6 +997,7 @@ impl HttpClient {
         ov: Option<&RequestOverrides>,
     ) -> Result<Response> {
         self.check_ssrf(url)?;
+        self.check_request_policy("POST", url, &[])?;
 
         let mut request = self.client.post(url.as_str()).form(form);
         request = apply_request_overrides(request, ov);

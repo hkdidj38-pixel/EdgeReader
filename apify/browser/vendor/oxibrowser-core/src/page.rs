@@ -68,8 +68,20 @@ impl Page {
         status: u16,
         content_type: String,
     ) -> Result<Self> {
+        Self::from_html_with_budget(url, html, status, content_type, oxibrowser_render::DomBudget::UNLIMITED).await
+    }
+
+    /// Budgeted variant (see `Frame::from_html_with_budget`).
+    #[tracing::instrument(skip(html, budget), err)]
+    pub async fn from_html_with_budget(
+        url: Url,
+        html: &str,
+        status: u16,
+        content_type: String,
+        budget: oxibrowser_render::DomBudget,
+    ) -> Result<Self> {
         let id = PageId::next();
-        let root_frame = Frame::from_html(url.clone(), html).await?;
+        let root_frame = Frame::from_html_with_budget(url.clone(), html, budget).await?;
 
         // Extract title from the frame's DOM
         let title = root_frame.extract_title();

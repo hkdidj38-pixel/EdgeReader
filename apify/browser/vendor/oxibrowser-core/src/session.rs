@@ -1204,7 +1204,7 @@ impl Session {
             .await;
 
         // Create a new page for this navigation (use final URL after redirects)
-        let mut page = Page::from_html(final_url.clone(), &html, status, ct_header).await?;
+        let mut page = Page::from_html_with_budget(final_url.clone(), &html, status, ct_header, self.config_dom_budget()).await?;
 
         // Phase 8: populate child <iframe> frames by fetching each
         // src (resolved against the page URL) and parsing it into a child Frame.
@@ -1436,7 +1436,7 @@ impl Session {
             .decode_utf8()
             .unwrap_or_else(|_| encoded_body.into());
 
-        let page = Page::from_html(url.clone(), &body, 200, mime.clone()).await?;
+        let page = Page::from_html_with_budget(url.clone(), &body, 200, mime.clone(), self.config_dom_budget()).await?;
         if self.history.is_empty() {
         } else if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
@@ -1454,7 +1454,7 @@ impl Session {
     async fn navigate_about(&mut self) -> Result<()> {
         const ABOUT_HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>about:blank</title></head><body></body></html>"#;
         let about_url = Url::parse("about:blank").unwrap();
-        let page = Page::from_html(about_url.clone(), ABOUT_HTML, 200, "text/html".into()).await?;
+        let page = Page::from_html_with_budget(about_url.clone(), ABOUT_HTML, 200, "text/html".into(), self.config_dom_budget()).await?;
         if self.history.is_empty() {
         } else if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
@@ -1542,7 +1542,7 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html(url, &html, 200, ct_header).await?);
+            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1591,7 +1591,7 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html(url, &html, 200, ct_header).await?);
+            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1638,7 +1638,7 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html(url.clone(), &html, 200, ct_header).await?);
+            self.active_page = Some(Page::from_html_with_budget(url.clone(), &html, 200, ct_header, self.config_dom_budget()).await?);
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1738,7 +1738,7 @@ impl Session {
         }
 
         // Create a new page for this navigation (use final URL after redirects)
-        let page = Page::from_html(final_url.clone(), &html, status, ct).await?;
+        let page = Page::from_html_with_budget(final_url.clone(), &html, status, ct, self.config_dom_budget()).await?;
 
         // Update history
         if self.history.is_empty() {
@@ -2383,6 +2383,17 @@ impl Session {
     ///
     /// For CDP DOM/OXI and `extract` readers — reflects JS mutations because it
     /// is derived from the `RenderDocument` on the JS thread.
+    /// OX cycle-4: DOM budget derived from this session's config
+    /// (single source with the JS-thread budget threading).
+    fn config_dom_budget(&self) -> oxibrowser_render::DomBudget {
+        oxibrowser_render::DomBudget {
+            max_nodes: self.config.dom_max_nodes,
+            max_text_bytes: self.config.dom_max_text_bytes,
+            max_attr_bytes: self.config.dom_max_attr_bytes,
+            max_depth: self.config.dom_max_depth,
+        }
+    }
+
     pub async fn dom_snapshot(&mut self) -> Result<Option<crate::js::dom_snapshot::DomSnapshot>> {
         // OX cycle-3 gate: never materialize/serve a budget-breaching DOM.
         if self.js_runtime.dom_budget_exceeded() {

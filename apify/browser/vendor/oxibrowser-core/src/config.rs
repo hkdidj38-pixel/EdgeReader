@@ -183,6 +183,12 @@ pub struct BrowserConfig {
     /// Default false = upstream behavior.
     #[serde(default)]
     pub defer_window_globals: bool,
+    /// EdgeReader OX cycle-4 local patch: optional centralized
+    /// request-policy hook evaluated by HttpClient before wreq dispatch
+    /// (and per redirect hop). None = upstream behavior. Never
+    /// (de)serialized; set programmatically by the embedding (bridge).
+    #[serde(skip)]
+    pub request_policy: Option<std::sync::Arc<dyn crate::network::client::RequestPolicy>>,
     /// EdgeReader OX cycle-3 local patch: construction-time DOM budget.
     /// 0 = unlimited (upstream default). Threaded to JsRuntimeConfig.
     #[serde(default)]
@@ -293,6 +299,7 @@ impl Default for BrowserConfig {
             enable_ssrf_filter: default_true(),
             disable_websocket: false,
             defer_window_globals: false,
+            request_policy: None,
             dom_max_nodes: 0,
             dom_max_text_bytes: 0,
             dom_max_attr_bytes: 0,
