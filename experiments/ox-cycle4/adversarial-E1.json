@@ -1,0 +1,55 @@
+{
+ "label": "E-hardened",
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/E-hardened",
+ "rows": [
+  {
+   "path": "/heap-repeat",
+   "ms": 84,
+   "code": "ok",
+   "peakMiB": 76,
+   "elements": 9
+  },
+  {
+   "path": "/heap-loop",
+   "ms": 25059,
+   "code": "TIMEOUT",
+   "peakMiB": 601,
+   "elements": null
+  },
+  {
+   "path": "/churn",
+   "ms": 546,
+   "code": "INTERNAL",
+   "peakMiB": 65,
+   "elements": null
+  },
+  {
+   "path": "/deep-nest",
+   "ms": 149,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 33,
+   "elements": null
+  },
+  {
+   "path": "/iframe-storm",
+   "ms": 1161,
+   "code": "ok",
+   "peakMiB": 111,
+   "elements": 44
+  },
+  {
+   "path": "/big-markup",
+   "ms": 2323,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 375,
+   "elements": null
+  },
+  {
+   "path": "/attr-bomb",
+   "ms": 73,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 32,
+   "elements": null
+  }
+ ]
+}
