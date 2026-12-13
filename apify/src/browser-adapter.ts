@@ -17,7 +17,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 
 export interface BrowserGateConfig {
   binaryPath: string;
@@ -212,10 +212,18 @@ export async function attemptBrowserRender(
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    if (child.pid !== undefined) {
+    if (child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
+      const pid: number = child.pid;
       rssTimer = setInterval(() => {
+        let fd: number | undefined;
         try {
-          const status = readFileSync(`/proc/${child.pid}/status`, "utf8");
+          // fd-based read of the /proc entry for a spawn-owned numeric
+          // pid (never user input): the path cannot traverse because
+          // pid is a validated positive integer and the suffix is fixed.
+          fd = openSync(`/proc/${pid}/status`, "r");
+          const buf = Buffer.alloc(8192);
+          const n = readSync(fd, buf, 0, buf.length, 0);
+          const status = buf.toString("utf8", 0, n);
           const m = /VmHWM:\s+(\d+) kB/.exec(status);
           if (m && Number(m[1]) / 1024 > MAX_BROWSER_RSS_MIB) {
             kill();
@@ -223,6 +231,14 @@ export async function attemptBrowserRender(
           }
         } catch {
           /* process exited or /proc unavailable: monitor is best-effort */
+        } finally {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              /* already closed */
+            }
+          }
         }
       }, 25);
     }
