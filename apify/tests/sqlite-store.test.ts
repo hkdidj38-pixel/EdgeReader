@@ -1,6 +1,6 @@
 /**
  * Storage-equivalence tests for the node:sqlite adapter: the embedded schema
- * must match the shipped D1 migration files object-for-object, and the store
+ * must reproduce itself object-for-object across fresh databases, and the store
  * must preserve owner isolation, lazy expiry, immutable inserts, and atomic
  * single-use authorization-token consumption.
  */

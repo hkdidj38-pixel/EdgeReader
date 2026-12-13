@@ -1,9 +1,9 @@
 /**
  * Responsibility: Full REST lifecycle integration test (OPEN → SNAPSHOT → EXTRACT → ACT →
- * NEW SNAPSHOT) against the real Worker via SELF. The upstream network boundary is stubbed
- * by replacing globalThis.fetch inside the worker isolate; robots and pages are served from
- * the stub. Uses public IP-literal hosts so the SSRF DNS precheck is skipped (no DNS in
- * tests) while canonicalization/classification still runs. D1 is the real local binding.
+ * NEW SNAPSHOT) against the real Hono app (createApp) with the SQLite snapshot store.
+ * The upstream network boundary is stubbed via the app env's fetch/transport hooks;
+ * robots and pages are served from the stub. Uses public IP-literal hosts so the SSRF DNS
+ * precheck is skipped (no DNS in tests) while canonicalization/classification still runs.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

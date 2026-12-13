@@ -1,5 +1,14 @@
 # Edge Reader — Single-File Agent Build Specification
 
+> **SUPERSEDED (2026, PR #27):** This document is the historical
+> Cloudflare Workers + D1 build specification. The production architecture
+> is now Node.js 24 + TypeScript on Apify with local SQLite (see
+> README.md, BOUNDARIES.md, SECURITY.md, docs/ARCHITECTURE.md).
+> Retained unchanged below as engineering history; do not implement
+> against it. An experimental, default-disabled Rust OxiBrowser hybrid
+> subsystem now exists under apify/browser/ (see PRs #31-#34) but is
+> excluded from the default static production image.
+
 **Purpose:** This is the complete, self-contained build instruction for a coding agent. It consolidates the architecture review (`edge-reader-architecture-review.md`) and the agent master prompt into one artifact. If this file and any other document conflict, this file wins for implementation; the architecture doc wins for rationale. The agent must not need to read anything else to execute.
 
 **Status:** Pre-production. Build in phases. No phase starts until the previous gate is green.
