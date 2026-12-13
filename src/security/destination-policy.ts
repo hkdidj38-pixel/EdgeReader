@@ -42,6 +42,13 @@ export interface DestinationPolicyDeps {
   fetchLimits?: Partial<FetchLimits>;
   /** Threaded into the robots fetch so single-label hosts allowed by deployment config are not re-rejected there. */
   allowSingleLabelHosts?: boolean;
+  /**
+   * OX cycle-3 candidate (G5): skip the robots cache for this evaluation
+   * (fresh bounded fetch, not written back). Used by the hybrid browser
+   * tier so escalation re-checks robots at attempt time instead of
+   * inheriting a possibly stale/evicted static-fetch verdict.
+   */
+  bypassRobotsCache?: boolean;
 }
 
 /** Build the shared destination policy consulted before every page request hop. */
@@ -58,6 +65,7 @@ export function createDestinationPolicy(
   }> => {
     try {
       const robots = await fetchRobots(canonicalUrl.origin, {
+        useCache: !(deps.bypassRobotsCache ?? false),
         config: { robotsPolicy: config.robotsPolicy },
         path: `${canonicalUrl.pathname}${canonicalUrl.search}`,
         ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
