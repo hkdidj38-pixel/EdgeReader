@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directories:
+      - "/"
+      - "/apify"
+    schedule:
+      interval: weekly
+    groups:
+      npm-patches:
+        update-types:
+          - patch
+  - package-ecosystem: "cargo"
+    directory: "/apify/browser"
+    schedule:
+      interval: weekly
+    groups:
+      rust-patches:
+        update-types:
+          - patch
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      action-patches:
+        update-types:
+          - patch
