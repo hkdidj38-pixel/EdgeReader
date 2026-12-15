@@ -1,0 +1,84 @@
+name: Security supply chain
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-supply-chain-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+        with:
+          fail-on-severity: high
+
+  image-scan:
+    name: Static image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build static Actor image
+        run: docker build --target runtime-static -f apify/Dockerfile -t edgereader-security:local .
+      # Report first so existing findings can be triaged before enforcement.
+      - name: Report image vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: edgereader-security:local
+          format: json
+          output: trivy-report.json
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+      - name: Upload image report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: edgereader-static-image-report
+          path: trivy-report.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  sbom:
+    name: Dependency SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - name: Generate production dependency SBOMs
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix apify --ignore-scripts
+          npm sbom --omit=dev --sbom-format=cyclonedx > root-sbom.cdx.json
+          npm sbom --prefix apify --omit=dev --sbom-format=cyclonedx > apify-sbom.cdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: edgereader-dependency-sboms
+          path: |
+            root-sbom.cdx.json
+            apify-sbom.cdx.json
+          retention-days: 14
+          if-no-files-found: error
