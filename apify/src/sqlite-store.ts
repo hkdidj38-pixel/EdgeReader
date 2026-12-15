@@ -6,11 +6,11 @@
  * serialized synchronous access (one process, one connection) with bounded,
  * pre-prepared parameterized statements — no ORM, no extra dependency.
  *
- * SCHEMA EQUIVALENCE: `SQLITE_MIGRATIONS` below reproduces migrations/
- * 0001_initial.sql, 0002_authorization_tokens.sql, and
- * 0003_snapshot_content_html.sql statement-for-statement (append-only order).
- * A test applies the on-disk migration files to a scratch database and this
- * embedded schema to another, then compares sqlite_master SQL per object.
+ * SCHEMA EQUIVALENCE: `SQLITE_MIGRATIONS` below is the canonical schema,
+ * embedded statement-for-statement in append-only order (it reproduces the
+ * retired Cloudflare-era D1 migrations 0001–0003; those files no longer
+ * ship). Tests apply this embedded schema to scratch databases and compare
+ * sqlite_master SQL per object.
  * Applied migrations are recorded in `schema_migrations` so reopening an
  * existing database file is idempotent and future append-only migrations
  * apply in order inside a transaction.

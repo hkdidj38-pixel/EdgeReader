@@ -38,7 +38,7 @@ describe("EDR-001: authentication runs before per-owner rate limiting", () => {
     vi.unstubAllGlobals();
   });
 
-  /** Worker env (real D1) with both test keys configured. */
+  /** Node app env (SQLite-backed store) with both test keys configured. */
   async function appWithKeys() {
     const env: Env = {
       ...(workerEnv as unknown as Env),
