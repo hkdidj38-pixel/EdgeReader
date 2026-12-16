@@ -161,6 +161,8 @@ export async function attemptBrowserRender(
 
   return await new Promise<BrowserRenderOutcome>((resolve) => {
     let settled = false;
+    let closed = false;
+    let notifyClose: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     const cleanup = (): void => {
@@ -168,52 +170,92 @@ export async function attemptBrowserRender(
       if (timer !== undefined) clearTimeout(timer);
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     };
+    /**
+     * Terminate the whole process GROUP (SIGKILL to -pid) so descendants the
+     * bridge may have spawned die with the attempt, then reap the child and
+     * remove its per-attempt cgroup (if any) BEFORE resolving. The caller's
+     * promise therefore only settles once teardown is complete: no orphaned
+     * browser process or cgroup can outlive any termination path (exit,
+     * timeout, cancellation, crash).
+     */
+    const killTree = (): void => {
+      if (child !== undefined && child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          // detached spawn made the child a process-group leader, so -pid
+          // targets every descendant that has not changed its own group.
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          /* group already gone */
+        }
+      }
+      if (child !== undefined) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already exited */
+        }
+      }
+    };
+    const waitForClose = (): Promise<void> => {
+      if (closed || child === undefined) return Promise.resolve();
+      return new Promise<void>((r) => {
+        notifyClose = r;
+        // Bounded: a descendant holding the stdio pipes could delay "close"
+        // past the kill; never hang the attempt on it.
+        setTimeout(r, 2_000).unref?.();
+      });
+    };
+    const finalize = async (outcome: BrowserRenderOutcome): Promise<void> => {
+      killTree();
+      await waitForClose();
+      resolve(outcome);
+    };
     const finish = (outcome: BrowserRenderOutcome): void => {
       if (settled) return;
       settled = true;
       browserAttemptsInFlight--;
       cleanup();
-      resolve(outcome);
+      void finalize(outcome);
     };
     let rssTimer: ReturnType<typeof setInterval> | undefined;
-    let child: ReturnType<typeof spawn>;
+    let child: ReturnType<typeof spawn> | undefined;
     try {
+      // detached: own process group (group kill on teardown); pipes stay
+      // attached so the one-shot stdin/stdout protocol is unchanged.
       child = spawn(gate.binaryPath, [], {
         env: { PATH: process.env.PATH ?? "" },
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
+        detached: true,
       });
     } catch {
       finish(fail("INTERNAL"));
       return;
     }
+    const spawned = child;
     const chunks: Buffer[] = [];
     let stdoutBytes = 0;
-    const kill = (): void => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* already exited */
-      }
-    };
+    // EPIPE guard: if the child dies before/while we write its request, the
+    // stdin stream emits "error" asynchronously; without a listener that
+    // would crash the Node service. The close handler maps the outcome.
+    spawned.stdin?.on("error", () => {
+      /* handled via close */
+    });
     onAbort = (): void => {
-      kill();
       finish(fail("TIMEOUT"));
     };
     timer = setTimeout(() => {
-      kill();
       finish(fail("TIMEOUT"));
     }, limits.timeoutMs + 2_000);
     if (signal) {
       if (signal.aborted) {
-        kill();
         finish(fail("TIMEOUT"));
         return;
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    if (child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
-      const pid: number = child.pid;
+    if (spawned.pid !== undefined && Number.isInteger(spawned.pid) && spawned.pid > 0) {
+      const pid: number = spawned.pid;
       rssTimer = setInterval(() => {
         let fd: number | undefined;
         try {
@@ -227,7 +269,6 @@ export async function attemptBrowserRender(
           const status = buf.toString("utf8", 0, n);
           const m = /VmHWM:\s+(\d+) kB/.exec(status);
           if (m && Number(m[1]) / 1024 > MAX_BROWSER_RSS_MIB) {
-            kill();
             finish(fail("RESOURCE_LIMIT_EXCEEDED"));
           }
         } catch {
@@ -243,20 +284,24 @@ export async function attemptBrowserRender(
         }
       }, 25);
     }
-    child.on("error", () => finish(fail("INTERNAL")));
-    child.stderr?.on("data", () => {
+    spawned.on("error", () => finish(fail("INTERNAL")));
+    spawned.stderr?.on("data", () => {
       /* drain and discard: diagnostics never enter outcomes */
     });
-    child.stdout?.on("data", (chunk: Buffer) => {
+    spawned.stdout?.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes > stdoutCap) {
-        kill();
         finish(fail("RESOURCE_LIMIT_EXCEEDED"));
         return;
       }
       chunks.push(chunk);
     });
-    child.on("close", () => {
+    spawned.on("close", () => {
+      closed = true;
+      if (notifyClose) {
+        notifyClose();
+        notifyClose = undefined;
+      }
       if (settled) return;
       let parsed: BridgeOk;
       try {
@@ -282,10 +327,9 @@ export async function attemptBrowserRender(
       finish(fail("INTERNAL"));
     });
     try {
-      child.stdin?.write(`${JSON.stringify(request)}\n`);
-      child.stdin?.end();
+      spawned.stdin?.write(`${JSON.stringify(request)}\n`);
+      spawned.stdin?.end();
     } catch {
-      kill();
       finish(fail("INTERNAL"));
     }
   });

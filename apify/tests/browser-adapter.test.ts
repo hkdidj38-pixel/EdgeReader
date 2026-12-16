@@ -4,7 +4,7 @@
  * malformed output, sanitized error mapping. The real binary is exercised in
  * browser-security.test.ts.
  */
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -215,5 +215,93 @@ describe("attemptBrowserRender", () => {
     );
     expect(out.ok).toBe(false);
     if (!out.ok) expect(out.code).toBe("INTERNAL");
+  });
+});
+
+describe("attemptBrowserRender process lifecycle", () => {
+  /** SIGKILL delivery is asynchronous: poll until the pid is really gone. */
+  async function waitForProcessGone(pid: number, timeoutMs = 4_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+      if (Date.now() > deadline) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "kills descendant processes of a hanging bridge at the deadline",
+    async () => {
+      const gpidFile = join(dir, "gpid-timeout.txt");
+      const bin = fakeBinary(
+        "hang-with-child.cjs",
+        `
+        const { spawn } = require("node:child_process");
+        const fs = require("node:fs");
+        const g = spawn("sleep", ["30"], { stdio: "ignore" });
+        fs.writeFileSync(${JSON.stringify(gpidFile)}, String(g.pid));
+        setInterval(() => {}, 1000);
+      `,
+      );
+      const started = Date.now();
+      const out = await attemptBrowserRender(
+        "http://127.0.0.1/x",
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"] },
+        { ...LIMITS, timeoutMs: 300 },
+      );
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.code).toBe("TIMEOUT");
+      expect(Date.now() - started).toBeLessThan(5_000);
+      // Descendant must be dead: the group kill reached the grandchild.
+      const gpid = Number(readFileSync(gpidFile, "utf8"));
+      expect(Number.isInteger(gpid) && gpid > 0).toBe(true);
+      expect(await waitForProcessGone(gpid)).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "kills descendants when the bridge crashes mid-attempt",
+    async () => {
+      const gpidFile = join(dir, "gpid-crash.txt");
+      const bin = fakeBinary(
+        "crash-with-child.cjs",
+        `
+        const { spawn } = require("node:child_process");
+        const fs = require("node:fs");
+        const g = spawn("sleep", ["30"], { stdio: "ignore" });
+        fs.writeFileSync(${JSON.stringify(gpidFile)}, String(g.pid));
+        let d = "";
+        process.stdin.on("data", (c) => (d += c)).on("end", () => {
+          process.exit(1);
+        });
+      `,
+      );
+      const out = await attemptBrowserRender(
+        "http://127.0.0.1/x",
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"] },
+        LIMITS,
+      );
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.code).toBe("INTERNAL");
+      const gpid = Number(readFileSync(gpidFile, "utf8"));
+      expect(await waitForProcessGone(gpid)).toBe(true);
+    },
+  );
+
+  it("a bridge that exits before reading stdin fails structured, not fatally", async () => {
+    const bin = fakeBinary("instant-exit.cjs", "process.exit(7);");
+    const out = await attemptBrowserRender(
+      "http://127.0.0.1/x",
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"] },
+      LIMITS,
+    );
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.code).toBe("INTERNAL");
+    // The Node service survived: we are still executing this suite.
+    expect(true).toBe(true);
   });
 });
