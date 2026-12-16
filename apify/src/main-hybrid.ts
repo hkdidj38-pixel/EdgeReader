@@ -24,6 +24,7 @@
 import { pathToFileURL } from "node:url";
 import { Actor } from "apify";
 import { ActorInputError, createDefaultRouterDeps } from "./router";
+import { createBrowserFallback } from "./browser-fallback";
 import { HybridConfigError, validateHybridConfig, validateHybridInput } from "./hybrid-entry";
 import { runHybridBatch } from "./hybrid-router";
 import { resolveExecutionMode } from "./server";
@@ -53,10 +54,16 @@ async function runBatch(): Promise<void> {
 
 async function runServer(): Promise<void> {
   // Startup validation applies to server mode too: a hybrid server with an
-  // invalid browser configuration must not come up degraded. The REST/MCP
-  // browser-fallback injection lands with the hybrid-rest-mcp change.
-  await validateHybridConfig(process.env);
-  await runServerMode();
+  // invalid browser configuration must not come up degraded. The fallback
+  // is server-controlled (built from validated env + shared deps) and is
+  // never derivable from request input.
+  const gate = await validateHybridConfig(process.env);
+  await runServerMode({
+    extraEnv: {
+      browserFallback: createBrowserFallback({ ...createDefaultRouterDeps(), browserGate: gate }),
+      hybridIsolation: gate.isolation.mode === "cgroup" ? "cgroup_v2" : "experimental_rss_only",
+    },
+  });
 }
 
 export async function main(): Promise<void> {

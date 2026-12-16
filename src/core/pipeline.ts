@@ -175,11 +175,35 @@ export async function openUrl(
     fetched.encodingDeclared,
     fetchedAt,
   );
+
+  // Hybrid profile hook: after a SUCCESSFUL static extraction that carries
+  // LOW_CONFIDENCE, the server-controlled browser fallback may improve the
+  // result. Never reached after a security/policy denial (the fetch above
+  // threw), never without LOW_CONFIDENCE, and a null/throwing fallback
+  // keeps the static result byte-identical.
+  let finalOutputs = outputs;
+  let finalUrl = fetched.finalUrl;
+  if (env.browserFallback && outputs.limitations.some((l) => l.code === "LOW_CONFIDENCE")) {
+    try {
+      const improved = await env.browserFallback({
+        url: fetched.finalUrl,
+        staticOutputs: outputs,
+        staticFinalUrl: fetched.finalUrl,
+      });
+      if (improved) {
+        finalOutputs = improved.outputs;
+        finalUrl = improved.finalUrl;
+      }
+    } catch {
+      // Fallback is best-effort: static result stands.
+    }
+  }
+
   return persistSignedSnapshot({
     env,
     config,
-    outputs,
-    finalUrl: fetched.finalUrl,
+    outputs: finalOutputs,
+    finalUrl,
     ownerHash,
     ...(deps.now ? { now: deps.now() } : {}),
   });
