@@ -86,12 +86,27 @@ jobs:
       - name: Build browser bridge (locked)
         run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
       - name: Rust bridge tests (locked, actual binary tests)
-        run: cargo test --release --locked --manifest-path apify/browser/Cargo.toml
+        run: |
+          set -o pipefail
+          cargo test --release --locked --manifest-path apify/browser/Cargo.toml 2>&1 | tee rust-test.log
       - name: Actor tests (real bridge binary)
-        run: npm --prefix apify test
+        run: |
+          set -o pipefail
+          npm --prefix apify test 2>&1 | tee apify-test.log
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
       - run: npm --prefix apify run build
+      # Test logs as artifacts: raw job logs are not fetchable from every
+      # sandbox (blob-storage redirect), but artifacts come via the API.
+      - name: Upload actor lane evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: actor-lane-evidence
+          path: |
+            rust-test.log
+            apify-test.log
+          if-no-files-found: error
 
   actor-image:
     name: Actor container build
@@ -219,3 +234,14 @@ jobs:
           grep -q '"attempts":100' bench-512.jsonl
           tail -1 bench-512.jsonl | grep -o '"peakBytes":"[0-9]*"'
           tail -1 bench-512.jsonl | grep -o '"max":"[0-9]*"' || true
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-evidence
+          path: |
+            bench-256.jsonl
+            bench-256.err
+            bench-512.jsonl
+            bench-512.err
+          if-no-files-found: error
