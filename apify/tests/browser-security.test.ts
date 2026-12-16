@@ -345,7 +345,10 @@ describe.skipIf(!BRIDGE_PRESENT || !cgroup2Ready())(
       const contained: BrowserGateConfig = {
         binaryPath: BRIDGE,
         allowedHosts: ["127.0.0.1"],
-        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 24 * 1024 * 1024 },
+        // 8 MiB sits below the bridge's observed working set for this
+        // fixture (24 MiB succeeded in CI), so the kernel OOM-kill is
+        // guaranteed — whether it lands at attach time or during render.
+        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 8 * 1024 * 1024 },
       };
       const out = await attemptBrowserRender(local("/hydrated"), contained, LIMITS);
       expect(out.ok).toBe(false);

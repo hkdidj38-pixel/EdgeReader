@@ -239,6 +239,20 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     expect(existsSync("/tmp/edgereader-not-a-cgroup")).toBe(false);
   });
 
+  it("an impossibly small limit is attributed as RESOURCE_LIMIT (attach-time OOM), not ISOLATION_UNAVAILABLE", async () => {
+    // Node's baseline RSS alone exceeds 4 MiB, so the kernel OOM-kills the
+    // bridge while it is being charged into the cgroup — enforcement
+    // working, not an unusable cgroup.
+    const bin = fakeBinary(
+      "attach-oom.cjs",
+      `let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{ setInterval(()=>{}, 1000); });`,
+    );
+    const out = await attemptBrowserRender("http://127.0.0.1/x", cgroupGate(bin, 4), LIMITS);
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(attemptDirs()).toEqual([]);
+  });
+
   it("probeCgroupIsolation rehearses full containment on a prepared root", async () => {
     expect(await probeCgroupIsolation({ root, maxMemoryBytes: 128 * MIB })).toBe(true);
   });

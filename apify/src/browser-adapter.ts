@@ -404,9 +404,14 @@ export async function attemptBrowserRender(
         attemptCg = createAttemptCgroup(gate.isolation);
         const contained = attemptCg !== null && pid !== undefined && attemptCg.contain(pid);
         if (!contained) {
-          // Strict isolation unavailable → fail the attempt closed; never
-          // continue without containment (no silent RSS-only downgrade).
-          finish(fail("ISOLATION_UNAVAILABLE"));
+          // Two distinct causes, both fail-closed:
+          // - the kernel OOM-killed the bridge WHILE charging it into the
+          //   cgroup (its resident set already exceeds memory.max): that is
+          //   enforcement WORKING -> RESOURCE_LIMIT_EXCEEDED;
+          // - the cgroup itself could not be established: -> the fixed
+          //   ISOLATION_UNAVAILABLE code (no silent RSS-only downgrade).
+          const attachOom = attemptCg !== null && attemptCg.oomKilled();
+          finish(fail(attachOom ? "RESOURCE_LIMIT_EXCEEDED" : "ISOLATION_UNAVAILABLE"));
           return;
         }
       }
