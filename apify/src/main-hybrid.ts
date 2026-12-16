@@ -1,0 +1,87 @@
+/**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
+ * Responsibility: Hybrid Actor entrypoint (build profile runtime-hybrid).
+ *
+ * Same two execution interfaces as the static entrypoint (BATCH + SERVER,
+ * shared lifecycle via server-lifecycle.ts) with hybrid additions:
+ *
+ * - Input accepts mode "static" | "hybrid" (default "hybrid").
+ * - Browser configuration is validated ONCE at startup
+ *   (validateHybridConfig: enabled, binary, allowlist-or-pinned,
+ *   isolation resolution, stale-cgroup sweep, containment probe); invalid
+ *   configuration fails the run instead of degrading silently.
+ * - BATCH runs runHybridBatch (static-first with bounded browser
+ *   fallback), one Dataset item per input URL, same streaming/time-budget
+ *   contract as the static profile.
+ * - SERVER serves the shared REST+MCP app with the server-controlled
+ *   browser fallback injected (never from request input).
+ *
+ * This file must not be imported by main.ts: each entrypoint carries its
+ * own direct-execution guard, and bundling both together would fire both.
+ */
+
+import { pathToFileURL } from "node:url";
+import { Actor } from "apify";
+import { ActorInputError, createDefaultRouterDeps } from "./router";
+import { HybridConfigError, validateHybridConfig, validateHybridInput } from "./hybrid-entry";
+import { runHybridBatch } from "./hybrid-router";
+import { resolveExecutionMode } from "./server";
+import { runServerMode, sanitizedMessage } from "./server-lifecycle";
+
+async function runBatch(): Promise<void> {
+  let rawInput: unknown;
+  try {
+    rawInput = await Actor.getInput();
+  } catch (err) {
+    const code = (err as { code?: unknown })?.code;
+    if (code === "NOT_FOUND") throw new ActorInputError("Actor input not found.");
+    throw err;
+  }
+  const input = validateHybridInput(rawInput ?? {});
+  const gate = await validateHybridConfig(process.env);
+  const dataset = await Actor.openDataset();
+  const { processed, skipped } = await runHybridBatch(
+    input,
+    { ...createDefaultRouterDeps(), browserGate: gate },
+    async (item) => {
+      await dataset.pushData(item);
+    },
+  );
+  console.log(JSON.stringify({ event: "actor-batch-complete", processed, skipped }));
+}
+
+async function runServer(): Promise<void> {
+  // Startup validation applies to server mode too: a hybrid server with an
+  // invalid browser configuration must not come up degraded. The REST/MCP
+  // browser-fallback injection lands with the hybrid-rest-mcp change.
+  await validateHybridConfig(process.env);
+  await runServerMode();
+}
+
+export async function main(): Promise<void> {
+  await Actor.init();
+  try {
+    const mode = resolveExecutionMode(Actor.configuration.metaOrigin);
+    if (mode === "server") {
+      await runServer();
+      await Actor.exit();
+    } else {
+      await runBatch();
+      await Actor.exit();
+    }
+  } catch (err) {
+    if (err instanceof HybridConfigError) {
+      console.error(JSON.stringify({ event: "hybrid-config-invalid", reason: err.reason }));
+      await Actor.fail("Hybrid configuration invalid.");
+      return;
+    }
+    console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
+    await Actor.fail("Actor run failed.");
+  }
+}
+
+const entry = process.argv[1];
+if (entry && import.meta.url === pathToFileURL(entry).href) {
+  void main();
+}

@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/main.js --external:apify --log-level=info",
+    "build:hybrid": "esbuild src/main-hybrid.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/main-hybrid.js --external:apify --log-level=info",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "start": "node dist/main.js"
