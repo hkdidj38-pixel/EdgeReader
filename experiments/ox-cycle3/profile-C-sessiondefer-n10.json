@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/C-sessiondefer",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 15,
+   "p95Ms": 20,
+   "maxMs": 20,
+   "peakMiBMax": 20,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 45,
+   "p95Ms": 49,
+   "maxMs": 49,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 2392,
+   "p95Ms": 2450,
+   "maxMs": 2450,
+   "peakMiBMax": 190,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 73,
+   "p95Ms": 76,
+   "maxMs": 76,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10010,
+   "p95Ms": 10011,
+   "maxMs": 10011,
+   "peakMiBMax": 22,
+   "sampleStderr": ""
+  }
+ }
+}

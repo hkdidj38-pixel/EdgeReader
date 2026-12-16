@@ -1,0 +1,867 @@
+diff --git a/apify/browser/vendor/oxibrowser-render/src/document.rs b/apify/browser/vendor/oxibrowser-render/src/document.rs
+index e0a39f8..be47b58 100644
+--- a/apify/browser/vendor/oxibrowser-render/src/document.rs
++++ b/apify/browser/vendor/oxibrowser-render/src/document.rs
+@@ -14,6 +14,8 @@ use std::sync::{LazyLock, RwLock};
+ 
+ use crate::paint;
+ 
++use blitz_traits::net::{NetHandler, NetProvider, Request as NetRequest};
++
+ /// Process-wide `prefers-color-scheme` override (`true` = dark, `false` =
+ /// light, `None` = no override, i.e. Blitz's built-in `ColorScheme::Light`).
+ ///
+@@ -40,6 +42,72 @@ pub fn color_scheme_override_dark() -> Option<bool> {
+         .expect("color scheme override lock poisoned")
+ }
+ 
++
++/// EdgeReader OX cycle-3 local patch (candidate): construction-time DOM
++/// resource budget for [`RenderDocument`]. A field value of `0` means
++/// unlimited (upstream behavior). When any finite budget is exceeded,
++/// `budget_exceeded` latches, further mutations become no-ops (or return
++/// [`DOM_BUDGET_EXCEEDED_ID`]), and callers must surface a resource-limit
++/// error instead of serving partial output.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct DomBudget {
++    /// Max nodes ever created (parsed + JS-created, cumulative).
++    pub max_nodes: usize,
++    /// Max retained text bytes (parsed text + created text nodes, cumulative).
++    pub max_text_bytes: usize,
++    /// Max attribute name+value bytes set (cumulative over set_attribute).
++    pub max_attr_bytes: usize,
++    /// Max element depth (document root element = depth 1).
++    pub max_depth: usize,
++}
++
++impl DomBudget {
++    pub const UNLIMITED: Self = Self {
++        max_nodes: 0,
++        max_text_bytes: 0,
++        max_attr_bytes: 0,
++        max_depth: 0,
++    };
++    fn is_finite(&self) -> bool {
++        self.max_nodes != 0
++            || self.max_text_bytes != 0
++            || self.max_attr_bytes != 0
++            || self.max_depth != 0
++    }
++    fn nodes_exceeded(&self, n: usize) -> bool {
++        self.max_nodes != 0 && n > self.max_nodes
++    }
++    fn text_exceeded(&self, n: usize) -> bool {
++        self.max_text_bytes != 0 && n > self.max_text_bytes
++    }
++    fn attr_exceeded(&self, n: usize) -> bool {
++        self.max_attr_bytes != 0 && n > self.max_attr_bytes
++    }
++    fn depth_exceeded(&self, d: usize) -> bool {
++        self.max_depth != 0 && d > self.max_depth
++    }
++}
++
++/// Sentinel node id returned by budgeted creation once the budget is
++/// exhausted. Real Blitz ids are slab indices far below this; JS-side
++/// hooks treat it as an opaque __nodeId and every subsequent mutation
++/// no-ops via the latched `budget_exceeded` flag.
++pub const DOM_BUDGET_EXCEEDED_ID: NodeId = u32::MAX as usize;
++
++/// Explicit no-network provider (OX cycle-3): replaces reliance on
++/// Blitz's implicit `DummyNetProvider` default so "Blitz sub-resource
++/// ops never egress" is enforceable by construction in this crate.
++/// Every fetch request is dropped without invoking the handler (the
++/// same observable semantics as Blitz's dummy).
++#[derive(Debug, Default)]
++pub struct NoFetchNetProvider;
++
++impl NetProvider for NoFetchNetProvider {
++    fn fetch(&self, _doc_id: usize, _request: NetRequest, _handler: Box<dyn NetHandler>) {
++        // Intentionally dropped: no network access from the renderer.
++    }
++}
++
+ /// Map the process-wide override to Blitz's shell `ColorScheme` for viewport
+ /// assembly. `None` (no override) falls back to `Light`, matching the previous
+ /// hardcoded value.
+@@ -126,6 +194,11 @@ pub struct RenderDocument {
+     next_incarnation: u64,
+     incarnations: std::collections::HashMap<NodeId, u64>,
+     attachments: std::collections::HashMap<NodeId, u64>,
++    budget: DomBudget,
++    created_nodes: usize,
++    text_bytes: usize,
++    attr_bytes: usize,
++    exceeded: bool,
+ }
+ 
+ impl RenderDocument {
+@@ -139,6 +212,20 @@ impl RenderDocument {
+         html: &str,
+         base_url: Option<&str>,
+         viewport: Viewport,
++    ) -> Result<Self, RenderError> {
++        Self::from_html_with_budget(html, base_url, viewport, DomBudget::UNLIMITED)
++    }
++
++    /// Like [`Self::from_html`], but enforces a construction-time
++    /// [`DomBudget`] over the parsed tree BEFORE style/layout resolve:
++    /// counts nodes/text/attr bytes/depth once after parse; on excess the
++    /// document is returned latched `budget_exceeded` with resolve skipped
++    /// (callers must error, never serve the partial tree).
++    pub fn from_html_with_budget(
++        html: &str,
++        base_url: Option<&str>,
++        viewport: Viewport,
++        budget: DomBudget,
+     ) -> Result<Self, RenderError> {
+         // base_url MUST be in DocumentConfig: blitz-html resolves eager
+         // sub-resource ops (<img src>) DURING parsing, before the post-parse
+@@ -146,6 +233,7 @@ impl RenderDocument {
+         // (resolved against blitz's data: default).
+         let config = DocumentConfig {
+             base_url: base_url.map(str::to_string),
++            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
+             ..DocumentConfig::default()
+         };
+         let mut doc = HtmlDocument::from_html(html, config).into_inner();
+@@ -163,8 +251,43 @@ impl RenderDocument {
+             effective_color_scheme(),
+         ));
+ 
+-        // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
+-        doc.resolve(0.0);
++        let mut created_nodes = 0usize;
++        let mut text_bytes = 0usize;
++        let mut attr_bytes = 0usize;
++        let mut exceeded = false;
++        if budget.is_finite() {
++            let root_id = doc.root_element().id;
++            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
++            while let Some((id, depth)) = stack.pop() {
++                let Some(node) = doc.get_node(id) else { continue };
++                created_nodes += 1;
++                if budget.depth_exceeded(depth) {
++                    exceeded = true;
++                }
++                if let NodeData::Text(text) = &node.data {
++                    text_bytes += text.content.len();
++                }
++                if let Some(attrs) = node.attrs() {
++                    for a in attrs {
++                        attr_bytes += a.name.local.len() + a.value.len();
++                    }
++                }
++                for &child in &node.children {
++                    stack.push((child, depth + 1));
++                }
++            }
++            if budget.nodes_exceeded(created_nodes)
++                || budget.text_exceeded(text_bytes)
++                || budget.attr_exceeded(attr_bytes)
++            {
++                exceeded = true;
++            }
++        }
++
++        if !exceeded {
++            // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
++            doc.resolve(0.0);
++        }
+ 
+         Ok(Self {
+             doc,
+@@ -173,6 +296,11 @@ impl RenderDocument {
+             next_incarnation: 1,
+             incarnations: Default::default(),
+             attachments: Default::default(),
++            budget,
++            created_nodes,
++            text_bytes,
++            attr_bytes,
++            exceeded,
+         })
+     }
+ 
+@@ -188,11 +316,24 @@ impl RenderDocument {
+         base_url: Option<&str>,
+         viewport: Viewport,
+         fonts: &[Vec<u8>],
++    ) -> Result<Self, RenderError> {
++        Self::from_html_with_fonts_and_budget(html, base_url, viewport, fonts, DomBudget::UNLIMITED)
++    }
++
++    /// [`Self::from_html_with_fonts`] with a construction-time [`DomBudget`]
++    /// enforced before resolve (see [`Self::from_html_with_budget`]).
++    pub fn from_html_with_fonts_and_budget(
++        html: &str,
++        base_url: Option<&str>,
++        viewport: Viewport,
++        fonts: &[Vec<u8>],
++        budget: DomBudget,
+     ) -> Result<Self, RenderError> {
+         let mut config = DocumentConfig {
+             // See from_html: eager <img> ops resolve during parsing, so the
+             // base URL has to be present in the config, not just post-parse.
+             base_url: base_url.map(str::to_string),
++            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
+             ..DocumentConfig::default()
+         };
+         if !fonts.is_empty() {
+@@ -208,7 +349,41 @@ impl RenderDocument {
+             viewport.scale as f32,
+             effective_color_scheme(),
+         ));
+-        doc.resolve(0.0);
++        let mut created_nodes = 0usize;
++        let mut text_bytes = 0usize;
++        let mut attr_bytes = 0usize;
++        let mut exceeded = false;
++        if budget.is_finite() {
++            let root_id = doc.root_element().id;
++            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
++            while let Some((id, depth)) = stack.pop() {
++                let Some(node) = doc.get_node(id) else { continue };
++                created_nodes += 1;
++                if budget.depth_exceeded(depth) {
++                    exceeded = true;
++                }
++                if let NodeData::Text(text) = &node.data {
++                    text_bytes += text.content.len();
++                }
++                if let Some(attrs) = node.attrs() {
++                    for a in attrs {
++                        attr_bytes += a.name.local.len() + a.value.len();
++                    }
++                }
++                for &child in &node.children {
++                    stack.push((child, depth + 1));
++                }
++            }
++            if budget.nodes_exceeded(created_nodes)
++                || budget.text_exceeded(text_bytes)
++                || budget.attr_exceeded(attr_bytes)
++            {
++                exceeded = true;
++            }
++        }
++        if !exceeded {
++            doc.resolve(0.0);
++        }
+         Ok(Self {
+             doc,
+             viewport,
+@@ -216,9 +391,103 @@ impl RenderDocument {
+             next_incarnation: 1,
+             incarnations: Default::default(),
+             attachments: Default::default(),
++            budget,
++            created_nodes,
++            text_bytes,
++            attr_bytes,
++            exceeded,
+         })
+     }
+ 
++    /// Whether a finite [`DomBudget`] has been exhausted. Once true it
++    /// latches for the life of this document; mutations no-op.
++    pub fn budget_exceeded(&self) -> bool {
++        self.exceeded
++    }
++
++    /// (created_nodes, text_bytes, attr_bytes) counters, for tests/diagnostics.
++    pub fn dom_counters(&self) -> (usize, usize, usize) {
++        (self.created_nodes, self.text_bytes, self.attr_bytes)
++    }
++
++    /// Replace the construction budget. Intended for freshly built
++    /// documents before any JS mutation; counters are NOT reset (they
++    /// reflect allocations already made, including parse).
++    pub fn set_dom_budget(&mut self, budget: DomBudget) {
++        self.budget = budget;
++        if budget.nodes_exceeded(self.created_nodes)
++            || budget.text_exceeded(self.text_bytes)
++            || budget.attr_exceeded(self.attr_bytes)
++        {
++            self.exceeded = true;
++        }
++    }
++
++    fn depth_of(&self, node: NodeId) -> usize {
++        // Root element (<html>) is depth 1; the synthesized document
++        // wrapper above it is not counted (matches serializer depth).
++        let root_id = self.doc.root_element().id;
++        let mut depth = 1usize;
++        let mut cur = node;
++        while cur != root_id {
++            match self.doc.get_node(cur).and_then(|n| n.parent) {
++                Some(parent) => {
++                    cur = parent;
++                    depth += 1;
++                    if depth > 1_000_000 {
++                        break; // defensive; tree is acyclic by construction
++                    }
++                }
++                None => break,
++            }
++        }
++        depth
++    }
++
++    fn subtree_height_exceeds(&self, node: NodeId, rel_cap: usize) -> bool {
++        // Early-exit walk: true as soon as any descendant sits deeper
++        // than rel_cap below `node` (node itself = rel depth 0).
++        let mut stack: Vec<(NodeId, usize)> = vec![(node, 0)];
++        let mut steps = 0usize;
++        while let Some((id, rel)) = stack.pop() {
++            if rel > rel_cap {
++                return true;
++            }
++            steps += 1;
++            if steps > self.created_nodes.saturating_add(1) {
++                return false; // defensive bound; cannot exceed created count in a tree
++            }
++            if let Some(n) = self.doc.get_node(id) {
++                for &child in &n.children {
++                    stack.push((child, rel + 1));
++                }
++            }
++        }
++        false
++    }
++
++    fn check_depth_for_insert(&mut self, parent: NodeId, child: NodeId) -> bool {
++        // Returns true when the insert may proceed.
++        if self.max_depth_zero() || self.exceeded {
++            return !self.exceeded;
++        }
++        let parent_depth = self.depth_of(parent);
++        if self.budget.depth_exceeded(parent_depth + 1) {
++            self.exceeded = true;
++            return false;
++        }
++        let rel_cap = self.budget.max_depth.saturating_sub(parent_depth + 1);
++        if self.subtree_height_exceeds(child, rel_cap) {
++            self.exceeded = true;
++            return false;
++        }
++        true
++    }
++
++    fn max_depth_zero(&self) -> bool {
++        self.budget.max_depth == 0
++    }
++
+     /// Borrow the inner [`BaseDocument`] (read-only).
+     pub fn document(&self) -> &BaseDocument {
+         &self.doc
+@@ -387,6 +656,14 @@ impl RenderDocument {
+     /// Create a new element node (detached; use [`Self::append_child`] to
+     /// attach it).
+     pub fn create_element(&mut self, tag: &str) -> NodeId {
++        if self.exceeded {
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
++        self.created_nodes += 1;
++        if self.budget.nodes_exceeded(self.created_nodes) {
++            self.exceeded = true;
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
+         self.tree_revision += 1;
+         let id = self.doc.mutate().create_element(html_name(tag), Vec::new());
+         self.incarnations.remove(&id);
+@@ -396,6 +673,17 @@ impl RenderDocument {
+ 
+     /// Create a new text node (detached).
+     pub fn create_text_node(&mut self, text: &str) -> NodeId {
++        if self.exceeded {
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
++        self.created_nodes += 1;
++        self.text_bytes += text.len();
++        if self.budget.nodes_exceeded(self.created_nodes)
++            || self.budget.text_exceeded(self.text_bytes)
++        {
++            self.exceeded = true;
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
+         self.tree_revision += 1;
+         let id = self.doc.create_text_node(text);
+         self.incarnations.remove(&id);
+@@ -405,6 +693,9 @@ impl RenderDocument {
+ 
+     /// Append `child` to `parent`'s children.
+     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
++        if self.exceeded || !self.check_depth_for_insert(parent, child) {
++            return;
++        }
+         self.tree_revision += 1;
+         self.mark_attachment_subtree(child);
+         self.doc.mutate().append_children(parent, &[child]);
+@@ -412,6 +703,18 @@ impl RenderDocument {
+ 
+     /// Insert `new_node` before `anchor` under the same parent.
+     pub fn insert_before(&mut self, anchor: NodeId, new_node: NodeId) {
++        if self.exceeded {
++            return;
++        }
++        let parent = self.doc.get_node(anchor).and_then(|n| n.parent);
++        match parent {
++            Some(p) => {
++                if !self.check_depth_for_insert(p, new_node) {
++                    return;
++                }
++            }
++            None => return,
++        }
+         self.tree_revision += 1;
+         self.mark_attachment_subtree(new_node);
+         self.doc.mutate().insert_nodes_before(anchor, &[new_node]);
+@@ -486,6 +789,14 @@ impl RenderDocument {
+ 
+     /// Set (or replace) an attribute on `node`.
+     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
++        if self.exceeded {
++            return;
++        }
++        self.attr_bytes += name.len() + value.len();
++        if self.budget.attr_exceeded(self.attr_bytes) {
++            self.exceeded = true;
++            return;
++        }
+         self.doc
+             .mutate()
+             .set_attribute(node, html_name(name), value);
+@@ -594,3 +905,92 @@ fn build_font_ctx(fonts: &[Vec<u8>]) -> parley::FontContext {
+     }
+     ctx
+ }
++
++#[cfg(test)]
++mod dom_budget_tests {
++    use super::*;
++
++    fn vp() -> Viewport {
++        Viewport { width: 800, height: 600, scale: 1.0 }
++    }
++
++    #[test]
++    fn parse_counts_and_exceeds_tiny_budget() {
++        let html = "<html><body><p>hello</p><p>world</p></body></html>";
++        let ok = RenderDocument::from_html_with_budget(
++            html, None, vp(),
++            DomBudget { max_nodes: 1000, max_text_bytes: 1000, max_attr_bytes: 1000, max_depth: 64 },
++        ).unwrap();
++        assert!(!ok.budget_exceeded());
++        let (nodes, text, _) = ok.dom_counters();
++        assert!(nodes >= 5, "nodes={nodes}");
++        assert!(text >= 10, "text={text}");
++
++        let tiny = RenderDocument::from_html_with_budget(
++            html, None, vp(),
++            DomBudget { max_nodes: 2, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        assert!(tiny.budget_exceeded());
++    }
++
++    #[test]
++    fn create_beyond_node_cap_returns_sentinel() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 8, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        let mut saw_sentinel = false;
++        for _ in 0..64 {
++            let id = doc.create_element("div");
++            if id == DOM_BUDGET_EXCEEDED_ID {
++                saw_sentinel = true;
++                break;
++            }
++        }
++        assert!(saw_sentinel, "expected sentinel once node cap hit");
++        assert!(doc.budget_exceeded());
++        // Post-exceed creation stays a cheap no-op sentinel.
++        assert_eq!(doc.create_text_node("x"), DOM_BUDGET_EXCEEDED_ID);
++    }
++
++    #[test]
++    fn text_and_attr_budgets_latch() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 10_000, max_text_bytes: 16, max_attr_bytes: 8, max_depth: 64 },
++        ).unwrap();
++        let root = doc.root_element_id();
++        doc.set_attribute(root, "class", "waytoolongvalue");
++        assert!(doc.budget_exceeded(), "attr budget must latch");
++    }
++
++    #[test]
++    fn depth_budget_latches_on_deep_append_chain() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 10_000, max_depth: 4, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        assert!(!doc.budget_exceeded());
++        let body = doc.children_ids(doc.root_element_id()).into_iter().find(|&id| doc.tag_name(id).as_deref() == Some("body")).expect("body");
++        let mut parent = body;
++        for _ in 0..16 {
++            let child = doc.create_element("div");
++            if child == DOM_BUDGET_EXCEEDED_ID { break; }
++            doc.append_child(parent, child);
++            if doc.budget_exceeded() { break; }
++            parent = child;
++        }
++        assert!(doc.budget_exceeded(), "deep append chain must latch depth budget");
++    }
++
++    #[test]
++    fn unlimited_default_unaffected() {
++        let mut doc = RenderDocument::from_html(
++            "<html><body><p>x</p></body></html>", None, vp(),
++        ).unwrap();
++        assert!(!doc.budget_exceeded());
++        let id = doc.create_element("div");
++        assert_ne!(id, DOM_BUDGET_EXCEEDED_ID);
++    }
++}
++
+diff --git a/apify/browser/vendor/oxibrowser-render/src/lib.rs b/apify/browser/vendor/oxibrowser-render/src/lib.rs
+index 6f05ed6..7af4c30 100644
+--- a/apify/browser/vendor/oxibrowser-render/src/lib.rs
++++ b/apify/browser/vendor/oxibrowser-render/src/lib.rs
+@@ -25,8 +25,8 @@ pub mod gl;
+ pub use blitz_dom::{BaseDocument, NodeData};
+ 
+ pub use document::{
+-    CaptureOpts, NodeId, RenderDocument, RenderError, Viewport, color_scheme_override_dark,
+-    set_color_scheme_override,
++    CaptureOpts, DOM_BUDGET_EXCEEDED_ID, DomBudget, NodeId, NoFetchNetProvider, RenderDocument,
++    RenderError, Viewport, color_scheme_override_dark, set_color_scheme_override,
+ };
+ pub use paint::blank_png;
+ pub use paint::encode_png;
+diff --git a/apify/browser/vendor/oxibrowser-core/src/config.rs b/apify/browser/vendor/oxibrowser-core/src/config.rs
+index a81458d..460821f 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/config.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/config.rs
+@@ -176,6 +176,16 @@ pub struct BrowserConfig {
+     /// Default false = upstream behavior.
+     #[serde(default)]
+     pub disable_websocket: bool,
++    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget.
++    /// 0 = unlimited (upstream default). Threaded to JsRuntimeConfig.
++    #[serde(default)]
++    pub dom_max_nodes: usize,
++    #[serde(default)]
++    pub dom_max_text_bytes: usize,
++    #[serde(default)]
++    pub dom_max_attr_bytes: usize,
++    #[serde(default)]
++    pub dom_max_depth: usize,
+ 
+     /// JS execution timeout in milliseconds.
+     /// A single `evaluate()` call that runs longer than this will be aborted
+@@ -275,6 +285,10 @@ impl Default for BrowserConfig {
+             accept_invalid_certs: false,
+             enable_ssrf_filter: default_true(),
+             disable_websocket: false,
++            dom_max_nodes: 0,
++            dom_max_text_bytes: 0,
++            dom_max_attr_bytes: 0,
++            dom_max_depth: 0,
+             js_timeout_ms: default_js_timeout_ms(),
+             js_max_recursion: default_js_max_recursion(),
+             js_max_loop_iterations: default_js_max_loop_iterations(),
+diff --git a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+index eb4876f..76017ff 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+@@ -1381,6 +1381,13 @@ pub struct JsRuntimeConfig {
+     pub telemetry: bool,
+     /// EdgeReader S5.2 local patch: skip WebSocket registration when true.
+     pub disable_websocket: bool,
++    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget
++    /// (0 = unlimited). Copied from BrowserConfig; enforced inside
++    /// oxibrowser_render::RenderDocument on the JS thread.
++    pub dom_max_nodes: usize,
++    pub dom_max_text_bytes: usize,
++    pub dom_max_attr_bytes: usize,
++    pub dom_max_depth: usize,
+ }
+ 
+ impl Default for JsRuntimeConfig {
+@@ -1402,6 +1409,10 @@ impl Default for JsRuntimeConfig {
+             ),
+             telemetry: false,
+             disable_websocket: false,
++            dom_max_nodes: 0,
++            dom_max_text_bytes: 0,
++            dom_max_attr_bytes: 0,
++            dom_max_depth: 0,
+         }
+     }
+ }
+@@ -1422,6 +1433,10 @@ impl From<&crate::config::BrowserConfig> for JsRuntimeConfig {
+             user_agent: config.user_agent.clone(),
+             telemetry: config.telemetry,
+             disable_websocket: config.disable_websocket,
++            dom_max_nodes: config.dom_max_nodes,
++            dom_max_text_bytes: config.dom_max_text_bytes,
++            dom_max_attr_bytes: config.dom_max_attr_bytes,
++            dom_max_depth: config.dom_max_depth,
+         }
+     }
+ }
+@@ -1445,6 +1460,9 @@ pub struct JsRuntime {
+     /// it on the JS thread without journaling a [`DomMutation`]; the main
+     /// thread takes it to detect document changes (screencast generation).
+     dom_dirty: Arc<AtomicBool>,
++    /// OX cycle-3: latched when the JS thread's RenderDocument reports a
++    /// DOM construction budget breach (synced at each JS-loop iteration).
++    dom_budget_exceeded: Arc<AtomicBool>,
+     /// Global variables tracked on the Rust side.
+     globals: RwLock<HashMap<String, Value>>,
+     /// Runtime configuration (limits, timeouts).
+@@ -1467,11 +1485,19 @@ impl JsRuntime {
+         let console_output = Arc::new(RwLock::new(Vec::<String>::new()));
+         let mutations = Arc::new(RwLock::new(Vec::<DomMutation>::new()));
+         let dom_dirty = Arc::new(AtomicBool::new(false));
++        let dom_budget_exceeded = Arc::new(AtomicBool::new(false));
+ 
+         // Spawn JS thread
+         let console_output_clone = console_output.clone();
+         let mutations_clone = mutations.clone();
+         let dom_dirty_clone = dom_dirty.clone();
++        let dom_budget_exceeded_clone = dom_budget_exceeded.clone();
++        let dom_budget = oxibrowser_render::DomBudget {
++            max_nodes: config.dom_max_nodes,
++            max_text_bytes: config.dom_max_text_bytes,
++            max_attr_bytes: config.dom_max_attr_bytes,
++            max_depth: config.dom_max_depth,
++        };
+         let viewport = (config.viewport_width, config.viewport_height);
+         let user_agent = config.user_agent.clone();
+         let telemetry = config.telemetry;
+@@ -1496,6 +1522,8 @@ impl JsRuntime {
+                     user_agent,
+                     telemetry,
+                     disable_websocket,
++                    dom_budget,
++                    dom_budget_exceeded_clone,
+                 );
+             })
+             .expect("failed to spawn JS thread");
+@@ -1505,6 +1533,7 @@ impl JsRuntime {
+             console_output,
+             mutations,
+             dom_dirty,
++            dom_budget_exceeded,
+             globals: RwLock::new(HashMap::new()),
+             config,
+             fetch_tx: None,
+@@ -1710,6 +1739,12 @@ impl JsRuntime {
+     /// directly (see `create_render_element_object`) and therefore never
+     /// journal a [`DomMutation`]. Callers OR this with a non-empty
+     /// `drain_mutations()` to decide whether an eval changed the document.
++    /// OX cycle-3: true once the live document breached its DOM
++    /// construction budget. Sticky for the life of this runtime.
++    pub fn dom_budget_exceeded(&self) -> bool {
++        self.dom_budget_exceeded.load(Ordering::Relaxed)
++    }
++
+     pub fn take_dom_dirty(&mut self) -> bool {
+         self.dom_dirty.swap(false, Ordering::Relaxed)
+     }
+@@ -2417,6 +2452,8 @@ fn js_thread_loop(
+     user_agent: String,
+     telemetry: bool,
+     disable_websocket: bool,
++    dom_budget: oxibrowser_render::DomBudget,
++    dom_budget_exceeded: Arc<AtomicBool>,
+ ) {
+     let fetch_tx_arc: Arc<RwLock<Option<std::sync::mpsc::Sender<FetchRequestMsg>>>> =
+         Arc::new(RwLock::new(None));
+@@ -2864,7 +2901,7 @@ fn js_thread_loop(
+                     height: viewport.1.max(64),
+                     scale: 1.0,
+                 };
+-                match RenderDocument::from_html_with_fonts(&html, base_url.as_deref(), vp, &fonts) {
++                match RenderDocument::from_html_with_fonts_and_budget(&html, base_url.as_deref(), vp, &fonts, dom_budget) {
+                     Ok(doc) => {
+                         native_document_id = NEXT_NATIVE_DOCUMENT.fetch_add(1, Ordering::Relaxed);
+                         LISTENER_REGISTRY
+@@ -3045,7 +3082,7 @@ fn js_thread_loop(
+                     height: vp.1.max(64),
+                     scale: 1.0,
+                 };
+-                match RenderDocument::from_html(&html, Some(&base_url), boar_vp) {
++                match RenderDocument::from_html_with_budget(&html, Some(&base_url), boar_vp, dom_budget) {
+                     Ok(doc) => {
+                         *child_render_doc.borrow_mut() = Some(doc);
+                         crate::js::dom_snapshot::clear_shadow_roots();
+@@ -3123,6 +3160,25 @@ fn js_thread_loop(
+                 break;
+             }
+         }
++        // OX cycle-3: sync DOM budget latch from JS-thread documents
++        // (main frame + child frames) to the async-side runtime flag.
++        {
++            let exceeded = render_doc_cell
++                .borrow()
++                .as_ref()
++                .map(|d| d.budget_exceeded())
++                .unwrap_or(false)
++                || child_frames.values().any(|cf| {
++                    cf.render_doc_cell
++                        .borrow()
++                        .as_ref()
++                        .map(|d| d.budget_exceeded())
++                        .unwrap_or(false)
++                });
++            if exceeded {
++                dom_budget_exceeded.store(true, Ordering::Relaxed);
++            }
++        }
+     }
+ }
+ 
+diff --git a/apify/browser/vendor/oxibrowser-core/src/session.rs b/apify/browser/vendor/oxibrowser-core/src/session.rs
+index f410120..abc7e5b 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/session.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/session.rs
+@@ -1880,6 +1880,15 @@ impl Session {
+             }
+         }
+ 
++        // OX cycle-3: DOM construction budget breach -> structured
++        // resource-limit error (mutations were no-ops past the cap; the
++        // document must not be served as a partial success).
++        if self.js_runtime.dom_budget_exceeded() {
++            return Err(CoreError::JsRuntimeLimit(
++                "DOM construction budget exceeded".to_string(),
++            ));
++        }
++
+         // Screencast generation: journaling bindings leave a non-empty drain,
+         // but bindings that mutate the RenderDocument directly (render-element
+         // textContent/setAttribute/appendChild/style/click, etc.) only set the
+@@ -2375,6 +2384,12 @@ impl Session {
+     /// For CDP DOM/OXI and `extract` readers — reflects JS mutations because it
+     /// is derived from the `RenderDocument` on the JS thread.
+     pub async fn dom_snapshot(&mut self) -> Result<Option<crate::js::dom_snapshot::DomSnapshot>> {
++        // OX cycle-3 gate: never materialize/serve a budget-breaching DOM.
++        if self.js_runtime.dom_budget_exceeded() {
++            return Err(CoreError::JsRuntimeLimit(
++                "DOM construction budget exceeded".to_string(),
++            ));
++        }
+         let url = self
+             .current_url()
+             .map(|u| u.as_str().to_string())
+diff --git a/apify/browser/src/main.rs b/apify/browser/src/main.rs
+index 76a0099..ee1d344 100644
+--- a/apify/browser/src/main.rs
++++ b/apify/browser/src/main.rs
+@@ -769,6 +769,15 @@ async fn run(req: Request) -> String {
+         nav_script_max_loop_iterations: 2_000_000,
+         js_max_loop_iterations: 2_000_000,
+         max_response_body_bytes: req.max_response_bytes,
++        // OX cycle-3 candidate: enforce the already-quoted request budgets
++        // at DOM construction time inside oxibrowser-core (vendored
++        // RenderDocument counters), not only at serialization. Text/attr
++        // budgets derive from the serialized-output cap (retained DOM
++        // text/attrs can never legitimately exceed servable output).
++        dom_max_nodes: req.max_dom_nodes,
++        dom_max_depth: req.max_depth,
++        dom_max_text_bytes: req.max_serialized_bytes,
++        dom_max_attr_bytes: req.max_serialized_bytes,
+         ..Default::default()
+     };
+ 
+@@ -1271,4 +1280,86 @@ mod tests {
+         let (html, _) = serialize_bounded(&snap, 1024, 100, 16).unwrap();
+         assert_eq!(html, "<body>hi</body>");
+     }
++
++    // OX cycle-3: DOM construction budget - bigdomClass fixture must fail
++    // fast with RESOURCE_LIMIT_EXCEEDED under a small node cap, and a
++    // hydrated fixture under generous caps must still succeed.
++    async fn serve_once<F>(make_body: F) -> u16
++    where
++        F: Fn() -> String + Send + Sync + 'static,
++    {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let make_body = Arc::new(make_body);
++        tokio::spawn(async move {
++            loop {
++                let Ok((mut s, _)) = listener.accept().await else {
++                    break;
++                };
++                let make_body = make_body.clone();
++                tokio::spawn(async move {
++                    let mut buf = [0u8; 4096];
++                    let _ = s.read(&mut buf).await;
++                    let body = make_body();
++                    let resp = format!(
++                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
++                        body.len(),
++                        body
++                    );
++                    let _ = s.write_all(resp.as_bytes()).await;
++                });
++            }
++        });
++        port
++    }
++
++    #[tokio::test]
++    async fn dom_budget_stops_bigdom_construction() {
++        let port = serve_once(|| {
++            "<html><body><main><p>shell</p><script>for(let i=0;i<30000;i++){const d=document.createElement('div');d.textContent='x'+i;document.body.appendChild(d);}</script></main></body></html>".to_string()
++        })
++        .await;
++        let req: Request = serde_json::from_value(serde_json::json!({
++            "version": 1,
++            "url": format!("http://127.0.0.1:{port}/bigdom"),
++            "timeoutMs": 10000,
++            "maxResponseBytes": 1048576,
++            "maxSerializedBytes": 1048576,
++            "maxDomNodes": 2000,
++            "maxDepth": 512,
++            "allowedHosts": ["127.0.0.1"]
++        }))
++        .unwrap();
++        let started = std::time::Instant::now();
++        let out = run(req).await;
++        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(parsed["status"], "error", "out: {out}");
++        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED", "out: {out}");
++        // Construction stopped at the 2k cap: far below the unbounded
++        // ~2.4s/197MiB bigdom profile (host-dependent; 5s is a sanity bound).
++        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
++    }
++
++    #[tokio::test]
++    async fn dom_budget_allows_hydrated_under_caps() {
++        let port = serve_once(|| {
++            "<html><body><main><p>shell</p><script>document.addEventListener('DOMContentLoaded',()=>{const a=document.createElement('article');a.textContent='Hydrated marker';document.querySelector('main').appendChild(a);});</script></main></body></html>".to_string()
++        })
++        .await;
++        let req: Request = serde_json::from_value(serde_json::json!({
++            "version": 1,
++            "url": format!("http://127.0.0.1:{port}/hydrated"),
++            "timeoutMs": 10000,
++            "maxResponseBytes": 1048576,
++            "maxSerializedBytes": 1048576,
++            "maxDomNodes": 20000,
++            "maxDepth": 512,
++            "allowedHosts": ["127.0.0.1"]
++        }))
++        .unwrap();
++        let out = run(req).await;
++        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(parsed["status"], "ok", "out: {out}");
++        assert!(parsed["html"].as_str().unwrap().contains("Hydrated marker"), "out: {out}");
++    }
+ }

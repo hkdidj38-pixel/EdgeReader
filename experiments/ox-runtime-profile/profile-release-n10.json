@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/apify/browser/target/release/edgereader-browser",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 37,
+   "p95Ms": 50,
+   "maxMs": 50,
+   "peakMiBMax": 26,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 72,
+   "p95Ms": 81,
+   "maxMs": 81,
+   "peakMiBMax": 38,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 3470,
+   "p95Ms": 3581,
+   "maxMs": 3581,
+   "peakMiBMax": 197,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 113,
+   "p95Ms": 139,
+   "maxMs": 139,
+   "peakMiBMax": 38,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10014,
+   "p95Ms": 10016,
+   "maxMs": 10016,
+   "peakMiBMax": 27,
+   "sampleStderr": ""
+  }
+ }
+}

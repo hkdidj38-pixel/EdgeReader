@@ -1,0 +1,9 @@
+{
+ "heapMs": 7908,
+ "heapOutcome": {
+  "ok": false,
+  "code": "RESOURCE_LIMIT_EXCEEDED",
+  "message": "Browser resource limit exceeded."
+ },
+ "followUpOk": true
+}

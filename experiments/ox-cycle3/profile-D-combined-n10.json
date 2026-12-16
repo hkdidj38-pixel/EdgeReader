@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/D-combined",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 15,
+   "p95Ms": 19,
+   "maxMs": 19,
+   "peakMiBMax": 21,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 42,
+   "p95Ms": 48,
+   "maxMs": 48,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 1478,
+   "p95Ms": 1508,
+   "maxMs": 1508,
+   "peakMiBMax": 73,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 70,
+   "p95Ms": 73,
+   "maxMs": 73,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10010,
+   "p95Ms": 10010,
+   "maxMs": 10010,
+   "peakMiBMax": 21,
+   "sampleStderr": ""
+  }
+ }
+}

@@ -1,0 +1,55 @@
+{
+ "label": "F-final-nolimit",
+ "binary": "/tmp/kilo2/bench5/bin/F-final",
+ "rows": [
+  {
+   "path": "/heap-repeat",
+   "ms": 103,
+   "code": "ok",
+   "peakMiB": 76,
+   "elements": 9
+  },
+  {
+   "path": "/heap-loop",
+   "ms": 25065,
+   "code": "TIMEOUT",
+   "peakMiB": 576,
+   "elements": null
+  },
+  {
+   "path": "/churn",
+   "ms": 10030,
+   "code": "TIMEOUT",
+   "peakMiB": 65,
+   "elements": null
+  },
+  {
+   "path": "/deep-nest",
+   "ms": 164,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 33,
+   "elements": null
+  },
+  {
+   "path": "/iframe-storm",
+   "ms": 1290,
+   "code": "ok",
+   "peakMiB": 110,
+   "elements": 44
+  },
+  {
+   "path": "/big-markup",
+   "ms": 60,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 36,
+   "elements": null
+  },
+  {
+   "path": "/attr-bomb",
+   "ms": 72,
+   "code": "RESOURCE_LIMIT_EXCEEDED",
+   "peakMiB": 32,
+   "elements": null
+  }
+ ]
+}

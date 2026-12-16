@@ -1,0 +1,1979 @@
+diff --git a/apify/browser/Cargo.toml b/apify/browser/Cargo.toml
+index 5120b54..afc113e 100644
+--- a/apify/browser/Cargo.toml
++++ b/apify/browser/Cargo.toml
+@@ -22,6 +22,10 @@ url = "2"
+ 
+ [profile.release]
+ opt-level = 3
++lto = "thin"
++codegen-units = 1
++strip = true
++panic = "abort"
+ 
+ # S5.2 locally maintained minimal patch (see VENDOR-PATCH.md): vendored
+ # oxibrowser-core at the same pinned rev with only the WebSocket-disable
+diff --git a/apify/browser/src/main.rs b/apify/browser/src/main.rs
+index 76a0099..aa779e4 100644
+--- a/apify/browser/src/main.rs
++++ b/apify/browser/src/main.rs
+@@ -69,6 +69,24 @@ struct Request {
+     /// hosts with resolve-once/dial-IP. Absent/false keeps fixture-allowlist
+     /// pre-navigation refusal (S5 behavior).
+     enforce_pinned: Option<bool>,
++    /// OX cycle-5 (G5): bounded robots snapshot built by Node from the
++    /// shared robots engine. Absent = robots mediation inactive.
++    robots_snapshot: Option<RobotsSnapshotIn>,
++}
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct RobotsOriginIn {
++    origin: String,
++    allow: Vec<String>,
++    disallow: Vec<String>,
++}
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct RobotsSnapshotIn {
++    v: u32,
++    origins: Vec<RobotsOriginIn>,
+ }
+ 
+ #[derive(Debug, Serialize)]
+@@ -161,6 +179,37 @@ fn validate_request(req: &Request) -> Result<Url, String> {
+             ));
+         }
+     }
++    if let Some(snap) = &req.robots_snapshot {
++        if snap.v != 1 || snap.origins.len() > 8 {
++            return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot"));
++        }
++        let mut total_rules = 0usize;
++        for o in &snap.origins {
++            total_rules += o.allow.len() + o.disallow.len();
++            let parsed_origin = Url::parse(&o.origin);
++            match parsed_origin {
++                Ok(u)
++                    if (u.scheme() == "http" || u.scheme() == "https")
++                        && u.username().is_empty()
++                        && u.password().is_none() => {}
++                _ => return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot")),
++            }
++            if o.allow.len() + o.disallow.len() > 512
++                || o.allow.iter().chain(o.disallow.iter()).any(|r| r.len() > 2048)
++            {
++                return Err(error_json(
++                    "RESOURCE_LIMIT_EXCEEDED",
++                    "robots snapshot too large",
++                ));
++            }
++        }
++        if total_rules > 2048 {
++            return Err(error_json(
++                "RESOURCE_LIMIT_EXCEEDED",
++                "robots snapshot too large",
++            ));
++        }
++    }
+     Ok(parsed)
+ }
+ 
+@@ -245,6 +294,199 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
+     }
+ }
+ 
++/// OX cycle-4: centralized request-policy hook (bridge impl), evaluated
++/// by oxibrowser-core HttpClient BEFORE wreq dispatch and per redirect
++/// hop. Defense-in-depth alongside (never instead of) the enforcing
++/// proxy: this hook sees method/scheme/port/literal-IP/credentials for
++/// EVERY browser HTTP request (navigation, subresources fetched by the
++/// session layer, JS fetch/XHR); the proxy remains the boundary that
++/// resolves once, classifies every address, and dials validated IPs.
++/// OX cycle-5: minimal RFC 9309 path matcher mirroring the TypeScript
++/// engine semantics (src/security/robots.ts `isPathAllowed`):
++/// percent-decode the path (Latin-1 char expansion, as TS), patterns are
++/// raw; longest matching pattern wins (UTF-16 length), Allow wins ties;
++/// empty pattern = no rule; trailing `$` anchors; `*` is a wildcard.
++/// Pinned by docs/security/robots-vectors.json generated from the TS engine.
++fn robots_percent_decode_chars(input: &str) -> Vec<char> {
++    let bytes = input.as_bytes();
++    let mut out: Vec<char> = Vec::with_capacity(bytes.len());
++    let mut i = 0usize;
++    while i < bytes.len() {
++        if bytes[i] == b'%'
++            && i + 2 < bytes.len()
++            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
++            && let Ok(v) = u8::from_str_radix(s, 16)
++        {
++            out.push(v as char);
++            i += 3;
++        } else {
++            out.push(bytes[i] as char);
++            i += 1;
++        }
++    }
++    out
++}
++
++fn robots_glob_match(pat: &[char], text: &[char], anchored: bool) -> bool {
++    let (mut pi, mut ti) = (0usize, 0usize);
++    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
++    let mut steps = 0usize;
++    while ti < text.len() {
++        steps += 1;
++        if steps > 1_000_000 {
++            return false;
++        }
++        if pi == pat.len() {
++            return !anchored;
++        }
++        if pat[pi] == '*' {
++            star_p = pi;
++            star_t = ti;
++            pi += 1;
++        } else if pat[pi] == text[ti] {
++            pi += 1;
++            ti += 1;
++        } else if star_p != usize::MAX {
++            pi = star_p + 1;
++            star_t += 1;
++            ti = star_t;
++        } else {
++            return false;
++        }
++    }
++    while pi < pat.len() && pat[pi] == '*' {
++        pi += 1;
++    }
++    pi == pat.len()
++}
++
++fn robots_allows(allow: &[String], disallow: &[String], raw_path: &str) -> bool {
++    let path = robots_percent_decode_chars(raw_path);
++    let mut best: Option<(usize, bool)> = None;
++    let consider = |pattern: &str, allowed: bool, best: &mut Option<(usize, bool)>| {
++        if pattern.is_empty() {
++            return;
++        }
++        let anchored = pattern.ends_with('$');
++        let body: Vec<char> = if anchored {
++            pattern[..pattern.len() - 1].chars().collect()
++        } else {
++            pattern.chars().collect()
++        };
++        if !robots_glob_match(&body, &path, anchored) {
++            return;
++        }
++        let len = pattern.encode_utf16().count();
++        let replace = match *best {
++            None => true,
++            Some((best_len, _)) => len > best_len || (len == best_len && allowed),
++        };
++        if replace {
++            *best = Some((len, allowed));
++        }
++    };
++    for d in disallow {
++        consider(d, false, &mut best);
++    }
++    for a in allow {
++        consider(a, true, &mut best);
++    }
++    best.map(|(_, allowed)| allowed).unwrap_or(true)
++}
++
++fn origin_of(url: &Url) -> String {
++    let host = host_of(url);
++    let host_disp = if host.contains(':') {
++        format!("[{host}]")
++    } else {
++        host
++    };
++    match url.port() {
++        Some(port) => format!("{}://{}:{port}", url.scheme(), host_disp),
++        None => format!("{}://{}", url.scheme(), host_disp),
++    }
++}
++
++#[derive(Debug)]
++struct BridgeRequestPolicy {
++    pinned: bool,
++    allowed_hosts: Vec<String>,
++    robots: Option<RobotsSnapshotIn>,
++}
++
++impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
++    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
++        let m = method.trim().to_ascii_uppercase();
++        if m != "GET" && m != "HEAD" {
++            return false;
++        }
++        if url.scheme() != "http" && url.scheme() != "https" {
++            return false;
++        }
++        if !url.username().is_empty() || url.password().is_some() {
++            return false;
++        }
++        // Credential headers are denied at the policy boundary (the
++        // cookie provider is also detached under a policy): page JS
++        // must not smuggle Cookie/Authorization through fetch/XHR.
++        if headers.iter().any(|(name, _)| {
++            let n = name.trim().to_ascii_lowercase();
++            n == "cookie" || n == "authorization" || n == "proxy-authorization"
++        }) {
++            return false;
++        }
++        let host = host_of(url);
++        if host.is_empty() {
++            return false;
++        }
++        let fixture = self.allowed_hosts.iter().any(|h| h == &host);
++        if fixture {
++            // Operator-allowlisted tier (ephemeral fixture listeners):
++            // destination allowed on any port; robots gate below applies.
++            return self.robots_allows_url(url);
++        }
++        if !self.pinned {
++            return false;
++        }
++        // Pinned tier: literal blocked IPs denied here as well as at the
++        // proxy; hostnames are resolved+classified by the proxy.
++        if let Ok(ip) = host.parse::<IpAddr>()
++            && is_blocked_ip(ip)
++        {
++            return false;
++        }
++        let port_ok = match url.port() {
++            None => true,
++            Some(80) | Some(443) => true,
++            _ => false,
++        };
++        port_ok && self.robots_allows_url(url)
++    }
++}
++
++impl BridgeRequestPolicy {
++    /// G5 gate: with a snapshot installed, every request must match a
++    /// snapshotted origin (fail closed on miss) and pass its rules.
++    /// Without a snapshot the gate is inactive (legacy/direct callers).
++    fn robots_allows_url(&self, url: &Url) -> bool {
++        let Some(snap) = &self.robots else {
++            return true;
++        };
++        let origin = origin_of(url);
++        let Some(entry) = snap.origins.iter().find(|o| o.origin == origin) else {
++            return false;
++        };
++        let mut path = url.path().to_string();
++        if let Some(q) = url.query() {
++            path.push('?');
++            path.push_str(q);
++        }
++        robots_allows(&entry.allow, &entry.disallow, &path)
++    }
++}
++
++const HARD_MAX_PROXY_REQUESTS: usize = 256;
++
+ #[derive(Clone)]
+ struct ProxyPolicy {
+     allowed_hosts: Vec<String>,
+@@ -254,6 +496,11 @@ struct ProxyPolicy {
+     /// this to [80, 443] (never request-controlled); fixtures may list their
+     /// ephemeral listener port explicitly (F7).
+     allowed_ports: Vec<u16>,
++    /// OX cycle-4: hard cap on proxy-handled connections per bridge
++    /// process (navigation + subresources + JS fetch storms). Excess
++    /// connections receive 403 without dialing.
++    max_requests: usize,
++    request_count: Arc<std::sync::atomic::AtomicUsize>,
+ }
+ 
+ /// Resolve once, classify every address (pinned tier), dial the first validated.
+@@ -376,6 +623,16 @@ async fn tunnel_capped(
+ }
+ 
+ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
++    // OX cycle-4: count every connection (denied ones included) so a
++    // request storm is capped regardless of destination policy outcome.
++    let n = policy
++        .request_count
++        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
++        + 1;
++    if n > policy.max_requests {
++        write_forbidden(&mut client).await;
++        return;
++    }
+     // Read request head (bounded, timed).
+     let mut head: Vec<u8> = Vec::new();
+     let mut chunk = [0u8; 8192];
+@@ -741,6 +998,8 @@ async fn run(req: Request) -> String {
+         // Operator-allowlisted fixture hosts are exempt inside
+         // resolve_and_pin (ephemeral fixture listeners).
+         allowed_ports: vec![80, 443],
++        max_requests: HARD_MAX_PROXY_REQUESTS,
++        request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+     })
+     .await;
+     let Some(proxy_port) = proxy_port else {
+@@ -754,6 +1013,7 @@ async fn run(req: Request) -> String {
+     let config = BrowserConfig {
+         // S5.2 vendored patch: no WebSocket constructor, no bridge thread.
+         disable_websocket: true,
++        defer_window_globals: true,
+         enable_ssrf_filter: pinned,
+         accept_invalid_certs: false,
+         proxy: Some(format!("http://127.0.0.1:{}", proxy_port)),
+@@ -761,6 +1021,17 @@ async fn run(req: Request) -> String {
+         http_password: None,
+         cookie_file: None,
+         enable_rendering: false,
++        // OX cycle-4: mediate every HttpClient dispatch (incl. redirect
++        // hops) before TLS; cookie provider is detached under a policy.
++        request_policy: Some(Arc::new(BridgeRequestPolicy {
++            pinned,
++            allowed_hosts: req
++                .allowed_hosts
++                .iter()
++                .map(|h| h.trim().to_ascii_lowercase())
++                .collect(),
++            robots: req.robots_snapshot.clone(),
++        })),
+         max_sessions: 1,
+         default_timeout: timeout,
+         navigation_timeout_ms: req.timeout_ms,
+@@ -769,6 +1040,15 @@ async fn run(req: Request) -> String {
+         nav_script_max_loop_iterations: 2_000_000,
+         js_max_loop_iterations: 2_000_000,
+         max_response_body_bytes: req.max_response_bytes,
++        // OX cycle-3 candidate: enforce the already-quoted request budgets
++        // at DOM construction time inside oxibrowser-core (vendored
++        // RenderDocument counters), not only at serialization. Text/attr
++        // budgets derive from the serialized-output cap (retained DOM
++        // text/attrs can never legitimately exceed servable output).
++        dom_max_nodes: req.max_dom_nodes,
++        dom_max_depth: req.max_depth,
++        dom_max_text_bytes: req.max_serialized_bytes,
++        dom_max_attr_bytes: req.max_serialized_bytes,
+         ..Default::default()
+     };
+ 
+@@ -874,6 +1154,17 @@ async fn run(req: Request) -> String {
+     }
+ }
+ 
++// OX cycle-5 (G6) heap-isolation note (measured, decision recorded):
++// an in-process RLIMIT_DATA ceiling was evaluated and REJECTED — Boa's
++// `"A".repeat(200_000_000)` requests a single 4.8 GB virtual allocation
++// that overcommit tolerates at low RSS; any ceiling below ~5 GiB turns
++// that into an abort, while gradual heap growth is already stopped
++// earlier by the Node adapter RSS monitor (192 MiB VmHWM, structured
++// RESOURCE_LIMIT_EXCEEDED) and, in containers, the cgroup limit.
++// Boa 0.22 RuntimeLimits exposes no heap limit (loop/stack/recursion/
++// backtrace only), so heap isolation is: deadline + RSS monitor +
++// container cgroup. See cycle-5 findings.
++
+ #[tokio::main(flavor = "current_thread")]
+ async fn main() {
+     let stdin = io::stdin();
+@@ -1062,6 +1353,8 @@ mod tests {
+             pinned: true,
+             max_response_bytes: 1024 * 1024,
+             allowed_ports: vec![origin_port],
++            max_requests: 256,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+         };
+         let port = start_proxy(policy).await.unwrap();
+         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+@@ -1102,6 +1395,8 @@ mod tests {
+             pinned: false,
+             max_response_bytes: 1024 * 1024,
+             allowed_ports: vec![origin_port],
++            max_requests: 256,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+         };
+         let port = start_proxy(policy).await.unwrap();
+         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+@@ -1142,6 +1437,8 @@ mod tests {
+             pinned: true,
+             max_response_bytes: 1024 * 1024,
+             allowed_ports: vec![80, 443],
++            max_requests: 256,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+         };
+         assert!(resolve_and_pin("93.184.216.34", 22, &policy).await.is_none());
+         assert!(resolve_and_pin("93.184.216.34", 8443, &policy).await.is_none());
+@@ -1156,6 +1453,8 @@ mod tests {
+             pinned: false,
+             max_response_bytes: 1024 * 1024,
+             allowed_ports: vec![443],
++            max_requests: 256,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+         };
+         assert!(resolve_and_pin("127.0.0.1", 54321, &fixture).await.is_some());
+     }
+@@ -1182,6 +1481,8 @@ mod tests {
+             pinned: true,
+             max_response_bytes: 1024 * 1024,
+             allowed_ports: vec![443],
++            max_requests: 256,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+         };
+         let port = start_proxy(policy).await.unwrap();
+ 
+@@ -1271,4 +1572,275 @@ mod tests {
+         let (html, _) = serialize_bounded(&snap, 1024, 100, 16).unwrap();
+         assert_eq!(html, "<body>hi</body>");
+     }
++
++    // OX cycle-3: DOM construction budget - bigdomClass fixture must fail
++    // fast with RESOURCE_LIMIT_EXCEEDED under a small node cap, and a
++    // hydrated fixture under generous caps must still succeed.
++    async fn serve_once<F>(make_body: F) -> u16
++    where
++        F: Fn() -> String + Send + Sync + 'static,
++    {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let make_body = Arc::new(make_body);
++        tokio::spawn(async move {
++            loop {
++                let Ok((mut s, _)) = listener.accept().await else {
++                    break;
++                };
++                let make_body = make_body.clone();
++                tokio::spawn(async move {
++                    let mut buf = [0u8; 4096];
++                    let _ = s.read(&mut buf).await;
++                    let body = make_body();
++                    let resp = format!(
++                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
++                        body.len(),
++                        body
++                    );
++                    let _ = s.write_all(resp.as_bytes()).await;
++                });
++            }
++        });
++        port
++    }
++
++    #[tokio::test]
++    async fn dom_budget_stops_bigdom_construction() {
++        let port = serve_once(|| {
++            "<html><body><main><p>shell</p><script>for(let i=0;i<30000;i++){const d=document.createElement('div');d.textContent='x'+i;document.body.appendChild(d);}</script></main></body></html>".to_string()
++        })
++        .await;
++        let req: Request = serde_json::from_value(serde_json::json!({
++            "version": 1,
++            "url": format!("http://127.0.0.1:{port}/bigdom"),
++            "timeoutMs": 10000,
++            "maxResponseBytes": 1048576,
++            "maxSerializedBytes": 1048576,
++            "maxDomNodes": 2000,
++            "maxDepth": 512,
++            "allowedHosts": ["127.0.0.1"]
++        }))
++        .unwrap();
++        let started = std::time::Instant::now();
++        let out = run(req).await;
++        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(parsed["status"], "error", "out: {out}");
++        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED", "out: {out}");
++        // Construction stopped at the 2k cap: far below the unbounded
++        // ~2.4s/197MiB bigdom profile (host-dependent; 5s is a sanity bound).
++        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
++    }
++
++    #[tokio::test]
++    async fn dom_budget_allows_hydrated_under_caps() {
++        let port = serve_once(|| {
++            "<html><body><main><p>shell</p><script>document.addEventListener('DOMContentLoaded',()=>{const a=document.createElement('article');a.textContent='Hydrated marker';document.querySelector('main').appendChild(a);});</script></main></body></html>".to_string()
++        })
++        .await;
++        let req: Request = serde_json::from_value(serde_json::json!({
++            "version": 1,
++            "url": format!("http://127.0.0.1:{port}/hydrated"),
++            "timeoutMs": 10000,
++            "maxResponseBytes": 1048576,
++            "maxSerializedBytes": 1048576,
++            "maxDomNodes": 20000,
++            "maxDepth": 512,
++            "allowedHosts": ["127.0.0.1"]
++        }))
++        .unwrap();
++        let out = run(req).await;
++        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(parsed["status"], "ok", "out: {out}");
++        assert!(parsed["html"].as_str().unwrap().contains("Hydrated marker"), "out: {out}");
++    }
++
++    #[test]
++    fn request_policy_truth_table() {
++        use oxibrowser_core::network::client::RequestPolicy as _;
++        let pinned = BridgeRequestPolicy { pinned: true, allowed_hosts: vec![], robots: None };
++        let fixture = BridgeRequestPolicy {
++            pinned: false,
++            allowed_hosts: vec!["127.0.0.1".to_string()],
++            robots: None,
++        };
++        let u = |s: &str| Url::parse(s).unwrap();
++        assert!(pinned.evaluate("GET", &u("https://example.com/page"), &[]));
++        assert!(pinned.evaluate("head", &u("http://example.com/"), &[]));
++        assert!(!pinned.evaluate("POST", &u("https://example.com/"), &[]));
++        assert!(!pinned.evaluate("DELETE", &u("https://example.com/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("https://example.com:8443/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("http://127.0.0.1/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("http://[::1]/"), &[]));
++        assert!(pinned.evaluate("GET", &u("http://8.8.8.8/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("https://user:pass@example.com/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("ws://example.com/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("file:///etc/passwd"), &[]));
++        assert!(fixture.evaluate("GET", &u("http://127.0.0.1:54321/page"), &[]));
++        assert!(!fixture.evaluate("GET", &u("http://example.com/"), &[]));
++        assert!(!fixture.evaluate("POST", &u("http://127.0.0.1:54321/"), &[]));
++        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("Cookie".into(), "a=b".into())]));
++        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("authorization".into(), "Bearer x".into())]));
++        assert!(pinned.evaluate("GET", &u("https://example.com/"), &[("X-Custom".into(), "v".into())]));
++    }
++
++    #[tokio::test]
++    async fn proxy_request_cap_denies_beyond_limit() {
++        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let origin_port = origin.local_addr().unwrap().port();
++        let server_task = tokio::spawn(async move {
++            loop {
++                let Ok((mut s, _)) = origin.accept().await else { break };
++                tokio::spawn(async move {
++                    let mut buf = [0u8; 64];
++                    let _ = s.read(&mut buf).await;
++                    let _ = s.write_all(b"OK").await;
++                });
++            }
++        });
++        let policy = ProxyPolicy {
++            allowed_hosts: vec!["127.0.0.1".to_string()],
++            pinned: false,
++            max_response_bytes: 1024 * 1024,
++            allowed_ports: vec![origin_port],
++            max_requests: 2,
++            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
++        };
++        let port = start_proxy(policy).await.unwrap();
++        let mut codes = Vec::new();
++        for _ in 0..3 {
++            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
++            client
++                .write_all(format!("CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n").as_bytes())
++                .await
++                .unwrap();
++            let mut resp = [0u8; 64];
++            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut resp))
++                .await
++                .unwrap()
++                .unwrap();
++            codes.push(String::from_utf8_lossy(&resp[..n]).into_owned());
++        }
++        assert!(codes[0].contains("200"), "first: {}", codes[0]);
++        assert!(codes[1].contains("200"), "second: {}", codes[1]);
++        assert!(codes[2].contains("403"), "third must be capped: {}", codes[2]);
++        server_task.abort();
++    }
++
++    #[test]
++    fn robots_matcher_matches_ts_vectors() {
++        // Vectors generated from the TypeScript engine (isPathAllowed)
++        // by a throwaway vitest in the TS candidate tree — do not edit
++        // expectations by hand; regenerate from TS if semantics change.
++        #[derive(serde::Deserialize)]
++        struct VectorFile {
++            cases: Vec<VectorCase>,
++        }
++        #[derive(serde::Deserialize)]
++        struct VectorCase {
++            allow: Vec<String>,
++            disallow: Vec<String>,
++            path: String,
++            allowed: bool,
++        }
++        let raw = include_str!("../../../docs/security/robots-vectors.json");
++        let parsed: VectorFile = serde_json::from_str(raw).expect("vectors JSON parses");
++        assert!(parsed.cases.len() >= 20, "vector matrix too small");
++        for case in &parsed.cases {
++            assert_eq!(
++                robots_allows(&case.allow, &case.disallow, &case.path),
++                case.allowed,
++                "robots mismatch: allow={:?} disallow={:?} path={}",
++                case.allow,
++                case.disallow,
++                case.path
++            );
++        }
++    }
++
++    #[test]
++    fn robots_snapshot_gate_denies_miss_and_disallowed() {
++        use oxibrowser_core::network::client::RequestPolicy as _;
++        let snap: RobotsSnapshotIn = serde_json::from_value(serde_json::json!({
++            "v": 1,
++            "origins": [
++                {"origin": "http://127.0.0.1:4321", "allow": [], "disallow": ["/private"]},
++                {"origin": "http://8.8.8.8", "allow": [], "disallow": []}
++            ]
++        }))
++        .unwrap();
++        let policy = BridgeRequestPolicy {
++            pinned: false,
++            allowed_hosts: vec!["127.0.0.1".to_string()],
++            robots: Some(snap),
++        };
++        let u = |s: &str| Url::parse(s).unwrap();
++        assert!(policy.evaluate("GET", &u("http://127.0.0.1:4321/public"), &[]));
++        assert!(!policy.evaluate("GET", &u("http://127.0.0.1:4321/private/x"), &[]));
++        // Snapshot miss (unknown origin) fails closed.
++        assert!(!policy.evaluate("GET", &u("http://127.0.0.1:9999/public"), &[]));
++    }
++
++    #[tokio::test]
++    async fn robots_snapshot_blocks_js_fetch_to_disallowed_path() {
++        use std::sync::{Arc as StdArc, Mutex as StdMutex};
++        let hits: StdArc<StdMutex<std::collections::HashMap<String, u32>>> =
++            StdArc::new(StdMutex::new(std::collections::HashMap::new()));
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let hits_srv = hits.clone();
++        tokio::spawn(async move {
++            loop {
++                let Ok((mut s, _)) = listener.accept().await else { break };
++                let hits_c = hits_srv.clone();
++                tokio::spawn(async move {
++                    let mut buf = [0u8; 4096];
++                    let n = s.read(&mut buf).await.unwrap_or(0);
++                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
++                    let path = text
++                        .split_whitespace()
++                        .nth(1)
++                        .unwrap_or("/")
++                        .to_string();
++                    *hits_c.lock().unwrap().entry(path.clone()).or_default() += 1;
++                    let body = if path.starts_with("/private") {
++                        "SECRET-ROBOTS-DENIED".to_string()
++                    } else {
++                        "<html><body><main><p>shell</p><script>fetch('/private/secret').catch(()=>{});const a=document.createElement('article');a.textContent='Public hydrated text';document.querySelector('main').appendChild(a);</script></main></body></html>".to_string()
++                    };
++                    let resp = format!(
++                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
++                        body.len(),
++                        body
++                    );
++                    let _ = s.write_all(resp.as_bytes()).await;
++                });
++            }
++        });
++        let req: Request = serde_json::from_value(serde_json::json!({
++            "version": 1,
++            "url": format!("http://127.0.0.1:{port}/page"),
++            "timeoutMs": 10000,
++            "maxResponseBytes": 1048576,
++            "maxSerializedBytes": 1048576,
++            "maxDomNodes": 20000,
++            "maxDepth": 512,
++            "allowedHosts": ["127.0.0.1"],
++            "robotsSnapshot": {
++                "v": 1,
++                "origins": [
++                    {"origin": format!("http://127.0.0.1:{port}"), "allow": [], "disallow": ["/private"]}
++                ]
++            }
++        }))
++        .unwrap();
++        let out = run(req).await;
++        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
++        assert_eq!(parsed["status"], "ok", "out: {out}");
++        let html = parsed["html"].as_str().unwrap();
++        assert!(html.contains("Public hydrated text"), "html: {html}");
++        assert!(!html.contains("SECRET-ROBOTS-DENIED"), "html: {html}");
++        let hits_map = hits.lock().unwrap();
++        assert_eq!(hits_map.get("/private/secret").copied().unwrap_or(0), 0, "hits: {hits_map:?}");
++    }
+ }
+diff --git a/apify/browser/vendor/oxibrowser-render/src/document.rs b/apify/browser/vendor/oxibrowser-render/src/document.rs
+index e0a39f8..2240a80 100644
+--- a/apify/browser/vendor/oxibrowser-render/src/document.rs
++++ b/apify/browser/vendor/oxibrowser-render/src/document.rs
+@@ -14,6 +14,8 @@ use std::sync::{LazyLock, RwLock};
+ 
+ use crate::paint;
+ 
++use blitz_traits::net::{NetHandler, NetProvider, Request as NetRequest};
++
+ /// Process-wide `prefers-color-scheme` override (`true` = dark, `false` =
+ /// light, `None` = no override, i.e. Blitz's built-in `ColorScheme::Light`).
+ ///
+@@ -40,6 +42,72 @@ pub fn color_scheme_override_dark() -> Option<bool> {
+         .expect("color scheme override lock poisoned")
+ }
+ 
++
++/// EdgeReader OX cycle-3 local patch (candidate): construction-time DOM
++/// resource budget for [`RenderDocument`]. A field value of `0` means
++/// unlimited (upstream behavior). When any finite budget is exceeded,
++/// `budget_exceeded` latches, further mutations become no-ops (or return
++/// [`DOM_BUDGET_EXCEEDED_ID`]), and callers must surface a resource-limit
++/// error instead of serving partial output.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct DomBudget {
++    /// Max nodes ever created (parsed + JS-created, cumulative).
++    pub max_nodes: usize,
++    /// Max retained text bytes (parsed text + created text nodes, cumulative).
++    pub max_text_bytes: usize,
++    /// Max attribute name+value bytes set (cumulative over set_attribute).
++    pub max_attr_bytes: usize,
++    /// Max element depth (document root element = depth 1).
++    pub max_depth: usize,
++}
++
++impl DomBudget {
++    pub const UNLIMITED: Self = Self {
++        max_nodes: 0,
++        max_text_bytes: 0,
++        max_attr_bytes: 0,
++        max_depth: 0,
++    };
++    fn is_finite(&self) -> bool {
++        self.max_nodes != 0
++            || self.max_text_bytes != 0
++            || self.max_attr_bytes != 0
++            || self.max_depth != 0
++    }
++    fn nodes_exceeded(&self, n: usize) -> bool {
++        self.max_nodes != 0 && n > self.max_nodes
++    }
++    fn text_exceeded(&self, n: usize) -> bool {
++        self.max_text_bytes != 0 && n > self.max_text_bytes
++    }
++    fn attr_exceeded(&self, n: usize) -> bool {
++        self.max_attr_bytes != 0 && n > self.max_attr_bytes
++    }
++    fn depth_exceeded(&self, d: usize) -> bool {
++        self.max_depth != 0 && d > self.max_depth
++    }
++}
++
++/// Sentinel node id returned by budgeted creation once the budget is
++/// exhausted. Real Blitz ids are slab indices far below this; JS-side
++/// hooks treat it as an opaque __nodeId and every subsequent mutation
++/// no-ops via the latched `budget_exceeded` flag.
++pub const DOM_BUDGET_EXCEEDED_ID: NodeId = u32::MAX as usize;
++
++/// Explicit no-network provider (OX cycle-3): replaces reliance on
++/// Blitz's implicit `DummyNetProvider` default so "Blitz sub-resource
++/// ops never egress" is enforceable by construction in this crate.
++/// Every fetch request is dropped without invoking the handler (the
++/// same observable semantics as Blitz's dummy).
++#[derive(Debug, Default)]
++pub struct NoFetchNetProvider;
++
++impl NetProvider for NoFetchNetProvider {
++    fn fetch(&self, _doc_id: usize, _request: NetRequest, _handler: Box<dyn NetHandler>) {
++        // Intentionally dropped: no network access from the renderer.
++    }
++}
++
+ /// Map the process-wide override to Blitz's shell `ColorScheme` for viewport
+ /// assembly. `None` (no override) falls back to `Light`, matching the previous
+ /// hardcoded value.
+@@ -126,6 +194,37 @@ pub struct RenderDocument {
+     next_incarnation: u64,
+     incarnations: std::collections::HashMap<NodeId, u64>,
+     attachments: std::collections::HashMap<NodeId, u64>,
++    budget: DomBudget,
++    created_nodes: usize,
++    text_bytes: usize,
++    attr_bytes: usize,
++    exceeded: bool,
++}
++
++/// OX cycle-4: cheap pre-parse node estimate. Counts element-open
++/// candidates (`<` followed by an ASCII letter) and assumes each element
++/// may also carry a text node (estimate = opens * 2). Over-estimate is
++/// intentional (fail closed): raw-text content containing literal tags
++/// (e.g. `<div>` inside a script string) may over-count and deny a page
++/// that would have fit — acceptable for the bounded extraction bridge,
++/// where the alternative is unbounded Blitz parse intermediates.
++fn estimate_nodes_exceeds(html: &str, max_nodes: usize) -> bool {
++    if max_nodes == 0 {
++        return false;
++    }
++    let bytes = html.as_bytes();
++    let mut opens = 0usize;
++    let mut i = 0usize;
++    while i + 1 < bytes.len() {
++        if bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic() {
++            opens = opens.saturating_add(1);
++            if opens.saturating_mul(2) > max_nodes {
++                return true;
++            }
++        }
++        i += 1;
++    }
++    false
+ }
+ 
+ impl RenderDocument {
+@@ -139,16 +238,40 @@ impl RenderDocument {
+         html: &str,
+         base_url: Option<&str>,
+         viewport: Viewport,
++    ) -> Result<Self, RenderError> {
++        Self::from_html_with_budget(html, base_url, viewport, DomBudget::UNLIMITED)
++    }
++
++    /// Like [`Self::from_html`], but enforces a construction-time
++    /// [`DomBudget`] over the parsed tree BEFORE style/layout resolve:
++    /// counts nodes/text/attr bytes/depth once after parse; on excess the
++    /// document is returned latched `budget_exceeded` with resolve skipped
++    /// (callers must error, never serve the partial tree).
++    pub fn from_html_with_budget(
++        html: &str,
++        base_url: Option<&str>,
++        viewport: Viewport,
++        budget: DomBudget,
+     ) -> Result<Self, RenderError> {
+         // base_url MUST be in DocumentConfig: blitz-html resolves eager
+         // sub-resource ops (<img src>) DURING parsing, before the post-parse
+         // `set_base_url` runs — without this, a relative img URL panics
+         // (resolved against blitz's data: default).
++        // OX cycle-4: pre-parse estimate — an over-budget document is
++        // never handed to the Blitz parser at all (parse intermediates
++        // are the one allocation the mutation counters cannot bound).
++        let parse_exceeded = estimate_nodes_exceeds(html, budget.max_nodes);
++        let effective_html = if parse_exceeded {
++            "<html><head></head><body></body></html>"
++        } else {
++            html
++        };
+         let config = DocumentConfig {
+             base_url: base_url.map(str::to_string),
++            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
+             ..DocumentConfig::default()
+         };
+-        let mut doc = HtmlDocument::from_html(html, config).into_inner();
++        let mut doc = HtmlDocument::from_html(effective_html, config).into_inner();
+ 
+         if let Some(url) = base_url {
+             doc.set_base_url(url);
+@@ -163,8 +286,43 @@ impl RenderDocument {
+             effective_color_scheme(),
+         ));
+ 
+-        // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
+-        doc.resolve(0.0);
++        let mut created_nodes = 0usize;
++        let mut text_bytes = 0usize;
++        let mut attr_bytes = 0usize;
++        let mut exceeded = parse_exceeded;
++        if budget.is_finite() {
++            let root_id = doc.root_element().id;
++            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
++            while let Some((id, depth)) = stack.pop() {
++                let Some(node) = doc.get_node(id) else { continue };
++                created_nodes = created_nodes.saturating_add(1);
++                if budget.depth_exceeded(depth) {
++                    exceeded = true;
++                }
++                if let NodeData::Text(text) = &node.data {
++                    text_bytes = text_bytes.saturating_add(text.content.len());
++                }
++                if let Some(attrs) = node.attrs() {
++                    for a in attrs {
++                        attr_bytes = attr_bytes.saturating_add(a.name.local.len() + a.value.len());
++                    }
++                }
++                for &child in &node.children {
++                    stack.push((child, depth + 1));
++                }
++            }
++            if budget.nodes_exceeded(created_nodes)
++                || budget.text_exceeded(text_bytes)
++                || budget.attr_exceeded(attr_bytes)
++            {
++                exceeded = true;
++            }
++        }
++
++        if !exceeded {
++            // Drive Stylo restyle + Taffy relayout once so the tree is paint-ready.
++            doc.resolve(0.0);
++        }
+ 
+         Ok(Self {
+             doc,
+@@ -173,6 +331,11 @@ impl RenderDocument {
+             next_incarnation: 1,
+             incarnations: Default::default(),
+             attachments: Default::default(),
++            budget,
++            created_nodes,
++            text_bytes,
++            attr_bytes,
++            exceeded,
+         })
+     }
+ 
+@@ -188,17 +351,36 @@ impl RenderDocument {
+         base_url: Option<&str>,
+         viewport: Viewport,
+         fonts: &[Vec<u8>],
++    ) -> Result<Self, RenderError> {
++        Self::from_html_with_fonts_and_budget(html, base_url, viewport, fonts, DomBudget::UNLIMITED)
++    }
++
++    /// [`Self::from_html_with_fonts`] with a construction-time [`DomBudget`]
++    /// enforced before resolve (see [`Self::from_html_with_budget`]).
++    pub fn from_html_with_fonts_and_budget(
++        html: &str,
++        base_url: Option<&str>,
++        viewport: Viewport,
++        fonts: &[Vec<u8>],
++        budget: DomBudget,
+     ) -> Result<Self, RenderError> {
+         let mut config = DocumentConfig {
+             // See from_html: eager <img> ops resolve during parsing, so the
+             // base URL has to be present in the config, not just post-parse.
+             base_url: base_url.map(str::to_string),
++            net_provider: Some(std::sync::Arc::new(NoFetchNetProvider)),
+             ..DocumentConfig::default()
+         };
+         if !fonts.is_empty() {
+             config.font_ctx = Some(build_font_ctx(fonts));
+         }
+-        let mut doc = HtmlDocument::from_html(html, config).into_inner();
++        let parse_exceeded = estimate_nodes_exceeds(html, budget.max_nodes);
++        let effective_html = if parse_exceeded {
++            "<html><head></head><body></body></html>"
++        } else {
++            html
++        };
++        let mut doc = HtmlDocument::from_html(effective_html, config).into_inner();
+         if let Some(url) = base_url {
+             doc.set_base_url(url);
+         }
+@@ -208,7 +390,41 @@ impl RenderDocument {
+             viewport.scale as f32,
+             effective_color_scheme(),
+         ));
+-        doc.resolve(0.0);
++        let mut created_nodes = 0usize;
++        let mut text_bytes = 0usize;
++        let mut attr_bytes = 0usize;
++        let mut exceeded = parse_exceeded;
++        if budget.is_finite() {
++            let root_id = doc.root_element().id;
++            let mut stack: Vec<(NodeId, usize)> = vec![(root_id, 1)];
++            while let Some((id, depth)) = stack.pop() {
++                let Some(node) = doc.get_node(id) else { continue };
++                created_nodes = created_nodes.saturating_add(1);
++                if budget.depth_exceeded(depth) {
++                    exceeded = true;
++                }
++                if let NodeData::Text(text) = &node.data {
++                    text_bytes = text_bytes.saturating_add(text.content.len());
++                }
++                if let Some(attrs) = node.attrs() {
++                    for a in attrs {
++                        attr_bytes = attr_bytes.saturating_add(a.name.local.len() + a.value.len());
++                    }
++                }
++                for &child in &node.children {
++                    stack.push((child, depth + 1));
++                }
++            }
++            if budget.nodes_exceeded(created_nodes)
++                || budget.text_exceeded(text_bytes)
++                || budget.attr_exceeded(attr_bytes)
++            {
++                exceeded = true;
++            }
++        }
++        if !exceeded {
++            doc.resolve(0.0);
++        }
+         Ok(Self {
+             doc,
+             viewport,
+@@ -216,9 +432,103 @@ impl RenderDocument {
+             next_incarnation: 1,
+             incarnations: Default::default(),
+             attachments: Default::default(),
++            budget,
++            created_nodes,
++            text_bytes,
++            attr_bytes,
++            exceeded,
+         })
+     }
+ 
++    /// Whether a finite [`DomBudget`] has been exhausted. Once true it
++    /// latches for the life of this document; mutations no-op.
++    pub fn budget_exceeded(&self) -> bool {
++        self.exceeded
++    }
++
++    /// (created_nodes, text_bytes, attr_bytes) counters, for tests/diagnostics.
++    pub fn dom_counters(&self) -> (usize, usize, usize) {
++        (self.created_nodes, self.text_bytes, self.attr_bytes)
++    }
++
++    /// Replace the construction budget. Intended for freshly built
++    /// documents before any JS mutation; counters are NOT reset (they
++    /// reflect allocations already made, including parse).
++    pub fn set_dom_budget(&mut self, budget: DomBudget) {
++        self.budget = budget;
++        if budget.nodes_exceeded(self.created_nodes)
++            || budget.text_exceeded(self.text_bytes)
++            || budget.attr_exceeded(self.attr_bytes)
++        {
++            self.exceeded = true;
++        }
++    }
++
++    fn depth_of(&self, node: NodeId) -> usize {
++        // Root element (<html>) is depth 1; the synthesized document
++        // wrapper above it is not counted (matches serializer depth).
++        let root_id = self.doc.root_element().id;
++        let mut depth = 1usize;
++        let mut cur = node;
++        while cur != root_id {
++            match self.doc.get_node(cur).and_then(|n| n.parent) {
++                Some(parent) => {
++                    cur = parent;
++                    depth += 1;
++                    if depth > 1_000_000 {
++                        break; // defensive; tree is acyclic by construction
++                    }
++                }
++                None => break,
++            }
++        }
++        depth
++    }
++
++    fn subtree_height_exceeds(&self, node: NodeId, rel_cap: usize) -> bool {
++        // Early-exit walk: true as soon as any descendant sits deeper
++        // than rel_cap below `node` (node itself = rel depth 0).
++        let mut stack: Vec<(NodeId, usize)> = vec![(node, 0)];
++        let mut steps = 0usize;
++        while let Some((id, rel)) = stack.pop() {
++            if rel > rel_cap {
++                return true;
++            }
++            steps += 1;
++            if steps > self.created_nodes.saturating_add(1) {
++                return false; // defensive bound; cannot exceed created count in a tree
++            }
++            if let Some(n) = self.doc.get_node(id) {
++                for &child in &n.children {
++                    stack.push((child, rel + 1));
++                }
++            }
++        }
++        false
++    }
++
++    fn check_depth_for_insert(&mut self, parent: NodeId, child: NodeId) -> bool {
++        // Returns true when the insert may proceed.
++        if self.max_depth_zero() || self.exceeded {
++            return !self.exceeded;
++        }
++        let parent_depth = self.depth_of(parent);
++        if self.budget.depth_exceeded(parent_depth + 1) {
++            self.exceeded = true;
++            return false;
++        }
++        let rel_cap = self.budget.max_depth.saturating_sub(parent_depth + 1);
++        if self.subtree_height_exceeds(child, rel_cap) {
++            self.exceeded = true;
++            return false;
++        }
++        true
++    }
++
++    fn max_depth_zero(&self) -> bool {
++        self.budget.max_depth == 0
++    }
++
+     /// Borrow the inner [`BaseDocument`] (read-only).
+     pub fn document(&self) -> &BaseDocument {
+         &self.doc
+@@ -387,6 +697,14 @@ impl RenderDocument {
+     /// Create a new element node (detached; use [`Self::append_child`] to
+     /// attach it).
+     pub fn create_element(&mut self, tag: &str) -> NodeId {
++        if self.exceeded {
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
++        self.created_nodes = self.created_nodes.saturating_add(1);
++        if self.budget.nodes_exceeded(self.created_nodes) {
++            self.exceeded = true;
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
+         self.tree_revision += 1;
+         let id = self.doc.mutate().create_element(html_name(tag), Vec::new());
+         self.incarnations.remove(&id);
+@@ -396,6 +714,17 @@ impl RenderDocument {
+ 
+     /// Create a new text node (detached).
+     pub fn create_text_node(&mut self, text: &str) -> NodeId {
++        if self.exceeded {
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
++        self.created_nodes = self.created_nodes.saturating_add(1);
++        self.text_bytes = self.text_bytes.saturating_add(text.len());
++        if self.budget.nodes_exceeded(self.created_nodes)
++            || self.budget.text_exceeded(self.text_bytes)
++        {
++            self.exceeded = true;
++            return DOM_BUDGET_EXCEEDED_ID;
++        }
+         self.tree_revision += 1;
+         let id = self.doc.create_text_node(text);
+         self.incarnations.remove(&id);
+@@ -405,6 +734,9 @@ impl RenderDocument {
+ 
+     /// Append `child` to `parent`'s children.
+     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
++        if self.exceeded || !self.check_depth_for_insert(parent, child) {
++            return;
++        }
+         self.tree_revision += 1;
+         self.mark_attachment_subtree(child);
+         self.doc.mutate().append_children(parent, &[child]);
+@@ -412,6 +744,18 @@ impl RenderDocument {
+ 
+     /// Insert `new_node` before `anchor` under the same parent.
+     pub fn insert_before(&mut self, anchor: NodeId, new_node: NodeId) {
++        if self.exceeded {
++            return;
++        }
++        let parent = self.doc.get_node(anchor).and_then(|n| n.parent);
++        match parent {
++            Some(p) => {
++                if !self.check_depth_for_insert(p, new_node) {
++                    return;
++                }
++            }
++            None => return,
++        }
+         self.tree_revision += 1;
+         self.mark_attachment_subtree(new_node);
+         self.doc.mutate().insert_nodes_before(anchor, &[new_node]);
+@@ -486,6 +830,14 @@ impl RenderDocument {
+ 
+     /// Set (or replace) an attribute on `node`.
+     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
++        if self.exceeded {
++            return;
++        }
++        self.attr_bytes = self.attr_bytes.saturating_add(name.len() + value.len());
++        if self.budget.attr_exceeded(self.attr_bytes) {
++            self.exceeded = true;
++            return;
++        }
+         self.doc
+             .mutate()
+             .set_attribute(node, html_name(name), value);
+@@ -517,6 +869,12 @@ impl RenderDocument {
+ 
+     /// Detach `node` from its parent. Blitz preserves the node and listeners.
+     pub fn remove_node(&mut self, node: NodeId) {
++        // OX cycle-4: sentinel/invalid ids (budget-exceeded creation) and
++        // post-budget removals are no-ops; Blitz mutate on an unknown id
++        // must never be reached (panic = process abort under panic=abort).
++        if self.exceeded || self.doc.get_node(node).is_none() {
++            return;
++        }
+         self.tree_revision += 1;
+         self.mark_attachment_subtree(node);
+         self.doc.mutate().remove_node(node);
+@@ -594,3 +952,116 @@ fn build_font_ctx(fonts: &[Vec<u8>]) -> parley::FontContext {
+     }
+     ctx
+ }
++
++#[cfg(test)]
++mod dom_budget_tests {
++    use super::*;
++
++    fn vp() -> Viewport {
++        Viewport { width: 800, height: 600, scale: 1.0 }
++    }
++
++    #[test]
++    fn parse_counts_and_exceeds_tiny_budget() {
++        let html = "<html><body><p>hello</p><p>world</p></body></html>";
++        let ok = RenderDocument::from_html_with_budget(
++            html, None, vp(),
++            DomBudget { max_nodes: 1000, max_text_bytes: 1000, max_attr_bytes: 1000, max_depth: 64 },
++        ).unwrap();
++        assert!(!ok.budget_exceeded());
++        let (nodes, text, _) = ok.dom_counters();
++        assert!(nodes >= 5, "nodes={nodes}");
++        assert!(text >= 10, "text={text}");
++
++        let tiny = RenderDocument::from_html_with_budget(
++            html, None, vp(),
++            DomBudget { max_nodes: 2, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        assert!(tiny.budget_exceeded());
++    }
++
++    #[test]
++    fn create_beyond_node_cap_returns_sentinel() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 8, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        let mut saw_sentinel = false;
++        for _ in 0..64 {
++            let id = doc.create_element("div");
++            if id == DOM_BUDGET_EXCEEDED_ID {
++                saw_sentinel = true;
++                break;
++            }
++        }
++        assert!(saw_sentinel, "expected sentinel once node cap hit");
++        assert!(doc.budget_exceeded());
++        // Post-exceed creation stays a cheap no-op sentinel.
++        assert_eq!(doc.create_text_node("x"), DOM_BUDGET_EXCEEDED_ID);
++    }
++
++    #[test]
++    fn text_and_attr_budgets_latch() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 10_000, max_text_bytes: 16, max_attr_bytes: 8, max_depth: 64 },
++        ).unwrap();
++        let root = doc.root_element_id();
++        doc.set_attribute(root, "class", "waytoolongvalue");
++        assert!(doc.budget_exceeded(), "attr budget must latch");
++    }
++
++    #[test]
++    fn depth_budget_latches_on_deep_append_chain() {
++        let mut doc = RenderDocument::from_html_with_budget(
++            "<html><body></body></html>", None, vp(),
++            DomBudget { max_nodes: 10_000, max_depth: 4, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        assert!(!doc.budget_exceeded());
++        let body = doc.children_ids(doc.root_element_id()).into_iter().find(|&id| doc.tag_name(id).as_deref() == Some("body")).expect("body");
++        let mut parent = body;
++        for _ in 0..16 {
++            let child = doc.create_element("div");
++            if child == DOM_BUDGET_EXCEEDED_ID { break; }
++            doc.append_child(parent, child);
++            if doc.budget_exceeded() { break; }
++            parent = child;
++        }
++        assert!(doc.budget_exceeded(), "deep append chain must latch depth budget");
++    }
++
++    #[test]
++    fn pre_parse_estimate_denies_oversized_markup() {
++        // 2000 elements of markup vs a 50-node budget: the estimate must
++        // trip and the returned doc is the minimal stub, already latched.
++        let big = format!("<html><body>{}</body></html>", "<div><p>x</p></div>".repeat(2000));
++        let doc = RenderDocument::from_html_with_budget(
++            &big, None, vp(),
++            DomBudget { max_nodes: 50, ..DomBudget::UNLIMITED },
++        ).unwrap();
++        assert!(doc.budget_exceeded());
++        let (nodes, _, _) = doc.dom_counters();
++        assert!(nodes <= 8, "stub doc must not carry the parsed tree, nodes={nodes}");
++    }
++
++    #[test]
++    fn remove_unknown_node_is_noop() {
++        let mut doc = RenderDocument::from_html(
++            "<html><body><p>x</p></body></html>", None, vp(),
++        ).unwrap();
++        doc.remove_node(DOM_BUDGET_EXCEEDED_ID);
++        doc.remove_node(usize::MAX);
++        assert!(!doc.budget_exceeded());
++    }
++
++    #[test]
++    fn unlimited_default_unaffected() {
++        let mut doc = RenderDocument::from_html(
++            "<html><body><p>x</p></body></html>", None, vp(),
++        ).unwrap();
++        assert!(!doc.budget_exceeded());
++        let id = doc.create_element("div");
++        assert_ne!(id, DOM_BUDGET_EXCEEDED_ID);
++    }
++}
++
+diff --git a/apify/browser/vendor/oxibrowser-render/src/lib.rs b/apify/browser/vendor/oxibrowser-render/src/lib.rs
+index 6f05ed6..7af4c30 100644
+--- a/apify/browser/vendor/oxibrowser-render/src/lib.rs
++++ b/apify/browser/vendor/oxibrowser-render/src/lib.rs
+@@ -25,8 +25,8 @@ pub mod gl;
+ pub use blitz_dom::{BaseDocument, NodeData};
+ 
+ pub use document::{
+-    CaptureOpts, NodeId, RenderDocument, RenderError, Viewport, color_scheme_override_dark,
+-    set_color_scheme_override,
++    CaptureOpts, DOM_BUDGET_EXCEEDED_ID, DomBudget, NodeId, NoFetchNetProvider, RenderDocument,
++    RenderError, Viewport, color_scheme_override_dark, set_color_scheme_override,
+ };
+ pub use paint::blank_png;
+ pub use paint::encode_png;
+diff --git a/apify/browser/vendor/oxibrowser-core/src/config.rs b/apify/browser/vendor/oxibrowser-core/src/config.rs
+index a81458d..ea21455 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/config.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/config.rs
+@@ -176,6 +176,29 @@ pub struct BrowserConfig {
+     /// Default false = upstream behavior.
+     #[serde(default)]
+     pub disable_websocket: bool,
++    /// EdgeReader OX cycle-3 local patch: defer initial window-globals
++    /// registration in create_context when the main-frame context is
++    /// created with an empty page URL (SetPageUrl re-registers with the
++    /// real URL before any page script runs in the navigation flow).
++    /// Default false = upstream behavior.
++    #[serde(default)]
++    pub defer_window_globals: bool,
++    /// EdgeReader OX cycle-4 local patch: optional centralized
++    /// request-policy hook evaluated by HttpClient before wreq dispatch
++    /// (and per redirect hop). None = upstream behavior. Never
++    /// (de)serialized; set programmatically by the embedding (bridge).
++    #[serde(skip)]
++    pub request_policy: Option<std::sync::Arc<dyn crate::network::client::RequestPolicy>>,
++    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget.
++    /// 0 = unlimited (upstream default). Threaded to JsRuntimeConfig.
++    #[serde(default)]
++    pub dom_max_nodes: usize,
++    #[serde(default)]
++    pub dom_max_text_bytes: usize,
++    #[serde(default)]
++    pub dom_max_attr_bytes: usize,
++    #[serde(default)]
++    pub dom_max_depth: usize,
+ 
+     /// JS execution timeout in milliseconds.
+     /// A single `evaluate()` call that runs longer than this will be aborted
+@@ -275,6 +298,12 @@ impl Default for BrowserConfig {
+             accept_invalid_certs: false,
+             enable_ssrf_filter: default_true(),
+             disable_websocket: false,
++            defer_window_globals: false,
++            request_policy: None,
++            dom_max_nodes: 0,
++            dom_max_text_bytes: 0,
++            dom_max_attr_bytes: 0,
++            dom_max_depth: 0,
+             js_timeout_ms: default_js_timeout_ms(),
+             js_max_recursion: default_js_max_recursion(),
+             js_max_loop_iterations: default_js_max_loop_iterations(),
+diff --git a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+index eb4876f..dfda97d 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+@@ -1381,6 +1381,15 @@ pub struct JsRuntimeConfig {
+     pub telemetry: bool,
+     /// EdgeReader S5.2 local patch: skip WebSocket registration when true.
+     pub disable_websocket: bool,
++    /// OX cycle-3: see BrowserConfig::defer_window_globals.
++    pub defer_window_globals: bool,
++    /// EdgeReader OX cycle-3 local patch: construction-time DOM budget
++    /// (0 = unlimited). Copied from BrowserConfig; enforced inside
++    /// oxibrowser_render::RenderDocument on the JS thread.
++    pub dom_max_nodes: usize,
++    pub dom_max_text_bytes: usize,
++    pub dom_max_attr_bytes: usize,
++    pub dom_max_depth: usize,
+ }
+ 
+ impl Default for JsRuntimeConfig {
+@@ -1402,6 +1411,11 @@ impl Default for JsRuntimeConfig {
+             ),
+             telemetry: false,
+             disable_websocket: false,
++            defer_window_globals: false,
++            dom_max_nodes: 0,
++            dom_max_text_bytes: 0,
++            dom_max_attr_bytes: 0,
++            dom_max_depth: 0,
+         }
+     }
+ }
+@@ -1422,6 +1436,11 @@ impl From<&crate::config::BrowserConfig> for JsRuntimeConfig {
+             user_agent: config.user_agent.clone(),
+             telemetry: config.telemetry,
+             disable_websocket: config.disable_websocket,
++            defer_window_globals: config.defer_window_globals,
++            dom_max_nodes: config.dom_max_nodes,
++            dom_max_text_bytes: config.dom_max_text_bytes,
++            dom_max_attr_bytes: config.dom_max_attr_bytes,
++            dom_max_depth: config.dom_max_depth,
+         }
+     }
+ }
+@@ -1445,6 +1464,9 @@ pub struct JsRuntime {
+     /// it on the JS thread without journaling a [`DomMutation`]; the main
+     /// thread takes it to detect document changes (screencast generation).
+     dom_dirty: Arc<AtomicBool>,
++    /// OX cycle-3: latched when the JS thread's RenderDocument reports a
++    /// DOM construction budget breach (synced at each JS-loop iteration).
++    dom_budget_exceeded: Arc<AtomicBool>,
+     /// Global variables tracked on the Rust side.
+     globals: RwLock<HashMap<String, Value>>,
+     /// Runtime configuration (limits, timeouts).
+@@ -1467,15 +1489,24 @@ impl JsRuntime {
+         let console_output = Arc::new(RwLock::new(Vec::<String>::new()));
+         let mutations = Arc::new(RwLock::new(Vec::<DomMutation>::new()));
+         let dom_dirty = Arc::new(AtomicBool::new(false));
++        let dom_budget_exceeded = Arc::new(AtomicBool::new(false));
+ 
+         // Spawn JS thread
+         let console_output_clone = console_output.clone();
+         let mutations_clone = mutations.clone();
+         let dom_dirty_clone = dom_dirty.clone();
++        let dom_budget_exceeded_clone = dom_budget_exceeded.clone();
++        let dom_budget = oxibrowser_render::DomBudget {
++            max_nodes: config.dom_max_nodes,
++            max_text_bytes: config.dom_max_text_bytes,
++            max_attr_bytes: config.dom_max_attr_bytes,
++            max_depth: config.dom_max_depth,
++        };
+         let viewport = (config.viewport_width, config.viewport_height);
+         let user_agent = config.user_agent.clone();
+         let telemetry = config.telemetry;
+         let disable_websocket = config.disable_websocket;
++        let defer_window_globals = config.defer_window_globals;
+         let _local_storage = Arc::new(RwLock::new(HashMap::<String, String>::new()));
+         // JS frames execute on this thread's native stack; boa's RuntimeLimits
+         // bound logical recursion but not per-frame native consumption, so a
+@@ -1496,6 +1527,9 @@ impl JsRuntime {
+                     user_agent,
+                     telemetry,
+                     disable_websocket,
++                    defer_window_globals,
++                    dom_budget,
++                    dom_budget_exceeded_clone,
+                 );
+             })
+             .expect("failed to spawn JS thread");
+@@ -1505,6 +1539,7 @@ impl JsRuntime {
+             console_output,
+             mutations,
+             dom_dirty,
++            dom_budget_exceeded,
+             globals: RwLock::new(HashMap::new()),
+             config,
+             fetch_tx: None,
+@@ -1710,6 +1745,12 @@ impl JsRuntime {
+     /// directly (see `create_render_element_object`) and therefore never
+     /// journal a [`DomMutation`]. Callers OR this with a non-empty
+     /// `drain_mutations()` to decide whether an eval changed the document.
++    /// OX cycle-3: true once the live document breached its DOM
++    /// construction budget. Sticky for the life of this runtime.
++    pub fn dom_budget_exceeded(&self) -> bool {
++        self.dom_budget_exceeded.load(Ordering::Relaxed)
++    }
++
+     pub fn take_dom_dirty(&mut self) -> bool {
+         self.dom_dirty.swap(false, Ordering::Relaxed)
+     }
+@@ -2417,6 +2458,9 @@ fn js_thread_loop(
+     user_agent: String,
+     telemetry: bool,
+     disable_websocket: bool,
++    defer_window_globals: bool,
++    dom_budget: oxibrowser_render::DomBudget,
++    dom_budget_exceeded: Arc<AtomicBool>,
+ ) {
+     let fetch_tx_arc: Arc<RwLock<Option<std::sync::mpsc::Sender<FetchRequestMsg>>>> =
+         Arc::new(RwLock::new(None));
+@@ -2446,6 +2490,7 @@ fn js_thread_loop(
+         &render_doc_cell,
+         telemetry,
+         disable_websocket,
++        defer_window_globals,
+     );
+ 
+     // Per-iframe execution contexts (Phase 8). Keyed by context_id (≥ 2).
+@@ -2625,6 +2670,7 @@ fn js_thread_loop(
+                                 &render_doc_cell,
+                                 telemetry,
+                                 disable_websocket,
++                            defer_window_globals,
+                             );
+                             ctx = new_ctx;
+                             job_queue = new_queue;
+@@ -2642,6 +2688,7 @@ fn js_thread_loop(
+                                 &cf.render_doc_cell,
+                                 telemetry,
+                                 disable_websocket,
++                            defer_window_globals,
+                             );
+                             cf.ctx = new_ctx;
+                             cf.job_queue = new_queue;
+@@ -2864,7 +2911,7 @@ fn js_thread_loop(
+                     height: viewport.1.max(64),
+                     scale: 1.0,
+                 };
+-                match RenderDocument::from_html_with_fonts(&html, base_url.as_deref(), vp, &fonts) {
++                match RenderDocument::from_html_with_fonts_and_budget(&html, base_url.as_deref(), vp, &fonts, dom_budget) {
+                     Ok(doc) => {
+                         native_document_id = NEXT_NATIVE_DOCUMENT.fetch_add(1, Ordering::Relaxed);
+                         LISTENER_REGISTRY
+@@ -3038,6 +3085,7 @@ fn js_thread_loop(
+                     &child_render_doc,
+                     telemetry,
+                     disable_websocket,
++                    defer_window_globals,
+                 );
+                 // Build the child frame's RenderDocument + run scripts.
+                 let boar_vp = Viewport {
+@@ -3045,7 +3093,7 @@ fn js_thread_loop(
+                     height: vp.1.max(64),
+                     scale: 1.0,
+                 };
+-                match RenderDocument::from_html(&html, Some(&base_url), boar_vp) {
++                match RenderDocument::from_html_with_budget(&html, Some(&base_url), boar_vp, dom_budget) {
+                     Ok(doc) => {
+                         *child_render_doc.borrow_mut() = Some(doc);
+                         crate::js::dom_snapshot::clear_shadow_roots();
+@@ -3123,6 +3171,25 @@ fn js_thread_loop(
+                 break;
+             }
+         }
++        // OX cycle-3: sync DOM budget latch from JS-thread documents
++        // (main frame + child frames) to the async-side runtime flag.
++        {
++            let exceeded = render_doc_cell
++                .borrow()
++                .as_ref()
++                .map(|d| d.budget_exceeded())
++                .unwrap_or(false)
++                || child_frames.values().any(|cf| {
++                    cf.render_doc_cell
++                        .borrow()
++                        .as_ref()
++                        .map(|d| d.budget_exceeded())
++                        .unwrap_or(false)
++                });
++            if exceeded {
++                dom_budget_exceeded.store(true, Ordering::Relaxed);
++            }
++        }
+     }
+ }
+ 
+@@ -4270,6 +4337,7 @@ fn create_context(
+     render_doc_cell: &Rc<RefCell<Option<RenderDocument>>>,
+     telemetry: bool,
+     disable_websocket: bool,
++    defer_window_globals: bool,
+ ) -> (Context, Rc<TokioJobQueue>) {
+     let job_queue = Rc::new(TokioJobQueue::new());
+     let mut context = Context::builder()
+@@ -5281,17 +5349,24 @@ fn create_context(
+         let _ = context.register_global_callable(js_string!("__oxi_tel"), 1, tel_fn);
+     }
+ 
+-    register_window_globals(
+-        &mut context,
+-        dom_snapshot,
+-        mutations,
+-        viewport,
+-        page_url,
+-        user_agent,
+-        fetch_tx_arc,
+-        render_doc_cell,
+-        telemetry,
+-    );
++    // OX cycle-3: with defer_window_globals, a context created for the
++    // empty-URL main frame / recreation paths skips initial registration;
++    // SetPageUrl (navigation) or SetUserAgent re-registers with the real
++    // URL before page scripts run. Child frames pass a real base_url and
++    // always register. Flag off = upstream behavior, unchanged.
++    if !(defer_window_globals && page_url.is_empty()) {
++        register_window_globals(
++            &mut context,
++            dom_snapshot,
++            mutations,
++            viewport,
++            page_url,
++            user_agent,
++            fetch_tx_arc,
++            render_doc_cell,
++            telemetry,
++        );
++    }
+ 
+     // --- atob / btoa (Base64) ---
+     let atob_fn = unsafe {
+diff --git a/apify/browser/vendor/oxibrowser-core/src/session.rs b/apify/browser/vendor/oxibrowser-core/src/session.rs
+index f410120..345d5e1 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/session.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/session.rs
+@@ -1204,7 +1204,7 @@ impl Session {
+             .await;
+ 
+         // Create a new page for this navigation (use final URL after redirects)
+-        let mut page = Page::from_html(final_url.clone(), &html, status, ct_header).await?;
++        let mut page = Page::from_html_with_budget(final_url.clone(), &html, status, ct_header, self.config_dom_budget()).await?;
+ 
+         // Phase 8: populate child <iframe> frames by fetching each
+         // src (resolved against the page URL) and parsing it into a child Frame.
+@@ -1436,7 +1436,7 @@ impl Session {
+             .decode_utf8()
+             .unwrap_or_else(|_| encoded_body.into());
+ 
+-        let page = Page::from_html(url.clone(), &body, 200, mime.clone()).await?;
++        let page = Page::from_html_with_budget(url.clone(), &body, 200, mime.clone(), self.config_dom_budget()).await?;
+         if self.history.is_empty() {
+         } else if self.history_index < self.history.len() - 1 {
+             self.history.truncate(self.history_index + 1);
+@@ -1454,7 +1454,7 @@ impl Session {
+     async fn navigate_about(&mut self) -> Result<()> {
+         const ABOUT_HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>about:blank</title></head><body></body></html>"#;
+         let about_url = Url::parse("about:blank").unwrap();
+-        let page = Page::from_html(about_url.clone(), ABOUT_HTML, 200, "text/html".into()).await?;
++        let page = Page::from_html_with_budget(about_url.clone(), ABOUT_HTML, 200, "text/html".into(), self.config_dom_budget()).await?;
+         if self.history.is_empty() {
+         } else if self.history_index < self.history.len() - 1 {
+             self.history.truncate(self.history_index + 1);
+@@ -1542,7 +1542,7 @@ impl Session {
+                 &ov,
+                 started_at_ms,
+             );
+-            self.active_page = Some(Page::from_html(url, &html, 200, ct_header).await?);
++            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
+             self.inject_dom_snapshot().await;
+             Ok(())
+         } else {
+@@ -1591,7 +1591,7 @@ impl Session {
+                 &ov,
+                 started_at_ms,
+             );
+-            self.active_page = Some(Page::from_html(url, &html, 200, ct_header).await?);
++            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
+             self.inject_dom_snapshot().await;
+             Ok(())
+         } else {
+@@ -1638,7 +1638,7 @@ impl Session {
+                 &ov,
+                 started_at_ms,
+             );
+-            self.active_page = Some(Page::from_html(url.clone(), &html, 200, ct_header).await?);
++            self.active_page = Some(Page::from_html_with_budget(url.clone(), &html, 200, ct_header, self.config_dom_budget()).await?);
+             self.inject_dom_snapshot().await;
+             Ok(())
+         } else {
+@@ -1738,7 +1738,7 @@ impl Session {
+         }
+ 
+         // Create a new page for this navigation (use final URL after redirects)
+-        let page = Page::from_html(final_url.clone(), &html, status, ct).await?;
++        let page = Page::from_html_with_budget(final_url.clone(), &html, status, ct, self.config_dom_budget()).await?;
+ 
+         // Update history
+         if self.history.is_empty() {
+@@ -1880,6 +1880,15 @@ impl Session {
+             }
+         }
+ 
++        // OX cycle-3: DOM construction budget breach -> structured
++        // resource-limit error (mutations were no-ops past the cap; the
++        // document must not be served as a partial success).
++        if self.js_runtime.dom_budget_exceeded() {
++            return Err(CoreError::JsRuntimeLimit(
++                "DOM construction budget exceeded".to_string(),
++            ));
++        }
++
+         // Screencast generation: journaling bindings leave a non-empty drain,
+         // but bindings that mutate the RenderDocument directly (render-element
+         // textContent/setAttribute/appendChild/style/click, etc.) only set the
+@@ -2374,7 +2383,24 @@ impl Session {
+     ///
+     /// For CDP DOM/OXI and `extract` readers — reflects JS mutations because it
+     /// is derived from the `RenderDocument` on the JS thread.
++    /// OX cycle-4: DOM budget derived from this session's config
++    /// (single source with the JS-thread budget threading).
++    fn config_dom_budget(&self) -> oxibrowser_render::DomBudget {
++        oxibrowser_render::DomBudget {
++            max_nodes: self.config.dom_max_nodes,
++            max_text_bytes: self.config.dom_max_text_bytes,
++            max_attr_bytes: self.config.dom_max_attr_bytes,
++            max_depth: self.config.dom_max_depth,
++        }
++    }
++
+     pub async fn dom_snapshot(&mut self) -> Result<Option<crate::js::dom_snapshot::DomSnapshot>> {
++        // OX cycle-3 gate: never materialize/serve a budget-breaching DOM.
++        if self.js_runtime.dom_budget_exceeded() {
++            return Err(CoreError::JsRuntimeLimit(
++                "DOM construction budget exceeded".to_string(),
++            ));
++        }
+         let url = self
+             .current_url()
+             .map(|u| u.as_str().to_string())
+diff --git a/apify/browser/vendor/oxibrowser-core/src/network.rs b/apify/browser/vendor/oxibrowser-core/src/network.rs
+index afad287..cbce916 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/network.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/network.rs
+@@ -13,6 +13,7 @@ pub mod robots;
+ pub mod ws;
+ 
+ pub use client::HttpClient;
++pub use client::RequestPolicy;
+ pub use cookie::CookieJar;
+ pub use intercept::{
+     InterceptAction, InterceptedBody, InterceptedResponse, PausedRequest, PausedRequestRegistry,
+diff --git a/apify/browser/vendor/oxibrowser-core/src/network/client.rs b/apify/browser/vendor/oxibrowser-core/src/network/client.rs
+index ec8d6b0..260670b 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/network/client.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/network/client.rs
+@@ -136,11 +136,22 @@ impl wreq::cookie::CookieStore for JarCookieStore {
+ }
+ 
+ /// HTTP client wrapper with cookie support and configurable defaults.
++/// OX cycle-4 local patch: centralized pre-dispatch request policy.
++/// Implemented by the embedding (EdgeReader bridge) and evaluated by
++/// HttpClient at every send site plus inside the redirect policy,
++/// BEFORE wreq/TLS dispatch. `evaluate` receives the effective method
++/// (uppercasing is the implementor's contract) and the target URL.
++/// Returning false denies the request with a NetworkError (fail closed).
++pub trait RequestPolicy: Send + Sync + std::fmt::Debug {
++    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool;
++}
++
+ pub struct HttpClient {
+     client: Client,
+     config: BrowserConfig,
+     cookie_jar: Arc<RwLock<CookieJar>>,
+     ip_filter: Arc<IpFilter>,
++    request_policy: Option<Arc<dyn RequestPolicy>>,
+ }
+ 
+ /// Outcome of [`HttpClient::fetch_with_challenge_retry`].
+@@ -217,6 +228,8 @@ impl HttpClient {
+             Arc::new(IpFilter::new())
+         };
+         let redirect_filter = ip_filter.clone();
++        let request_policy: Option<Arc<dyn RequestPolicy>> = config.request_policy.clone();
++        let redirect_policy_hook = request_policy.clone();
+ 
+         let mut builder = Client::builder()
+             .emulation(Emulation::Chrome149)
+@@ -237,7 +250,6 @@ impl HttpClient {
+             // redirect hops, which never pass through this wrapper) and
+             // feeds every response's Set-Cookie back into it. The redirect
+             // policy stays SSRF-only.
+-            .cookie_provider(JarCookieStore(Arc::clone(&cookie_jar)))
+             .redirect(wreq::redirect::Policy::custom(move |attempt| {
+                 let url = match Url::parse(&attempt.uri.to_string()) {
+                     Ok(u) => u,
+@@ -247,8 +259,30 @@ impl HttpClient {
+                     tracing::warn!("SSRF blocked: redirect to {} rejected (blocked IP)", url);
+                     return attempt.stop();
+                 }
++                // OX cycle-4: per-hop request-policy evaluation. Method
++                // invariant: with a policy installed the bridge admits
++                // only GET/HEAD initial requests, and wreq preserves
++                // GET/HEAD across 301/302/303 (307/308 preserve as-is),
++                // so evaluating the hop as GET is sound under the hook.
++                if let Some(policy) = &redirect_policy_hook
++                    && !policy.evaluate("GET", &url, &[])
++                {
++                    tracing::warn!("request policy blocked redirect to {}", url);
++                    // Error (not stop): a denied hop must fail the request,
++                    // never surface the 3xx response as a successful page.
++                    return attempt.error("request policy denied redirect");
++                }
+                 attempt.follow()
+             }));
++        // OX cycle-4: with a request policy installed, wreq's cookie
++        // provider is NOT attached — cookie injection would happen
++        // inside wreq, invisible to (and after) the policy hook.
++        // The jar still records Set-Cookie from wrapper responses.
++        let mut builder = if request_policy.is_some() {
++            builder
++        } else {
++            builder.cookie_provider(JarCookieStore(Arc::clone(&cookie_jar)))
++        };
+ 
+         if config.accept_invalid_certs {
+             builder = builder.tls_cert_verification(false);
+@@ -272,6 +306,7 @@ impl HttpClient {
+             config: config.clone(),
+             cookie_jar,
+             ip_filter,
++            request_policy,
+         })
+     }
+ 
+@@ -288,6 +323,24 @@ impl HttpClient {
+         Ok(())
+     }
+ 
++    /// OX cycle-4: centralized pre-dispatch policy evaluation.
++    /// No policy installed = upstream behavior (allow).
++    fn check_request_policy(
++        &self,
++        method: &str,
++        url: &Url,
++        headers: &[(String, String)],
++    ) -> Result<()> {
++        if let Some(policy) = &self.request_policy
++            && !policy.evaluate(method, url, headers)
++        {
++            return Err(CoreError::NetworkError(format!(
++                "request policy denied: {method} {url}"
++            )));
++        }
++        Ok(())
++    }
++
+     /// Store all Set-Cookie headers from a response.
+     fn store_response_cookies(&self, url: &Url, response: &Response) {
+         let mut set_cookie_count = 0usize;
+@@ -316,6 +369,11 @@ impl HttpClient {
+         ov: Option<&RequestOverrides>,
+     ) -> Result<Response> {
+         self.check_ssrf(url)?;
++        self.check_request_policy(
++            "GET",
++            url,
++            ov.map(|o| o.extra_headers.as_slice()).unwrap_or(&[]),
++        )?;
+ 
+         tracing::debug!(url = %url, "HTTP request started");
+ 
+@@ -364,6 +422,7 @@ impl HttpClient {
+         use wreq::header::{HeaderName, HeaderValue};
+ 
+         self.check_ssrf(url)?;
++        self.check_request_policy(method, url, headers)?;
+ 
+         tracing::debug!(url = %url, method = %method, "HTTP request started");
+ 
+@@ -706,6 +765,7 @@ impl HttpClient {
+                 let effective_post = post_data_mod.as_deref();
+ 
+                 self.check_ssrf(&effective_url)?;
++                self.check_request_policy(effective_method, &effective_url, &headers_mod)?;
+ 
+                 let mut req_builder = if effective_method == "POST" {
+                     let body = effective_post.unwrap_or_default();
+@@ -877,6 +937,7 @@ impl HttpClient {
+         ov: Option<&RequestOverrides>,
+     ) -> Result<Response> {
+         self.check_ssrf(url)?;
++        self.check_request_policy("POST", url, &[])?;
+ 
+         let mut request = self.client.post(url.as_str()).body(body);
+         request = apply_request_overrides(request, ov);
+@@ -906,6 +967,7 @@ impl HttpClient {
+         ov: Option<&RequestOverrides>,
+     ) -> Result<Response> {
+         self.check_ssrf(url)?;
++        self.check_request_policy("POST", url, &[])?;
+ 
+         let mut request = self.client.post(url.as_str()).json(json);
+         request = apply_request_overrides(request, ov);
+@@ -935,6 +997,7 @@ impl HttpClient {
+         ov: Option<&RequestOverrides>,
+     ) -> Result<Response> {
+         self.check_ssrf(url)?;
++        self.check_request_policy("POST", url, &[])?;
+ 
+         let mut request = self.client.post(url.as_str()).form(form);
+         request = apply_request_overrides(request, ov);
+diff --git a/apify/browser/vendor/oxibrowser-core/src/frame.rs b/apify/browser/vendor/oxibrowser-core/src/frame.rs
+index ce3819b..1d64480 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/frame.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/frame.rs
+@@ -54,9 +54,26 @@ pub struct Frame {
+ /// `!Send`) `RenderDocument` and converting. Kept as a sync helper so the
+ /// `!Send` value never crosses an await point.
+ fn snapshot_from_html(url: &Url, html: &str) -> Result<DomSnapshot> {
++    snapshot_from_html_with_budget(url, html, oxibrowser_render::DomBudget::UNLIMITED)
++}
++
++/// OX cycle-4: budgeted variant — the Frame snapshot build goes through
++/// the same construction budget as the live RenderDocument (pre-parse
++/// estimate + post-parse counters), so navigation cannot allocate an
++/// unbounded second document alongside the JS-thread one.
++fn snapshot_from_html_with_budget(
++    url: &Url,
++    html: &str,
++    budget: oxibrowser_render::DomBudget,
++) -> Result<DomSnapshot> {
+     let viewport = oxibrowser_render::Viewport::default();
+-    let rd = oxibrowser_render::RenderDocument::from_html(html, Some(url.as_str()), viewport)
+-        .map_err(|e| CoreError::PageError(e.to_string()))?;
++    let rd = oxibrowser_render::RenderDocument::from_html_with_budget(
++        html,
++        Some(url.as_str()),
++        viewport,
++        budget,
++    )
++    .map_err(|e| CoreError::PageError(e.to_string()))?;
+     let title = rd
+         .query_selector("title")
+         .map(|id| rd.node_text(id))
+@@ -67,8 +84,18 @@ impl Frame {
+     /// Parse HTML into a Frame with its DOM snapshot.
+     #[tracing::instrument(skip(html), err)]
+     pub async fn from_html(url: Url, html: &str) -> Result<Self> {
++        Self::from_html_with_budget(url, html, oxibrowser_render::DomBudget::UNLIMITED).await
++    }
++
++    /// Budgeted variant (see `snapshot_from_html_with_budget`).
++    #[tracing::instrument(skip(html, budget), err)]
++    pub async fn from_html_with_budget(
++        url: Url,
++        html: &str,
++        budget: oxibrowser_render::DomBudget,
++    ) -> Result<Self> {
+         let id = FrameId::next();
+-        let snapshot = snapshot_from_html(&url, html)?;
++        let snapshot = snapshot_from_html_with_budget(&url, html, budget)?;
+         tracing::debug!(id = %id, url = %url, "frame created");
+         Ok(Self {
+             id,
+diff --git a/apify/browser/vendor/oxibrowser-core/src/page.rs b/apify/browser/vendor/oxibrowser-core/src/page.rs
+index 4d3c97b..a64ab26 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/page.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/page.rs
+@@ -67,9 +67,21 @@ impl Page {
+         html: &str,
+         status: u16,
+         content_type: String,
++    ) -> Result<Self> {
++        Self::from_html_with_budget(url, html, status, content_type, oxibrowser_render::DomBudget::UNLIMITED).await
++    }
++
++    /// Budgeted variant (see `Frame::from_html_with_budget`).
++    #[tracing::instrument(skip(html, budget), err)]
++    pub async fn from_html_with_budget(
++        url: Url,
++        html: &str,
++        status: u16,
++        content_type: String,
++        budget: oxibrowser_render::DomBudget,
+     ) -> Result<Self> {
+         let id = PageId::next();
+-        let root_frame = Frame::from_html(url.clone(), html).await?;
++        let root_frame = Frame::from_html_with_budget(url.clone(), html, budget).await?;
+ 
+         // Extract title from the frame's DOM
+         let title = root_frame.extract_title();

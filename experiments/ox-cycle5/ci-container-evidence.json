@@ -1,0 +1,50 @@
+[
+ {
+  "label": "ci-256m",
+  "cgroup": {
+   "version": "v2",
+   "peakBytes": "70901760",
+   "currentBytes": "21135360",
+   "events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0",
+   "max": "268435456"
+  },
+  "attempts": 100,
+  "outcomes": {
+   "ok": 70,
+   "RESOURCE_LIMIT_EXCEEDED": 10,
+   "NAVIGATION_FAILED": 10,
+   "TIMEOUT": 10
+  },
+  "bridgePeakMiBMax": 73.05078125,
+  "latencyOkMs": {
+   "n": 70,
+   "p50": 53,
+   "p95": 86,
+   "p99": 87
+  }
+ },
+ {
+  "label": "ci-512m",
+  "cgroup": {
+   "version": "v2",
+   "peakBytes": "71012352",
+   "currentBytes": "21168128",
+   "events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0",
+   "max": "536870912"
+  },
+  "attempts": 100,
+  "outcomes": {
+   "ok": 70,
+   "RESOURCE_LIMIT_EXCEEDED": 10,
+   "NAVIGATION_FAILED": 10,
+   "TIMEOUT": 10
+  },
+  "bridgePeakMiBMax": 72.95703125,
+  "latencyOkMs": {
+   "n": 70,
+   "p50": 56,
+   "p95": 87,
+   "p99": 90
+  }
+ }
+]

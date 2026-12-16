@@ -1,0 +1,212 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/browser-instrumented/target/release/edgereader-browser",
+ "nPerScenario": 25,
+ "method": "marks are ms since bridge run() entry (excl. process spawn+runtime init pre-run); segment = delta between successive marks; spawn_pre_run_ms = e2e - lastMark - postSerializedTail approx via first mark",
+ "scenarios": {
+  "hydrated": {
+   "outcomes": {
+    "ok": 25
+   },
+   "e2eP50Ms": 45,
+   "e2eP95Ms": 67,
+   "peakMiBMax": 38,
+   "lastMarkP50Ms": 40,
+   "segments": {
+    "run_entry_to_proxy_started": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "proxy_to_browser_new": {
+     "n": 25,
+     "p50Ms": 2,
+     "p95Ms": 4
+    },
+    "browser_to_session": {
+     "n": 25,
+     "p50Ms": 15,
+     "p95Ms": 22
+    },
+    "session_to_navigated": {
+     "n": 25,
+     "p50Ms": 23,
+     "p95Ms": 32
+    },
+    "navigate_to_snapshot": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "snapshot_to_serialized": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    }
+   }
+  },
+  "large-text": {
+   "outcomes": {
+    "ok": 25
+   },
+   "e2eP50Ms": 49,
+   "e2eP95Ms": 52,
+   "peakMiBMax": 40,
+   "lastMarkP50Ms": 42,
+   "segments": {
+    "run_entry_to_proxy_started": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "proxy_to_browser_new": {
+     "n": 25,
+     "p50Ms": 2,
+     "p95Ms": 4
+    },
+    "browser_to_session": {
+     "n": 25,
+     "p50Ms": 15,
+     "p95Ms": 17
+    },
+    "session_to_navigated": {
+     "n": 25,
+     "p50Ms": 24,
+     "p95Ms": 26
+    },
+    "navigate_to_snapshot": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 1
+    },
+    "snapshot_to_serialized": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    }
+   }
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 25
+   },
+   "e2eP50Ms": 2226,
+   "e2eP95Ms": 2359,
+   "peakMiBMax": 197,
+   "lastMarkP50Ms": 2199,
+   "segments": {
+    "run_entry_to_proxy_started": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "proxy_to_browser_new": {
+     "n": 25,
+     "p50Ms": 2,
+     "p95Ms": 3
+    },
+    "browser_to_session": {
+     "n": 25,
+     "p50Ms": 15,
+     "p95Ms": 17
+    },
+    "session_to_navigated": {
+     "n": 25,
+     "p50Ms": 1994,
+     "p95Ms": 2097
+    },
+    "navigate_to_snapshot": {
+     "n": 25,
+     "p50Ms": 198,
+     "p95Ms": 222
+    },
+    "snapshot_to_serialized": {
+     "n": 0,
+     "p50Ms": null,
+     "p95Ms": null
+    }
+   }
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 25
+   },
+   "e2eP50Ms": 77,
+   "e2eP95Ms": 82,
+   "peakMiBMax": 38,
+   "lastMarkP50Ms": 69,
+   "segments": {
+    "run_entry_to_proxy_started": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "proxy_to_browser_new": {
+     "n": 25,
+     "p50Ms": 2,
+     "p95Ms": 3
+    },
+    "browser_to_session": {
+     "n": 25,
+     "p50Ms": 15,
+     "p95Ms": 16
+    },
+    "session_to_navigated": {
+     "n": 25,
+     "p50Ms": 51,
+     "p95Ms": 56
+    },
+    "navigate_to_snapshot": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "snapshot_to_serialized": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    }
+   }
+  },
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 25
+   },
+   "e2eP50Ms": 25,
+   "e2eP95Ms": 30,
+   "peakMiBMax": 26,
+   "lastMarkP50Ms": 18,
+   "segments": {
+    "run_entry_to_proxy_started": {
+     "n": 25,
+     "p50Ms": 0,
+     "p95Ms": 0
+    },
+    "proxy_to_browser_new": {
+     "n": 25,
+     "p50Ms": 2,
+     "p95Ms": 3
+    },
+    "browser_to_session": {
+     "n": 25,
+     "p50Ms": 15,
+     "p95Ms": 20
+    },
+    "session_to_navigated": {
+     "n": 0,
+     "p50Ms": null,
+     "p95Ms": null
+    },
+    "navigate_to_snapshot": {
+     "n": 0,
+     "p50Ms": null,
+     "p95Ms": null
+    },
+    "snapshot_to_serialized": {
+     "n": 0,
+     "p50Ms": null,
+     "p95Ms": null
+    }
+   }
+  }
+ }
+}

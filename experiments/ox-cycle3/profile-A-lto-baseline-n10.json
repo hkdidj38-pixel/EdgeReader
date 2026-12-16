@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/A-lto-baseline",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 25,
+   "p95Ms": 35,
+   "maxMs": 35,
+   "peakMiBMax": 22,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 53,
+   "p95Ms": 66,
+   "maxMs": 66,
+   "peakMiBMax": 32,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 2442,
+   "p95Ms": 2508,
+   "maxMs": 2508,
+   "peakMiBMax": 191,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 78,
+   "p95Ms": 84,
+   "maxMs": 84,
+   "peakMiBMax": 32,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10010,
+   "p95Ms": 10010,
+   "maxMs": 10010,
+   "peakMiBMax": 22,
+   "sampleStderr": ""
+  }
+ }
+}

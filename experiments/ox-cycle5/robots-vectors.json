@@ -1,0 +1,206 @@
+{
+ "cases": [
+  {
+   "allow": [],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/private",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/private/x",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/public",
+   "allowed": true
+  },
+  {
+   "allow": [
+    "/private/public"
+   ],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/private/public",
+   "allowed": true
+  },
+  {
+   "allow": [
+    "/private/public"
+   ],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/private/other",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/*.pdf$"
+   ],
+   "path": "/a/b.pdf",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/*.pdf$"
+   ],
+   "path": "/a/b.pdfx",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/tmp/*"
+   ],
+   "path": "/tmp/",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/tmp/*"
+   ],
+   "path": "/tmp/a/b?x=1",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/a*b*c"
+   ],
+   "path": "/aXXbYYc",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/a*b*c"
+   ],
+   "path": "/aXXbYY",
+   "allowed": true
+  },
+  {
+   "allow": [
+    "/"
+   ],
+   "disallow": [
+    "/"
+   ],
+   "path": "/anything",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    ""
+   ],
+   "path": "/anything",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/%70rivate"
+   ],
+   "path": "/private",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/private"
+   ],
+   "path": "/%70rivate",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/search?*q="
+   ],
+   "path": "/search?a=1&q=x",
+   "allowed": false
+  },
+  {
+   "allow": [
+    "/search?*q=keep"
+   ],
+   "disallow": [
+    "/search"
+   ],
+   "path": "/search?q=keep",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/café"
+   ],
+   "path": "/caf%C3%A9",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/x$"
+   ],
+   "path": "/x",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/x$"
+   ],
+   "path": "/xyz",
+   "allowed": true
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "*"
+   ],
+   "path": "/anything",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/"
+   ],
+   "path": "/",
+   "allowed": false
+  },
+  {
+   "allow": [],
+   "disallow": [
+    "/a"
+   ],
+   "path": "/A",
+   "allowed": true
+  },
+  {
+   "allow": [
+    "/A"
+   ],
+   "disallow": [
+    "/a"
+   ],
+   "path": "/A",
+   "allowed": true
+  }
+ ]
+}
