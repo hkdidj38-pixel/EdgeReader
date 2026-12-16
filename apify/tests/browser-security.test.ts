@@ -341,29 +341,39 @@ describe.skipIf(!BRIDGE_PRESENT || !cgroup2Ready())(
       cgroupRoot = ensureTestCgroup("security");
     });
 
-    it("tiny memory.max OOM-kills the real bridge; the service keeps serving", async () => {
+    it("memory.max OOM-kills the real bridge; the service keeps serving", async () => {
+      const MiB = 1024 * 1024;
       const contained: BrowserGateConfig = {
         binaryPath: BRIDGE,
         allowedHosts: ["127.0.0.1"],
-        // 8 MiB sits below the bridge's observed working set for this
-        // fixture (24 MiB succeeded in CI), so the kernel OOM-kill is
-        // guaranteed — whether it lands at attach time or during render.
-        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 8 * 1024 * 1024 },
+        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 256 * MiB },
       };
-      const out = await attemptBrowserRender(local("/hydrated"), contained, LIMITS);
-      expect(out.ok).toBe(false);
+      // The Rust engine's working set for this fixture is small (24 MiB
+      // and even 8 MiB succeeded in CI), so probe downward until the limit
+      // is guaranteed below it: whichever path the OOM lands on — charged
+      // at attach or during render — it must surface as the structured
+      // RESOURCE_LIMIT_EXCEEDED, never as a pass and never as
+      // ISOLATION_UNAVAILABLE (the cgroup itself is fine).
+      let limitMib = 16;
+      let out = await attemptBrowserRender(
+        local("/hydrated"),
+        { ...contained, isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: limitMib * MiB } },
+        LIMITS,
+      );
+      while (out.ok && limitMib > 1) {
+        limitMib = Math.floor(limitMib / 2);
+        out = await attemptBrowserRender(
+          local("/hydrated"),
+          { ...contained, isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: limitMib * MiB } },
+          LIMITS,
+        );
+      }
+      expect(out.ok, `bridge never OOMed even at ${limitMib} MiB`).toBe(false);
       if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
       // The Node service survived the browser OOM and keeps serving attempts
       // under a normal containment limit.
-      const after = await attemptBrowserRender(
-        local("/hydrated"),
-        {
-          ...contained,
-          isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 256 * 1024 * 1024 },
-        },
-        LIMITS,
-      );
+      const after = await attemptBrowserRender(local("/hydrated"), contained, LIMITS);
       expect(after.ok).toBe(true);
-    }, 60_000);
+    }, 120_000);
   },
 );
