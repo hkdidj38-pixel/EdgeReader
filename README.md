@@ -364,3 +364,4 @@ See `apify/browser/UPSTREAM-LICENSE` for that text.
 Other third-party dependencies retain their own licenses.
 Versions distributed under the previous MIT license keep the rights
 granted by that license for those versions.
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/hkdidj38-pixel/EdgeReader)
