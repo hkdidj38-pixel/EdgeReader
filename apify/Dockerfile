@@ -4,8 +4,9 @@
 # production dependencies only at runtime, non-root user.
 # The DEFAULT (last) stage is `runtime-static`: a plain build — and the
 # Apify platform build, which takes the last stage — ships the static-only
-# image with no browser binary or libraries. The browser-capable `runtime`
-# stage below the builders is opt-in only (`--target runtime`) and must stay
+# image with no browser binary or libraries. The browser-capable
+# `runtime-hybrid` stage (Node 24 + Rust OxiBrowser bridge, hybrid
+# entrypoint) is opt-in only (`--target runtime-hybrid`) and must stay
 # ABOVE the default stage. (F8: previously `runtime` was last, so the
 # default release artifact silently included the browser.)
 
@@ -33,13 +34,15 @@ RUN npm --prefix apify ci
 COPY src ./src
 COPY apify/src ./apify/src
 COPY apify/tsconfig.json ./apify/tsconfig.json
-RUN npm --prefix apify run build
+RUN npm --prefix apify run build && npm --prefix apify run build:hybrid
 
-# Browser-capable runtime (opt-in only): Debian trixie-slim (glibc) matching
-# the rust:1.96-slim builder: an Alpine/musl runtime cannot execute the
-# glibc-linked bridge (S5 CI finding), and bookworm's older glibc/libpng
-# names mismatch the builder. Build explicitly: --target runtime.
-FROM node:24-trixie-slim AS runtime
+# Hybrid runtime (opt-in only): Node 24 + Rust OxiBrowser bridge, running
+# the hybrid entrypoint (static-first with contained browser fallback).
+# Debian trixie-slim (glibc) matches the rust:1.96-slim builder: an
+# Alpine/musl runtime cannot execute the glibc-linked bridge (S5 CI
+# finding), and bookworm's older glibc/libpng names mismatch the builder.
+# Build explicitly: --target runtime-hybrid.
+FROM node:24-trixie-slim AS runtime-hybrid
 LABEL org.opencontainers.image.licenses="Elastic-2.0"
 # Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
 # (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
@@ -52,7 +55,7 @@ RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force
 COPY --from=builder /repo/apify/dist ./dist
 COPY --from=rust-builder /build/browser/target/release/edgereader-browser /usr/local/bin/edgereader-browser
 COPY apify/browser/UPSTREAM-LICENSE ./licenses/oxibrowser-LICENSE
-COPY apify/.actor ./.actor
+COPY apify/.actor-hybrid ./.actor
 RUN mkdir -p /app/storage && chown -R node:node /app
 USER node
 # Allocator settings measured in S4.1 (scripts/memory-benchmark.mjs): small
@@ -65,7 +68,7 @@ ENV NODE_ENV=production \
     MALLOC_ARENA_MAX=2 \
     EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
     APIFY_LOCAL_STORAGE_DIR=/app/storage
-CMD ["node", "dist/main.js"]
+CMD ["node", "dist/main-hybrid.js"]
 
 # Static-only runtime (DEFAULT, last stage): identical Actor bundle WITHOUT
 # the browser binary or its system libraries. The gate defaults off and the
@@ -76,7 +79,10 @@ LABEL org.opencontainers.image.licenses="Elastic-2.0"
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY --from=builder /repo/apify/dist ./dist
+# Only the static bundle crosses into this stage: the hybrid entrypoint
+# (dist/main-hybrid.js) and its gate env knobs must not exist in the
+# static release artifact at all.
+COPY --from=builder /repo/apify/dist/main.js ./dist/main.js
 COPY apify/.actor ./.actor
 RUN mkdir -p /app/storage && chown -R node:node /app
 USER node

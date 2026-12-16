@@ -85,6 +85,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build browser bridge (locked)
         run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
+      - name: Rust bridge tests (locked, actual binary tests)
+        run: cargo test --release --locked --manifest-path apify/browser/Cargo.toml
       - name: Actor tests (real bridge binary)
         run: npm --prefix apify test
         env:
@@ -101,8 +103,8 @@ jobs:
       # Explicit non-default target: exercises the retained experimental
       # bridge inside an image. The platform/default build is the last
       # stage (`runtime-static`, no browser binary) verified below.
-      - name: Build Actor image (browser runtime, explicit target)
-        run: docker build --target runtime -f apify/Dockerfile -t edgereader-static:test .
+      - name: Build Actor image (hybrid runtime, explicit target)
+        run: docker build --target runtime-hybrid -f apify/Dockerfile -t edgereader-hybrid:test .
       - name: Default build is the static-only image (F8)
         run: |
           set -euo pipefail
@@ -110,7 +112,7 @@ jobs:
           docker run --rm --entrypoint node edgereader-default:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in DEFAULT image'); process.exit(1); } console.log('default image is static-only');"
       - name: Image runs as non-root
         run: |
-          who="$(docker run --rm --entrypoint id edgereader-static:test -u)"
+          who="$(docker run --rm --entrypoint id edgereader-hybrid:test -u)"
           echo "container uid: $who"
           test "$who" != "0"
       - name: Run container under 256 MiB against a local fixture input
@@ -120,9 +122,14 @@ jobs:
           chmod 777 ci-out
           printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
           docker run --rm --memory=256m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
+            -e EDGEREADER_BROWSER_ISOLATION=rss-only \
+            -e EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES=1 \
             -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
             -v "$PWD/ci-out:/app/storage" \
-            edgereader-static:test
+            edgereader-hybrid:test
           test -f ci-out/datasets/default/000000001.json
           grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
           grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
@@ -130,10 +137,10 @@ jobs:
       - name: Bridge binary present and allowlist-denying inside image
         run: |
           set -euo pipefail
-          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-static:test)"
+          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test)"
           echo "$out"
           grep -q 'POLICY_DENIED' <<<"$out"
-      - name: Static Actor rejects hybrid input
+      - name: Static profile rejects hybrid input (default image)
         run: |
           set -euo pipefail
           mkdir -p ci-out2
@@ -144,7 +151,7 @@ jobs:
             -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
             -v "$PWD/ci-INPUT2.json:/app/INPUT.json:ro" \
             -v "$PWD/ci-out2:/app/storage" \
-            edgereader-static:test > ci-hybrid.log 2>&1; then
+            edgereader-default:test > ci-hybrid.log 2>&1; then
             echo "Hybrid input unexpectedly succeeded"; exit 1
           fi
           grep -q 'Unsupported execution mode' ci-hybrid.log
@@ -194,7 +201,7 @@ jobs:
             -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
             -e BENCH_LABEL=ci-256m \
             -v "$PWD/scripts:/bench:ro" \
-            edgereader-static:test /bench/browser-benchmark.mjs > bench-256.jsonl 2>bench-256.err || true
+            edgereader-hybrid:test /bench/browser-benchmark.mjs > bench-256.jsonl 2>bench-256.err || true
           tail -1 bench-256.jsonl
           grep -q '"attempts":100' bench-256.jsonl
           tail -1 bench-256.jsonl | grep -o '"peakBytes":"[0-9]*"'
@@ -207,7 +214,7 @@ jobs:
             -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
             -e BENCH_LABEL=ci-512m \
             -v "$PWD/scripts:/bench:ro" \
-            edgereader-static:test /bench/browser-benchmark.mjs > bench-512.jsonl 2>bench-512.err || true
+            edgereader-hybrid:test /bench/browser-benchmark.mjs > bench-512.jsonl 2>bench-512.err || true
           tail -1 bench-512.jsonl
           grep -q '"attempts":100' bench-512.jsonl
           tail -1 bench-512.jsonl | grep -o '"peakBytes":"[0-9]*"'

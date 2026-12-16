@@ -8,23 +8,27 @@
  * Fully offline: the fallback is an injected test function (no bridge).
  */
 import { describe, expect, it } from "vitest";
-import type { TransportFn } from "../../src/core/fetcher";
-import type { DocumentOutputs } from "../../src/core/document";
-import type { BrowserFallback, Env } from "../../src/config";
 import { createApp } from "../../src/app";
+import type { BrowserFallback, Env } from "../../src/config";
+import type { DocumentOutputs } from "../../src/core/document";
+import type { TransportFn } from "../../src/core/fetcher";
 import { env as harnessEnv } from "../helpers/node-harness";
 
 const AUTH = { authorization: "Bearer test-api-key" };
 const ORIGIN = "https://93.184.216.34";
 
-const LOW_PAGE =
-  "<html><body><p>tiny</p></body></html>";
+const LOW_PAGE = "<html><body><p>tiny</p></body></html>";
 const HIGH_PAGE =
   "<html><body><main><article>" +
-  "<p>High confidence paragraph with plenty of meaningful article text for scoring readiness now.</p>".repeat(8) +
+  "<p>High confidence paragraph with plenty of meaningful article text for scoring readiness now.</p>".repeat(
+    8,
+  ) +
   "</article></main></body></html>";
 
-function transport(pages: Map<string, { status: number; body?: string }>, robots = "User-agent: *\nAllow: /\n"): TransportFn {
+function transport(
+  pages: Map<string, { status: number; body?: string }>,
+  robots = "User-agent: *\nAllow: /\n",
+): TransportFn {
   return async (url) => {
     if (new URL(url).pathname.endsWith("/robots.txt")) {
       const res = new Response(robots, { headers: { "content-type": "text/plain" } });
@@ -216,7 +220,9 @@ describe("hybrid read fallback (REST)", () => {
 
 describe("capabilities + MCP description accuracy", () => {
   async function capabilities(env: Env): Promise<Record<string, unknown>> {
-    const res = await createApp(env).fetch(new Request("https://edge-reader.test/v1/capabilities", { headers: AUTH }));
+    const res = await createApp(env).fetch(
+      new Request("https://edge-reader.test/v1/capabilities", { headers: AUTH }),
+    );
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       capabilities: Record<string, unknown>;

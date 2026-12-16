@@ -8,8 +8,8 @@
  * without importing main.ts (whose direct-execution guard must stay
  * exclusive to the static bundle).
  *
- * This module must never import browser-adapter/browser-cgroup: the
- * static release check forbids browser references in the static entry
+ * This module must never import the browser adapter or cgroup modules:
+ * the static release check forbids browser references in the static entry
  * graph, and the hybrid-only wiring arrives via `extraEnv` injection.
  */
 

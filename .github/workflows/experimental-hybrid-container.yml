@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - name: Build experimental hybrid runtime target
         run: |
-          docker build --target runtime -f apify/Dockerfile \
+          docker build --target runtime-hybrid -f apify/Dockerfile \
             -t edgereader-hybrid:ci .
           docker images edgereader-hybrid:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}' | tee hybrid-image-size.txt
       - name: Default static image must exclude the bridge binary

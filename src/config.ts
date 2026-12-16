@@ -5,8 +5,8 @@
  */
 
 import type { BodyDecoder } from "./core/body-codec";
-import type { FetchLimits, TransportFn } from "./core/fetcher";
 import type { DocumentOutputs } from "./core/document";
+import type { FetchLimits, TransportFn } from "./core/fetcher";
 import type { SnapshotStore } from "./storage/store";
 
 export type PostFormsMode = "disabled" | "authorized_only";
