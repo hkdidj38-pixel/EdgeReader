@@ -18,6 +18,23 @@
 
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import {
+  createAttemptCgroup,
+  DEFAULT_BROWSER_MEMORY_MAX_MIB,
+  DEFAULT_CGROUP_ROOT,
+  type AttemptCgroup,
+} from "./browser-cgroup";
+
+/**
+ * Memory containment for each browser attempt. "cgroup" is the supported
+ * mode: a per-attempt cgroup v2 directory with memory.max as a hard
+ * boundary. "experimental-rss-only" is the explicit fixture/test fallback
+ * (RSS fast-kill only) and must never be selected silently — see
+ * browserGateFromEnv.
+ */
+export type BrowserIsolation =
+  | { mode: "cgroup"; root: string; maxMemoryBytes: number }
+  | { mode: "experimental-rss-only" };
 
 export interface BrowserGateConfig {
   binaryPath: string;
@@ -29,6 +46,12 @@ export interface BrowserGateConfig {
    * Fixture tier (default) bypasses classification for allowlisted hosts.
    */
   pinned?: boolean;
+  /**
+   * Required: every attempt declares its isolation mode. Production
+   * gates resolve "cgroup"; fixture tests opt into
+   * "experimental-rss-only" explicitly. No field = no spawn.
+   */
+  isolation: BrowserIsolation;
 }
 
 export interface BrowserRenderLimits {
@@ -77,6 +100,7 @@ const FIXED_MESSAGES: Record<string, string> = {
   INVALID_URL: "Invalid URL.",
   PROTOCOL_ERROR: "Browser bridge protocol error.",
   BROWSER_DISABLED: "Browser gate is disabled.",
+  ISOLATION_UNAVAILABLE: "Browser memory isolation unavailable.",
   INTERNAL: "Browser bridge failed.",
 };
 
@@ -92,10 +116,30 @@ function fail(code: string): BrowserRenderOutcome {
   return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
 }
 
+/** Isolation mode from server env: null = fail closed (no gate, no spawn). */
+function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | null {
+  if (env.EDGEREADER_BROWSER_ISOLATION === "rss-only") {
+    // RSS-only is reserved for explicitly marked experimental fixture
+    // tests — never a silent fallback when cgroup prep fails.
+    return env.EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES === "1"
+      ? { mode: "experimental-rss-only" }
+      : null;
+  }
+  const mib = Number(env.EDGEREADER_BROWSER_MEMORY_MAX_MIB ?? DEFAULT_BROWSER_MEMORY_MAX_MIB);
+  if (!Number.isInteger(mib) || mib < 16 || mib > 16_384) return null;
+  return {
+    mode: "cgroup",
+    root: env.EDGEREADER_CGROUP_ROOT ?? DEFAULT_CGROUP_ROOT,
+    maxMemoryBytes: mib * 1024 * 1024,
+  };
+}
+
 /**
  * Build the server-side gate from environment. Disabled unless
  * EDGEREADER_BROWSER_ENABLED=1. An enabled gate with no allowlisted hosts
- * refuses every destination (fail closed) without spawning.
+ * refuses every destination (fail closed) without spawning. The isolation
+ * mode must also resolve (strict cgroup, or explicitly marked experimental
+ * RSS-only) — otherwise the gate stays closed.
  */
 export function browserGateFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -103,6 +147,8 @@ export function browserGateFromEnv(
   if (env.EDGEREADER_BROWSER_ENABLED !== "1") return null;
   const binaryPath = env.EDGEREADER_BROWSER_BINARY ?? "";
   if (binaryPath === "" || !existsSync(binaryPath)) return null;
+  const isolation = resolveIsolationFromEnv(env);
+  if (isolation === null) return null;
   const allowedHosts = (env.EDGEREADER_BROWSER_ALLOWED_HOSTS ?? "")
     .split(",")
     .map((h) => h.trim().toLowerCase())
@@ -110,6 +156,7 @@ export function browserGateFromEnv(
   return {
     binaryPath,
     allowedHosts,
+    isolation,
     ...(env.EDGEREADER_BROWSER_PINNED === "1" ? { pinned: true } : {}),
   };
 }
@@ -208,7 +255,17 @@ export async function attemptBrowserRender(
     const finalize = async (outcome: BrowserRenderOutcome): Promise<void> => {
       killTree();
       await waitForClose();
-      resolve(outcome);
+      let final = outcome;
+      if (attemptCg !== null) {
+        const cg = attemptCg;
+        attemptCg = null;
+        // The kernel OOM-kill arrives as a silent SIGKILL (no bridge JSON):
+        // attribute it to the structured resource-limit code, never INTERNAL.
+        const oom = !outcome.ok && cg.oomKilled();
+        await cg.destroy();
+        if (oom) final = fail("RESOURCE_LIMIT_EXCEEDED");
+      }
+      resolve(final);
     };
     const finish = (outcome: BrowserRenderOutcome): void => {
       if (settled) return;
@@ -219,6 +276,8 @@ export async function attemptBrowserRender(
     };
     let rssTimer: ReturnType<typeof setInterval> | undefined;
     let child: ReturnType<typeof spawn> | undefined;
+    /** Per-attempt cgroup (strict mode); destroyed inside finalize(). */
+    let attemptCg: AttemptCgroup | null = null;
     try {
       // detached: own process group (group kill on teardown); pipes stay
       // attached so the one-shot stdin/stdout protocol is unchanged.
@@ -326,11 +385,46 @@ export async function attemptBrowserRender(
       }
       finish(fail("INTERNAL"));
     });
+
+    // ---- Gate 1 containment ---------------------------------------------
+    // The request is written only AFTER the bridge is verified inside its
+    // attempt cgroup: no browser work ever runs outside memory.max. The
+    // process is stopped during the migration so nothing executes
+    // unsupervised between spawn and verification. In experimental
+    // RSS-only mode there is no cgroup and the request goes out directly.
+    if (gate.isolation.mode === "cgroup") {
+      const pid = spawned.pid;
+      const alive = spawned.exitCode === null && spawned.signalCode === null && pid !== undefined;
+      if (alive) {
+        try {
+          process.kill(pid, "SIGSTOP");
+        } catch {
+          /* exited in the meantime; close handler maps the outcome */
+        }
+        attemptCg = createAttemptCgroup(gate.isolation);
+        const contained = attemptCg !== null && pid !== undefined && attemptCg.contain(pid);
+        if (!contained) {
+          // Strict isolation unavailable → fail the attempt closed; never
+          // continue without containment (no silent RSS-only downgrade).
+          finish(fail("ISOLATION_UNAVAILABLE"));
+          return;
+        }
+      }
+    }
+
     try {
       spawned.stdin?.write(`${JSON.stringify(request)}\n`);
       spawned.stdin?.end();
     } catch {
       finish(fail("INTERNAL"));
+      return;
+    }
+    if (attemptCg !== null && spawned.pid !== undefined) {
+      try {
+        process.kill(spawned.pid, "SIGCONT");
+      } catch {
+        /* died while stopped; close handler maps the outcome */
+      }
     }
   });
 }

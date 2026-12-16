@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
 import { clearRobotsCache } from "../../src/security/robots";
+import type { BrowserGateConfig } from "../src/browser-adapter";
 import { processUrlHybrid, type HybridDeps } from "../src/hybrid-router";
 import { OUTPUT_FIELDS } from "../src/router";
 
@@ -87,7 +88,13 @@ function deps(
   };
 }
 
-const makeGate = () => ({ binaryPath: bridgeBin, allowedHosts: ["93.184.216.34"] });
+// Explicit experimental RSS-only isolation: fixture tests are hermetic and
+// never touch cgroupfs; production gates resolve strict cgroup isolation.
+const makeGate = (): BrowserGateConfig => ({
+  binaryPath: bridgeBin,
+  allowedHosts: ["93.184.216.34"],
+  isolation: { mode: "experimental-rss-only" },
+});
 
 describe("hybrid routing", () => {
   it("static mode never spawns the browser", async () => {
