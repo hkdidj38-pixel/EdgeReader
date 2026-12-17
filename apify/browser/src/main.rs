@@ -514,7 +514,7 @@ impl AttemptNetworkBudget {
     }
 
     fn begin_request(&self) -> bool {
-        if !self.check_deadline() {
+        if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
         let request = self
@@ -535,7 +535,7 @@ impl AttemptNetworkBudget {
     }
 
     fn begin_redirect(&self) -> bool {
-        if !self.check_deadline() {
+        if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
         let request = self
@@ -1544,11 +1544,27 @@ mod tests {
         assert!(budget.account_encoded(10));
         assert!(!budget.account_encoded(1));
         assert_eq!(budget.code(), Some("RESOURCE_LIMIT_EXCEEDED"));
+        assert!(
+            !budget.begin_request(),
+            "failed attempt must reject new dispatches"
+        );
+        assert!(
+            !budget.begin_redirect(),
+            "failed attempt must reject redirect dispatches"
+        );
 
         let mut decoded = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
         Arc::get_mut(&mut decoded).unwrap().max_decoded_bytes = 8;
         assert!(decoded.account_decoded(8));
         assert!(!decoded.account_decoded(1));
+        assert!(
+            !decoded.begin_request(),
+            "failed attempt must reject new dispatches"
+        );
+        assert!(
+            !decoded.begin_redirect(),
+            "failed attempt must reject redirect dispatches"
+        );
     }
 
     #[test]

@@ -182,15 +182,15 @@ beforeAll(async () => {
           "concurrent fixture",
         ));
       case "/budget-encoded":
-        return send(`<html><body>${Array.from(
-          { length: 10 },
-          () => `<script src="/encoded-budget.js"></script>`,
-        ).join("")}</body></html>`);
+        return send(pageWithScript(
+          `let i=0;const next=()=>{if(i>=10)return;fetch("/encoded-budget.js?i="+i).then(r=>r.arrayBuffer()).then(()=>{i++;next();}).catch(()=>{});};next();`,
+          "encoded budget fixture",
+        ));
       case "/budget-decoded":
-        return send(`<html><body>${Array.from(
-          { length: 10 },
-          () => `<script src="/gzip-budget.js"></script>`,
-        ).join("")}</body></html>`);
+        return send(pageWithScript(
+          `let i=0;const next=()=>{if(i>=10)return;fetch("/gzip-budget.js?i="+i).then(r=>r.arrayBuffer()).then(()=>{i++;next();}).catch(()=>{});};next();`,
+          "decoded budget fixture",
+        ));
       case "/budget-retry":
         return send(pageWithScript(
           `let attempts=0;const retry=()=>fetch("/retry-target").then(r=>r.text()).then(()=>{attempts++;if(attempts<140)retry();});retry();`,
