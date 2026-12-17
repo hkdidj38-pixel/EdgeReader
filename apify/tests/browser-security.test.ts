@@ -18,8 +18,9 @@ import { createServer as createTcpServer } from "node:net";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { attemptBrowserRender, type BrowserGateConfig } from "../src/browser-adapter";
+import { attemptBrowserRender, browserContainmentHealthy, type BrowserGateConfig } from "../src/browser-adapter";
 import { createNodeHttpTransport } from "../src/node-http-transport";
 import { cgroup2Ready, ensureTestCgroup } from "./helpers/cgroup";
 
@@ -27,6 +28,15 @@ const BRIDGE =
   process.env.EDGEREADER_BROWSER_BINARY ??
   new URL("../browser/target/release/edgereader-browser", import.meta.url).pathname;
 const BRIDGE_PRESENT = existsSync(BRIDGE);
+const REQUIRE_BROWSER_SECURITY = process.env.EDGEREADER_REQUIRE_BROWSER_SECURITY === "1";
+if (REQUIRE_BROWSER_SECURITY && !BRIDGE_PRESENT) {
+  throw new Error("required browser-security lane has no built Rust browser binary");
+}
+if (REQUIRE_BROWSER_SECURITY && !cgroup2Ready()) {
+  throw new Error("required browser-security lane lacks delegated cgroup v2");
+}
+const GZIP_WHITESPACE = gzipSync(Buffer.alloc(900_000, 0x20));
+const PLAIN_WHITESPACE = Buffer.alloc(900_000, 0x20);
 
 const LOW_STATIC = "<html><body><p>shell only</p></body></html>";
 
@@ -39,6 +49,7 @@ let tmp = "";
 let wsConnections = 0;
 let subresourceHits = 0;
 let postHits = 0;
+let cancelledResponses = 0;
 let subPort = 0;
 let wsPort = 0;
 let subServer: Server | null = null;
@@ -57,6 +68,52 @@ beforeAll(async () => {
       res.writeHead(200, { "content-type": type });
       res.end(body);
     };
+    if (/^\/counted-script\/\d+\.js$/.test(path)) {
+      return send(" ", "text/javascript");
+    }
+    if (path === "/encoded-budget.js") {
+      res.writeHead(200, { "content-type": "text/javascript", "content-length": PLAIN_WHITESPACE.length });
+      res.end(PLAIN_WHITESPACE);
+      return;
+    }
+    if (path === "/gzip-budget.js") {
+      res.writeHead(200, {
+        "content-type": "text/javascript",
+        "content-encoding": "gzip",
+        "content-length": GZIP_WHITESPACE.length,
+      });
+      res.end(GZIP_WHITESPACE);
+      return;
+    }
+    if (path.startsWith("/redirect-budget/")) {
+      const hop = Number(path.split("/").at(-1));
+      if (hop < 30) {
+        res.writeHead(302, { location: `/redirect-budget/${hop + 1}` });
+        res.end();
+      } else {
+        send("<html><body>redirect-limit-not-enforced</body></html>");
+      }
+      return;
+    }
+    if (path === "/slow") {
+      setTimeout(() => send("ok", "text/plain"), 1_000);
+      return;
+    }
+    if (path === "/cancel-target") {
+      res.on("close", () => {
+        if (!res.writableEnded) cancelledResponses++;
+      });
+      setTimeout(() => send("late response", "text/plain"), 5_000);
+      return;
+    }
+    if (path === "/retry-target") {
+      res.writeHead(503, { "content-type": "text/plain", "content-length": 2 });
+      res.end("no");
+      return;
+    }
+    if (path === "/frame-target") {
+      return send("<html><body>frame</body></html>");
+    }
     switch (path) {
       case "/hydrated":
         // Short script source (loop-built text) so the static shell itself
@@ -106,6 +163,56 @@ beforeAll(async () => {
         return send(
           `<html><body><main><p>shell</p><script src="http://127.0.0.1:${subPort}/evil.js"></script><script>const a=document.createElement("article");a.textContent="subresource-page-ok";document.querySelector("main").appendChild(a);</script></main></body></html>`,
         );
+      case "/oversized":
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body>" + "x".repeat(2 * 1024 * 1024) + "</body></html>");
+        return;
+      case "/budget-count":
+        return send(`<html><body>${Array.from(
+          { length: 140 },
+          (_, i) => `<script src="/counted-script/${i}.js"></script>`,
+        ).join("")}</body></html>`);
+      case "/budget-redirect":
+        res.writeHead(302, { location: "/redirect-budget/1" });
+        res.end();
+        return;
+      case "/budget-concurrent":
+        return send(pageWithScript(
+          `const pending=[];for(let i=0;i<24;i++)pending.push(fetch("/slow?i="+i).catch(()=>null));Promise.all(pending);`,
+          "concurrent fixture",
+        ));
+      case "/budget-encoded":
+        return send(pageWithScript(
+          `let i=0;const next=()=>{if(i>=11)return;const n=i++;fetch("/encoded-budget.js?i="+n).then(r=>r.arrayBuffer()).then(next).catch(next);};next();`,
+          "encoded budget fixture",
+        ));
+      case "/budget-decoded":
+        return send(pageWithScript(
+          `let i=0;const next=()=>{if(i>=11)return;const n=i++;fetch("/gzip-budget.js?i="+n).then(r=>r.arrayBuffer()).then(next).catch(next);};next();`,
+          "decoded budget fixture",
+        ));
+      case "/budget-retry":
+        return send(pageWithScript(
+          `let attempts=0;const retry=()=>fetch("/retry-target").then(r=>r.text()).then(()=>{attempts++;if(attempts<140)retry();});retry();`,
+          "retry fixture",
+        ));
+      case "/budget-frames":
+        return send(`<html><body>${Array.from(
+          { length: 140 },
+          () => `<iframe src="/frame-target"></iframe>`,
+        ).join("")}</body></html>`);
+      case "/cancel-page":
+        return send(pageWithScript(`fetch("/cancel-target").catch(()=>{});`, "cancel fixture"));
+      case "/unsupported-network-apis":
+        return send(`<html><body><main><script>
+          const values=[typeof Worker,typeof SharedWorker,typeof importScripts,
+            typeof navigator==="undefined"?"undefined":typeof navigator.serviceWorker];
+          const p=document.createElement("p");p.textContent=values.join("|");document.body.appendChild(p);
+        </script><script type="module" src="/module-network.js"></script>
+        <script>import("/dynamic-import.js");</script></main></body></html>`);
+      case "/module-network.js":
+      case "/dynamic-import.js":
+        return send("window.__unmediatedModuleExecuted=true;", "text/javascript");
       case "/redirect-away":
         res.writeHead(302, { location: "http://fixture.invalid/escaped" });
         res.end();
@@ -158,6 +265,9 @@ beforeAll(async () => {
     tlsPort = (tlsServer.address() as { port: number }).port;
   } catch {
     tlsServer = null;
+  }
+  if (REQUIRE_BROWSER_SECURITY && !tlsServer) {
+    throw new Error("required TLS verification fixture could not start");
   }
 });
 
@@ -245,6 +355,104 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: proxy enforcement (pinned tier)",
     expect(out.ok).toBe(true);
     if (out.ok) expect(out.html).toContain("ws-threw");
     expect(wsConnections).toBe(0);
+  }, 30_000);
+});
+
+describe.skipIf(!BRIDGE_PRESENT)("real bridge: attempt-scoped network budgets", () => {
+  it("fails the attempt when distinct script requests exceed the shared request ceiling", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-count"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const scripts = hits.filter((path) => path.startsWith("/counted-script/")).length;
+    expect(scripts).toBeGreaterThan(0);
+    expect(scripts).toBeLessThan(140);
+  }, 60_000);
+
+  it("fails the attempt when concurrent JS fetches exceed the shared in-flight cap", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-concurrent"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const reached = hits.filter((path) => path === "/slow").length;
+    expect(reached).toBeGreaterThan(0);
+    expect(reached).toBeLessThan(24);
+  }, 30_000);
+
+  it("fails rather than returning partial DOM after aggregate encoded wire-byte exhaustion", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-encoded"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const reached = hits.filter((path) => path === "/encoded-budget.js").length;
+    expect(reached).toBeGreaterThan(0);
+    expect(reached).toBeLessThan(11);
+  }, 60_000);
+
+  it("accounts decompressed response bytes across compressed subresources", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-decoded"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const reached = hits.filter((path) => path === "/gzip-budget.js").length;
+    expect(reached).toBeGreaterThan(0);
+    expect(reached).toBeLessThan(11);
+  }, 60_000);
+
+  it("counts redirect hops against the attempt-wide redirect and request ceilings", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-redirect"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    expect(hits).not.toContain("/redirect-budget/21");
+    expect(hits.filter((path) => path.startsWith("/redirect-budget/")).length).toBeLessThanOrEqual(20);
+  }, 30_000);
+
+  it("counts retries as new requests without resetting the attempt ledger", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-retry"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const attempts = hits.filter((path) => path === "/retry-target").length;
+    expect(attempts).toBeGreaterThan(0);
+    expect(attempts).toBeLessThan(140);
+  }, 60_000);
+
+  it("charges frame and script subresources to the same request budget", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/budget-frames"), gate(), LIMITS);
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    const frames = hits.filter((path) => path === "/frame-target").length;
+    expect(frames).toBeGreaterThan(0);
+    expect(frames).toBeLessThan(140);
+  }, 60_000);
+
+  it("rejects an oversized top-level response without successful partial HTML", async () => {
+    const out = await attemptBrowserRender(local("/oversized"), gate(), {
+      ...LIMITS,
+      maxResponseBytes: 64 * 1024,
+    });
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    expect(browserContainmentHealthy()).toBe(true);
+  }, 30_000);
+
+  it("cancels a slow network operation at the absolute attempt deadline", async () => {
+    cancelledResponses = 0;
+    hits = [];
+    const out = await attemptBrowserRender(local("/cancel-page"), gate(), {
+      ...LIMITS,
+      timeoutMs: 1_500,
+    });
+    expect(out).toMatchObject({ ok: false, code: "TIMEOUT" });
+    expect(hits).toContain("/cancel-target");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(cancelledResponses).toBeGreaterThan(0);
+    expect(browserContainmentHealthy()).toBe(true);
+  }, 30_000);
+
+  it("keeps Worker and module-loader network paths unavailable", async () => {
+    hits = [];
+    const out = await attemptBrowserRender(local("/unsupported-network-apis"), gate(), LIMITS);
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.html).toContain("undefined|undefined|undefined|undefined");
+    }
+    expect(hits).not.toContain("/module-network.js");
+    expect(hits).not.toContain("/dynamic-import.js");
   }, 30_000);
 });
 

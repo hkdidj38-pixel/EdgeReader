@@ -81,23 +81,50 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build golang-go libfontconfig1-dev libclang-dev clang
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Verify the reviewed OxiBrowser patch is the resolved dependency
+        run: |
+          set -o pipefail
+          node scripts/check-browser-vendor-patch.mjs 2>&1 | tee vendor-check.log
+      - name: Rust formatting checks
+        run: |
+          set +e
+          set -o pipefail
+          cargo fmt --check --manifest-path apify/browser/Cargo.toml 2>&1 | tee rustfmt-bridge.log
+          bridge_status=$?
+          rustfmt --check --edition 2024 --config skip_children=true \
+            apify/browser/vendor/oxibrowser-core/src/account/probe.rs \
+            apify/browser/vendor/oxibrowser-core/src/error.rs \
+            apify/browser/vendor/oxibrowser-core/src/js/dom_snapshot.rs \
+            apify/browser/vendor/oxibrowser-core/src/network/client.rs \
+            apify/browser/vendor/oxibrowser-core/src/session.rs \
+            2>&1 | tee rustfmt-vendor.log
+          vendor_status=$?
+          if [ "$bridge_status" -ne 0 ] || [ "$vendor_status" -ne 0 ]; then exit 1; fi
+      - name: Rust Clippy (locked, all bridge targets)
+        run: |
+          set -o pipefail
+          cargo clippy --locked --manifest-path apify/browser/Cargo.toml --all-targets -- -D warnings 2>&1 | tee rust-clippy.log
       - name: Build browser bridge (locked)
         run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
       - name: Rust bridge tests (locked, actual binary tests)
         run: |
           set -o pipefail
           cargo test --release --locked --manifest-path apify/browser/Cargo.toml 2>&1 | tee rust-test.log
-      - name: Actor tests (real bridge binary)
+      - name: Actor tests (real bridge binary; browser security skips forbidden)
         run: |
           set -o pipefail
+          test -x "$EDGEREADER_BROWSER_BINARY"
           test -f /sys/fs/cgroup/cgroup.controllers
           grep -qw memory /sys/fs/cgroup/cgroup.controllers
           sudo -n true
           npm --prefix apify test 2>&1 | tee apify-test.log
+          (cd apify && ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json) 2>&1 | tee browser-security-test.log
+          node scripts/assert-browser-security-results.mjs browser-security-results.json
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
+          EDGEREADER_REQUIRE_BROWSER_SECURITY: "1"
       - run: npm --prefix apify run build
       # Test logs as artifacts: raw job logs are not fetchable from every
       # sandbox (blob-storage redirect), but artifacts come via the API.
@@ -107,9 +134,15 @@ jobs:
         with:
           name: actor-lane-evidence
           path: |
+            vendor-check.log
+            rustfmt-bridge.log
+            rustfmt-vendor.log
+            rust-clippy.log
             rust-test.log
             apify-test.log
-          if-no-files-found: error
+            browser-security-test.log
+            browser-security-results.json
+          if-no-files-found: ignore
       # Annotations survive restricted sandboxes: job logs and artifact
       # downloads both redirect to blob hosts some sandboxes cannot reach,
       # but the check-runs annotations API is served from api.github.com.
@@ -120,11 +153,26 @@ jobs:
           # GitHub truncates annotation messages at 4096 chars: keep the
           # encoded payload well under that (the test summaries are the
           # LAST lines of each log).
+          if [ -f vendor-check.log ]; then
+            echo "::notice title=CI-EVIDENCE vendor patch check::$(encode <(tail -c 2500 vendor-check.log))"
+          fi
+          if [ -f rustfmt-bridge.log ]; then
+            echo "::error title=CI-EVIDENCE rustfmt bridge::$(encode <(tail -c 2500 rustfmt-bridge.log))"
+          fi
+          if [ -f rustfmt-vendor.log ]; then
+            echo "::error title=CI-EVIDENCE rustfmt vendored core::$(encode <(tail -c 2500 rustfmt-vendor.log))"
+          fi
+          if [ -f rust-clippy.log ]; then
+            echo "::error title=CI-EVIDENCE rust clippy::$(encode <(tail -c 2500 rust-clippy.log))"
+          fi
           if [ -f rust-test.log ]; then
             echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 2500 rust-test.log))"
           fi
           if [ -f apify-test.log ]; then
             echo "::error title=CI-EVIDENCE apify tests (real bridge)::$(encode <(tail -c 2500 apify-test.log))"
+          fi
+          if [ -f browser-security-results.json ]; then
+            echo "::notice title=CI-EVIDENCE required browser-security counts::$(encode browser-security-results.json)"
           fi
 
   actor-image:

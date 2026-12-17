@@ -23,6 +23,12 @@ pub enum CoreError {
     #[error("network error: {0}")]
     NetworkError(String),
 
+    /// A response or attempt-scoped resource budget was exceeded. The
+    /// partially consumed body is dropped/cancelled and must not be treated as
+    /// a successful, complete response.
+    #[error("resource limit exceeded: {0}")]
+    ResourceLimitExceeded(String),
+
     #[error("DNS resolution failed: {0}")]
     DnsError(String),
 
