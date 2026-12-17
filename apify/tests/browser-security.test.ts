@@ -183,12 +183,12 @@ beforeAll(async () => {
         ));
       case "/budget-encoded":
         return send(pageWithScript(
-          `let i=0;const next=()=>{if(i>=10)return;fetch("/encoded-budget.js?i="+i).then(r=>r.arrayBuffer()).then(()=>{i++;next();}).catch(()=>{});};next();`,
+          `let i=0;const next=()=>{if(i>=11)return;const n=i++;fetch("/encoded-budget.js?i="+n).then(r=>r.arrayBuffer()).then(next).catch(next);};next();`,
           "encoded budget fixture",
         ));
       case "/budget-decoded":
         return send(pageWithScript(
-          `let i=0;const next=()=>{if(i>=10)return;fetch("/gzip-budget.js?i="+i).then(r=>r.arrayBuffer()).then(()=>{i++;next();}).catch(()=>{});};next();`,
+          `let i=0;const next=()=>{if(i>=11)return;const n=i++;fetch("/gzip-budget.js?i="+n).then(r=>r.arrayBuffer()).then(next).catch(next);};next();`,
           "decoded budget fixture",
         ));
       case "/budget-retry":
@@ -383,7 +383,7 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: attempt-scoped network budgets", 
     expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
     const reached = hits.filter((path) => path === "/encoded-budget.js").length;
     expect(reached).toBeGreaterThan(0);
-    expect(reached).toBeLessThan(10);
+    expect(reached).toBeLessThan(11);
   }, 60_000);
 
   it("accounts decompressed response bytes across compressed subresources", async () => {
@@ -392,7 +392,7 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: attempt-scoped network budgets", 
     expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
     const reached = hits.filter((path) => path === "/gzip-budget.js").length;
     expect(reached).toBeGreaterThan(0);
-    expect(reached).toBeLessThan(10);
+    expect(reached).toBeLessThan(11);
   }, 60_000);
 
   it("counts redirect hops against the attempt-wide redirect and request ceilings", async () => {
