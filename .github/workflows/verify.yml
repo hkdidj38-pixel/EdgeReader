@@ -114,11 +114,14 @@ jobs:
         if: always()
         run: |
           encode() { local m; m="$(cat "$1")"; m="${m//%/%25}"; m="${m//$'\r'/\%0D}"; m="${m//$'\n'/\%0A}"; printf '%s' "$m"; }
+          # GitHub truncates annotation messages at 4096 chars: keep the
+          # encoded payload well under that (the test summaries are the
+          # LAST lines of each log).
           if [ -f rust-test.log ]; then
-            echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 15000 rust-test.log))"
+            echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 2500 rust-test.log))"
           fi
           if [ -f apify-test.log ]; then
-            echo "::error title=CI-EVIDENCE apify tests (real bridge)::$(encode <(tail -c 30000 apify-test.log))"
+            echo "::error title=CI-EVIDENCE apify tests (real bridge)::$(encode <(tail -c 2500 apify-test.log))"
           fi
 
   actor-image:
@@ -262,9 +265,22 @@ jobs:
         if: always()
         run: |
           encode() { local m; m="$(cat "$1")"; m="${m//%/%25}"; m="${m//$'\r'/\%0D}"; m="${m//$'\n'/\%0A}"; printf '%s' "$m"; }
+          # Full jsonl rows overflow the 4096-char annotation cap: emit the
+          # aggregate summary (outcomes, latency percentiles, peaks, events).
+          summary() {
+            python3 - "$1" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as fh:
+              lines = [l for l in fh if l.strip()]
+          obj = json.loads(lines[-1])
+          keys = ("label", "cgroup", "attempts", "outcomes", "bridgePeakMiBMax",
+                  "simultaneousPeakMiBMax", "nodeParentVmHwmMiB", "latencyAllMs", "latencyOkMs")
+          print(json.dumps({k: obj[k] for k in keys if k in obj}, separators=(",", ":")))
+          PY
+          }
           if [ -f bench-256.jsonl ]; then
-            echo "::error title=CI-EVIDENCE bench 256MiB::$(encode <(cat bench-256.jsonl))"
+            echo "::error title=CI-EVIDENCE bench 256MiB summary::$(encode <(summary bench-256.jsonl))"
           fi
           if [ -f bench-512.jsonl ]; then
-            echo "::error title=CI-EVIDENCE bench 512MiB::$(encode <(cat bench-512.jsonl))"
+            echo "::error title=CI-EVIDENCE bench 512MiB summary::$(encode <(summary bench-512.jsonl))"
           fi
