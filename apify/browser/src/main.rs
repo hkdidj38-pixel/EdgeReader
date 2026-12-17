@@ -1531,7 +1531,10 @@ mod tests {
         assert!(budget.begin_request());
         assert!(budget.begin_request());
         budget.request_finished();
-        assert!(budget.begin_request(), "released in-flight slot is reusable");
+        assert!(
+            budget.begin_request(),
+            "released in-flight slot is reusable"
+        );
         assert!(!budget.begin_request());
         budget.request_finished();
         budget.request_finished();
