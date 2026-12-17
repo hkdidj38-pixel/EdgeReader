@@ -169,8 +169,15 @@ fn validate_request(req: &Request) -> Result<Url, String> {
     }
     // Every tier requires an explicit host. Pinned mode additionally
     // validates every connection, including these hosts.
-    if !req.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&host)) {
-        return Err(error_json("POLICY_DENIED", "destination host not allowlisted"));
+    if !req
+        .allowed_hosts
+        .iter()
+        .any(|h| h.trim().eq_ignore_ascii_case(&host))
+    {
+        return Err(error_json(
+            "POLICY_DENIED",
+            "destination host not allowlisted",
+        ));
     }
     // Direct unpinned execution exists only for literal loopback fixtures.
     // Never allow a public host or a DNS name into the unpinned proxy.
@@ -178,14 +185,20 @@ fn validate_request(req: &Request) -> Result<Url, String> {
     if req.enforce_pinned != Some(true)
         && (!fixture_host(&host) || !req.allowed_hosts.iter().all(|h| fixture_host(h)))
     {
-        return Err(error_json("POLICY_DENIED", "unpinned execution requires loopback fixtures"));
+        return Err(error_json(
+            "POLICY_DENIED",
+            "unpinned execution requires loopback fixtures",
+        ));
     }
     if req.enforce_pinned == Some(true) && req.robots_snapshot.is_none() {
         return Err(error_json("POLICY_DENIED", "robots snapshot required"));
     }
     if let Some(snap) = &req.robots_snapshot {
         if serde_json::to_vec(snap).map_or(true, |bytes| bytes.len() > 24 * 1024) {
-            return Err(error_json("RESOURCE_LIMIT_EXCEEDED", "robots snapshot too large"));
+            return Err(error_json(
+                "RESOURCE_LIMIT_EXCEEDED",
+                "robots snapshot too large",
+            ));
         }
         if snap.v != 1 || snap.origins.len() > 8 {
             return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot"));
@@ -202,7 +215,10 @@ fn validate_request(req: &Request) -> Result<Url, String> {
                 _ => return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot")),
             }
             if o.allow.len() + o.disallow.len() > 512
-                || o.allow.iter().chain(o.disallow.iter()).any(|r| r.len() > 2048)
+                || o.allow
+                    .iter()
+                    .chain(o.disallow.iter())
+                    .any(|r| r.len() > 2048)
             {
                 return Err(error_json(
                     "RESOURCE_LIMIT_EXCEEDED",
@@ -465,12 +481,9 @@ impl AttemptNetworkBudget {
     }
 
     fn fail(&self, reason: u8) {
-        let _ = self.failure.compare_exchange(
-            FAILURE_NONE,
-            reason,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let _ =
+            self.failure
+                .compare_exchange(FAILURE_NONE, reason, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     fn check_deadline(&self) -> bool {
@@ -504,7 +517,10 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() {
             return false;
         }
-        let request = self.requests.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let request = self
+            .requests
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         if request > self.max_requests {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
@@ -522,8 +538,14 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() {
             return false;
         }
-        let request = self.requests.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        let redirect = self.redirects.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let request = self
+            .requests
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let redirect = self
+            .redirects
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         if request > self.max_requests || redirect > self.max_redirects {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
@@ -532,11 +554,11 @@ impl AttemptNetworkBudget {
     }
 
     fn request_finished(&self) {
-        let _ = self.concurrent.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |active| Some(active.saturating_sub(1)),
-        );
+        let _ = self
+            .concurrent
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                Some(active.saturating_sub(1))
+            });
     }
 
     fn account_encoded(&self, bytes: usize) -> bool {
@@ -602,7 +624,9 @@ impl BridgeRequestPolicy {
             return false;
         }
         if self.pinned {
-            if let Ok(ip) = host.parse::<IpAddr>() && is_blocked_ip(ip) {
+            if let Ok(ip) = host.parse::<IpAddr>()
+                && is_blocked_ip(ip)
+            {
                 return false;
             }
             if !matches!(url.port(), None | Some(80) | Some(443)) {
@@ -708,7 +732,10 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
         return None;
     }
     let lower = host.to_ascii_lowercase();
-    let allowed = policy.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&lower));
+    let allowed = policy
+        .allowed_hosts
+        .iter()
+        .any(|h| h.trim().eq_ignore_ascii_case(&lower));
     if !allowed || (policy.pinned && !policy.allowed_ports.contains(&port)) {
         return None;
     }
@@ -729,7 +756,11 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
     ips.first().map(|ip| SocketAddr::new(*ip, port))
 }
 
-async fn resolve_proxy_destination(host: &str, port: u16, policy: &ProxyPolicy) -> Option<SocketAddr> {
+async fn resolve_proxy_destination(
+    host: &str,
+    port: u16,
+    policy: &ProxyPolicy,
+) -> Option<SocketAddr> {
     if let Some(budget) = &policy.budget {
         let remaining = budget.remaining();
         if remaining.is_zero() {
@@ -878,7 +909,9 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
         .map(|b| b.remaining().min(Duration::from_secs(5)))
         .unwrap_or(Duration::from_secs(5));
     if header_timeout.is_zero()
-        || tokio::time::timeout(header_timeout, read_head).await.is_err()
+        || tokio::time::timeout(header_timeout, read_head)
+            .await
+            .is_err()
         || head.is_empty()
     {
         return;
@@ -1001,14 +1034,13 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
         .as_ref()
         .map(|b| b.remaining().min(Duration::from_secs(10)))
         .unwrap_or(Duration::from_secs(10));
-    let mut upstream =
-        match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                write_forbidden(&mut client).await;
-                return;
-            }
-        };
+    let mut upstream = match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            write_forbidden(&mut client).await;
+            return;
+        }
+    };
     let path = if url.path().is_empty() {
         "/"
     } else {
@@ -1103,7 +1135,10 @@ async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
         }
         // Dropping the JoinSet aborts every accepted connection handler.
     });
-    Some(ProxyServer { port, task: Some(task) })
+    Some(ProxyServer {
+        port,
+        task: Some(task),
+    })
 }
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -1377,17 +1412,23 @@ async fn run(req: Request) -> String {
                 .unwrap_or_else(|| parsed.as_str().to_string());
             let final_parsed = Url::parse(&final_url).map_err(|_| "NAVIGATION_FAILED")?;
             let final_host = host_of(&final_parsed);
-            if !req.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&final_host)) {
+            if !req
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case(&final_host))
+            {
                 return Err("POLICY_DENIED");
             }
             let snapshot = guard
                 .dom_snapshot()
                 .await
-                .map_err(|e| budget.code().unwrap_or_else(|| match map_core_error(&e) {
-                    "TIMEOUT" => "TIMEOUT",
-                    "RESOURCE_LIMIT_EXCEEDED" => "RESOURCE_LIMIT_EXCEEDED",
-                    _ => "SERIALIZE_FAILED",
-                }))?
+                .map_err(|e| {
+                    budget.code().unwrap_or_else(|| match map_core_error(&e) {
+                        "TIMEOUT" => "TIMEOUT",
+                        "RESOURCE_LIMIT_EXCEEDED" => "RESOURCE_LIMIT_EXCEEDED",
+                        _ => "SERIALIZE_FAILED",
+                    })
+                })?
                 .ok_or("SERIALIZE_FAILED")?;
             if let Some(code) = budget.code() {
                 return Err(code);
@@ -1528,8 +1569,10 @@ mod tests {
                 "version": 1, "url": url, "timeoutMs": 1000,
                 "maxResponseBytes": 1024, "maxSerializedBytes": 1024,
                 "maxDomNodes": 100, "maxDepth": 10, "allowedHosts": hosts
-            })).unwrap();
-            let response: serde_json::Value = serde_json::from_str(&validate_request(&req).unwrap_err()).unwrap();
+            }))
+            .unwrap();
+            let response: serde_json::Value =
+                serde_json::from_str(&validate_request(&req).unwrap_err()).unwrap();
             assert_eq!(response["error"]["code"], "POLICY_DENIED");
         }
     }
@@ -1792,8 +1835,16 @@ mod tests {
             connection_count: Arc::new(AtomicUsize::new(0)),
             budget: None,
         };
-        assert!(resolve_and_pin("93.184.216.34", 22, &policy).await.is_none());
-        assert!(resolve_and_pin("93.184.216.34", 8443, &policy).await.is_none());
+        assert!(
+            resolve_and_pin("93.184.216.34", 22, &policy)
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_and_pin("93.184.216.34", 8443, &policy)
+                .await
+                .is_none()
+        );
         assert_eq!(
             resolve_and_pin("93.184.216.34", 443, &policy).await,
             Some("93.184.216.34:443".parse().unwrap())
@@ -1809,7 +1860,11 @@ mod tests {
             connection_count: Arc::new(AtomicUsize::new(0)),
             budget: None,
         };
-        assert!(resolve_and_pin("127.0.0.1", 54321, &fixture).await.is_some());
+        assert!(
+            resolve_and_pin("127.0.0.1", 54321, &fixture)
+                .await
+                .is_some()
+        );
     }
 
     // F7: the proxy must refuse to dial non-allowlisted ports (production:
@@ -1859,7 +1914,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let text = String::from_utf8_lossy(&resp[..n]).into_owned();
-        assert!(text.contains("403"), "expected 403 for CONNECT port, got: {text}");
+        assert!(
+            text.contains("403"),
+            "expected 403 for CONNECT port, got: {text}"
+        );
 
         // Plain-http GET via the proxy to the same non-allowlisted port: denied.
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1879,7 +1937,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let text = String::from_utf8_lossy(&resp[..n]).into_owned();
-        assert!(text.contains("403"), "expected 403 for http port, got: {text}");
+        assert!(
+            text.contains("403"),
+            "expected 403 for http port, got: {text}"
+        );
 
         origin_task.abort();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1981,10 +2042,17 @@ mod tests {
         let out = run(req).await;
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["status"], "error", "out: {out}");
-        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED", "out: {out}");
+        assert_eq!(
+            parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED",
+            "out: {out}"
+        );
         // Construction stopped at the 2k cap: far below the unbounded
         // ~2.4s/197MiB bigdom profile (host-dependent; 5s is a sanity bound).
-        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -2007,7 +2075,10 @@ mod tests {
         let out = run(req).await;
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["status"], "ok", "out: {out}");
-        assert!(parsed["html"].as_str().unwrap().contains("Hydrated marker"), "out: {out}");
+        assert!(
+            parsed["html"].as_str().unwrap().contains("Hydrated marker"),
+            "out: {out}"
+        );
     }
 
     #[test]
@@ -2015,14 +2086,22 @@ mod tests {
         use oxibrowser_core::network::client::RequestPolicy as _;
         let pinned = BridgeRequestPolicy {
             pinned: true,
-            allowed_hosts: vec!["example.com".into(), "8.8.8.8".into(), "127.0.0.1".into(), "::1".into()],
-            robots: Some(serde_json::from_value(serde_json::json!({
-                "v": 1, "origins": [
-                    {"origin":"https://example.com","allow":[],"disallow":[]},
-                    {"origin":"http://example.com","allow":[],"disallow":[]},
-                    {"origin":"http://8.8.8.8","allow":[],"disallow":[]}
-                ]
-            })).unwrap()),
+            allowed_hosts: vec![
+                "example.com".into(),
+                "8.8.8.8".into(),
+                "127.0.0.1".into(),
+                "::1".into(),
+            ],
+            robots: Some(
+                serde_json::from_value(serde_json::json!({
+                    "v": 1, "origins": [
+                        {"origin":"https://example.com","allow":[],"disallow":[]},
+                        {"origin":"http://example.com","allow":[],"disallow":[]},
+                        {"origin":"http://8.8.8.8","allow":[],"disallow":[]}
+                    ]
+                }))
+                .unwrap(),
+            ),
         };
         let fixture = BridgeRequestPolicy {
             pinned: false,
@@ -2045,9 +2124,21 @@ mod tests {
         assert!(fixture.evaluate("GET", &u("http://127.0.0.1:54321/page"), &[]));
         assert!(!fixture.evaluate("GET", &u("http://example.com/"), &[]));
         assert!(!fixture.evaluate("POST", &u("http://127.0.0.1:54321/"), &[]));
-        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("Cookie".into(), "a=b".into())]));
-        assert!(!pinned.evaluate("GET", &u("https://example.com/"), &[("authorization".into(), "Bearer x".into())]));
-        assert!(pinned.evaluate("GET", &u("https://example.com/"), &[("X-Custom".into(), "v".into())]));
+        assert!(!pinned.evaluate(
+            "GET",
+            &u("https://example.com/"),
+            &[("Cookie".into(), "a=b".into())]
+        ));
+        assert!(!pinned.evaluate(
+            "GET",
+            &u("https://example.com/"),
+            &[("authorization".into(), "Bearer x".into())]
+        ));
+        assert!(pinned.evaluate(
+            "GET",
+            &u("https://example.com/"),
+            &[("X-Custom".into(), "v".into())]
+        ));
     }
 
     #[tokio::test]
@@ -2056,7 +2147,9 @@ mod tests {
         let origin_port = origin.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = origin.accept().await else { break };
+                let Ok((mut s, _)) = origin.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
                     let _ = s.read(&mut buf).await;
@@ -2091,7 +2184,11 @@ mod tests {
         }
         assert!(codes[0].contains("200"), "first: {}", codes[0]);
         assert!(codes[1].contains("200"), "second: {}", codes[1]);
-        assert!(codes[2].contains("403"), "third must be capped: {}", codes[2]);
+        assert!(
+            codes[2].contains("403"),
+            "third must be capped: {}",
+            codes[2]
+        );
         server_task.abort();
     }
 
@@ -2159,17 +2256,15 @@ mod tests {
         let hits_srv = hits.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = listener.accept().await else { break };
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
                 let hits_c = hits_srv.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let path = text
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .to_string();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
                     *hits_c.lock().unwrap().entry(path.clone()).or_default() += 1;
                     let body = if path.starts_with("/private") {
                         "SECRET-ROBOTS-DENIED".to_string()
@@ -2209,6 +2304,10 @@ mod tests {
         assert!(html.contains("Public hydrated text"), "html: {html}");
         assert!(!html.contains("SECRET-ROBOTS-DENIED"), "html: {html}");
         let hits_map = hits.lock().unwrap();
-        assert_eq!(hits_map.get("/private/secret").copied().unwrap_or(0), 0, "hits: {hits_map:?}");
+        assert_eq!(
+            hits_map.get("/private/secret").copied().unwrap_or(0),
+            0,
+            "hits: {hits_map:?}"
+        );
     }
 }

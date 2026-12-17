@@ -2533,7 +2533,11 @@ mod tests {
         let snapshot = DomSnapshot::from_frame(&frame);
         let scripts = snapshot.extract_scripts();
 
-        assert_eq!(scripts.len(), 4, "4 executable classic scripts, got: {scripts:?}");
+        assert_eq!(
+            scripts.len(),
+            4,
+            "4 executable classic scripts, got: {scripts:?}"
+        );
         assert_eq!(scripts[0].source.trim(), "window.__first = 1;");
         assert!(scripts[0].src_url.is_none());
         assert_eq!(scripts[0].kind, ScriptKind::Classic);

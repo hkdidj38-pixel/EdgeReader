@@ -695,24 +695,26 @@ fn handle_fetch_requests(
                                     .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                                     .map(|(_, v)| HttpClient::mime_without_params(v))
                                     .unwrap_or_default();
-                                let resp_body =
-                                    match http_client.read_body_limited(response, max_body_bytes).await {
-                                        Ok(buf) => buf,
-                                        Err(e) => {
-                                            fail_record(&network_log, Some(status));
-                                            let _ = response_tx.send(FetchResponseMsg {
-                                                id,
-                                                status,
-                                                status_text,
-                                                url: resp_url,
-                                                headers,
-                                                body: String::new(),
-                                                error: Some(format!("failed to read body: {}", e)),
-                                            });
-                                            in_flight.fetch_sub(1, Ordering::Relaxed);
-                                            return;
-                                        }
-                                    };
+                                let resp_body = match http_client
+                                    .read_body_limited(response, max_body_bytes)
+                                    .await
+                                {
+                                    Ok(buf) => buf,
+                                    Err(e) => {
+                                        fail_record(&network_log, Some(status));
+                                        let _ = response_tx.send(FetchResponseMsg {
+                                            id,
+                                            status,
+                                            status_text,
+                                            url: resp_url,
+                                            headers,
+                                            body: String::new(),
+                                            error: Some(format!("failed to read body: {}", e)),
+                                        });
+                                        in_flight.fetch_sub(1, Ordering::Relaxed);
+                                        return;
+                                    }
+                                };
                                 let body_len = resp_body.len() as u64;
                                 let body = String::from_utf8_lossy(&resp_body).into_owned();
 
@@ -1193,7 +1195,14 @@ impl Session {
             .await;
 
         // Create a new page for this navigation (use final URL after redirects)
-        let mut page = Page::from_html_with_budget(final_url.clone(), &html, status, ct_header, self.config_dom_budget()).await?;
+        let mut page = Page::from_html_with_budget(
+            final_url.clone(),
+            &html,
+            status,
+            ct_header,
+            self.config_dom_budget(),
+        )
+        .await?;
 
         // Phase 8: populate child <iframe> frames by fetching each
         // src (resolved against the page URL) and parsing it into a child Frame.
@@ -1425,7 +1434,14 @@ impl Session {
             .decode_utf8()
             .unwrap_or_else(|_| encoded_body.into());
 
-        let page = Page::from_html_with_budget(url.clone(), &body, 200, mime.clone(), self.config_dom_budget()).await?;
+        let page = Page::from_html_with_budget(
+            url.clone(),
+            &body,
+            200,
+            mime.clone(),
+            self.config_dom_budget(),
+        )
+        .await?;
         if self.history.is_empty() {
         } else if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
@@ -1443,7 +1459,14 @@ impl Session {
     async fn navigate_about(&mut self) -> Result<()> {
         const ABOUT_HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>about:blank</title></head><body></body></html>"#;
         let about_url = Url::parse("about:blank").unwrap();
-        let page = Page::from_html_with_budget(about_url.clone(), ABOUT_HTML, 200, "text/html".into(), self.config_dom_budget()).await?;
+        let page = Page::from_html_with_budget(
+            about_url.clone(),
+            ABOUT_HTML,
+            200,
+            "text/html".into(),
+            self.config_dom_budget(),
+        )
+        .await?;
         if self.history.is_empty() {
         } else if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
@@ -1528,7 +1551,10 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
+            self.active_page = Some(
+                Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget())
+                    .await?,
+            );
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1574,7 +1600,10 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget()).await?);
+            self.active_page = Some(
+                Page::from_html_with_budget(url, &html, 200, ct_header, self.config_dom_budget())
+                    .await?,
+            );
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1618,7 +1647,16 @@ impl Session {
                 &ov,
                 started_at_ms,
             );
-            self.active_page = Some(Page::from_html_with_budget(url.clone(), &html, 200, ct_header, self.config_dom_budget()).await?);
+            self.active_page = Some(
+                Page::from_html_with_budget(
+                    url.clone(),
+                    &html,
+                    200,
+                    ct_header,
+                    self.config_dom_budget(),
+                )
+                .await?,
+            );
             self.inject_dom_snapshot().await;
             Ok(())
         } else {
@@ -1718,7 +1756,14 @@ impl Session {
         }
 
         // Create a new page for this navigation (use final URL after redirects)
-        let page = Page::from_html_with_budget(final_url.clone(), &html, status, ct, self.config_dom_budget()).await?;
+        let page = Page::from_html_with_budget(
+            final_url.clone(),
+            &html,
+            status,
+            ct,
+            self.config_dom_budget(),
+        )
+        .await?;
 
         // Update history
         if self.history.is_empty() {

@@ -382,9 +382,7 @@ impl HttpClient {
             return Err(if policy.resource_limit_exceeded() {
                 CoreError::ResourceLimitExceeded("request policy budget".into())
             } else {
-                CoreError::NetworkError(format!(
-                    "request policy denied: {method} {url}"
-                ))
+                CoreError::NetworkError(format!("request policy denied: {method} {url}"))
             });
         }
         Ok(())
