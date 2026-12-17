@@ -154,4 +154,5 @@ each section below mapping to its commit group.
 - [x] 7.6 Verify the draft PR is dependency-ordered and has no auto-merge; record
       PR number and URL.
       Verification commits `2370843`, `ed6969b`, `fdccfcf`, `b029a6a`, `c504ab7`
-      follow (CI evidence pipeline). PR URL recorded in the final report.
+      follow (CI evidence pipeline).
+      **PR #49 (draft, no auto-merge): https://github.com/hkdidj38-pixel/EdgeReader/pull/49**
