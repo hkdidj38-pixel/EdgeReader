@@ -312,11 +312,15 @@ export async function attemptBrowserRender(
       return;
     }
     const spawned = child;
-    spawned.on("error", () => { finish(fail("INTERNAL")); });
-    spawned.stdin?.on("error", () => { finish(fail("INTERNAL")); });
-    spawned.stderr?.on("error", () => { finish(fail("INTERNAL")); });
+    const onProcessError = (error: NodeJS.ErrnoException): void => {
+      const code = error.code === "ENOMEM" ? "RESOURCE_LIMIT_EXCEEDED" : "INTERNAL";
+      finish(fail(code));
+    };
+    spawned.on("error", onProcessError);
+    spawned.stdin?.on("error", onProcessError);
+    spawned.stderr?.on("error", onProcessError);
     spawned.stderr?.resume();
-    spawned.stdout?.on("error", () => { finish(fail("INTERNAL")); });
+    spawned.stdout?.on("error", onProcessError);
     spawned.stdout?.on("data", (chunk: Buffer) => {
       if (settled) return;
       stdoutBytes += chunk.length;

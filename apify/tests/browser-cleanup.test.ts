@@ -55,6 +55,24 @@ describe("browser containment cleanup", () => {
     control.onSpawn = undefined;
   });
 
+  it("reports memory allocation errors as a resource limit after cleanup", async () => {
+    const gate: BrowserGateConfig = {
+      binaryPath: "/unused", allowedHosts: ["example.com"],
+      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024 },
+    };
+    const limits = { timeoutMs: 2000, maxResponseBytes: 1024, maxSerializedBytes: 1024,
+      robotsSnapshot: { v: 1 as const, origins: [{ origin: "https://example.com", allow: [], disallow: [] }] } };
+    const started = new Promise<void>((done) => { control.entered = done; });
+    control.onSpawn = (child) => queueMicrotask(() => {
+      child.stderr.emit("error", Object.assign(new Error("allocation failed"), { code: "ENOMEM" }));
+    });
+    const result = attemptBrowserRender("https://example.com/", gate, limits);
+    await started;
+    control.release?.();
+    expect(await result).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    control.onSpawn = undefined;
+  });
+
   it("holds the slot until teardown completes and latches on failure", async () => {
     const gate: BrowserGateConfig = {
       binaryPath: "/unused", allowedHosts: ["example.com"],

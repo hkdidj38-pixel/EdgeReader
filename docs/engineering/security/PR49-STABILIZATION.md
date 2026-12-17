@@ -20,9 +20,9 @@ The launcher now uses a fixed Node program and `execve`, with a fixed search
 path and an absolute executable path. It enters the cgroup before executing
 the browser. Regression tests verify argument handling and the fixed path.
 
-GitHub showed no high-severity alerts for PR 49 after the first stabilization
-scan. Alerts 31 and 33 remained open on `main`, which this work does not modify.
-The next PR scan must confirm removal of the shell alert.
+GitHub showed no high-severity alerts for PR 49 after stabilization.
+Alerts 31 and 33 remained open on `main`, which this work does not modify.
+The fixed Node launcher removes the shell invocation from the PR source.
 
 ## Codacy findings
 
@@ -68,6 +68,47 @@ The three historical Fixed findings covered directory creation in the old
 entrypoint, HTML parsing in the old hybrid router and an optional chain in the
 old entrypoint. The current server uses the configured SQLite directory, and
 both browser and static content use the bounded parser.
+
+## Follow-up Codacy review
+
+The scan of `e4901fbe189c62f31ef875271f57b1dfb2ea1609` reported 35
+issues. The code changes in the next commit corrected the void callbacks,
+probe error handling and protocol validation. The scan of
+`a0117eae457c4b9a49ef9a6b61bf7dedad3abe3f` then reported 23 security
+findings. Three concerned error listeners with no error parameter. The
+listeners now share a handler that classifies allocation failures and
+preserves fixed error reporting.
+
+The other 20 findings received individual, commented dispositions in Codacy.
+No coding standard, file, security rule or status check was disabled. The
+following table records the review of each issue. The Codacy analysis must
+run again to apply the dispositions.
+
+| Issue ID | Disposition and reason |
+| --- | --- |
+| `7751af897538208ea28e1aaf9beb5efc` | Not exploitable. The SQLite directory comes from operator configuration, never a request. |
+| `ee517dc9e15adfbdd1097dee0f81a65d` | False positive. The bounded document parser produces structured data. The service does not render the untrusted HTML. |
+| `7833979bc300ba0ff00d8539d541f994` | Not exploitable. The fixed memory.max control belongs to the locally generated attempt directory. |
+| `350fcb2261f7322c0c66d1b51d3956fa` | Not exploitable. Setup failure removes only the newly created attempt directory. |
+| `8c3e33637f49a2b45f609b698351a770` | Not exploitable. The fixed subtree control is under the canonical cgroup root. |
+| `788ab79598ff19e0f25e1a675df29adc` | Not exploitable. The fixed OOM-group control receives the constant 1. |
+| `f6855a5bede39c76e7a460f5dd392fc1` | Not exploitable. The fixed swap control receives the constant 0. |
+| `89c85a8ad9249501c278f74fd85499ec` | Not exploitable. OOM-group readback uses the fixed control in the owned directory. |
+| `1eddf8fdbccd7a1d174d89f52087979` | Not exploitable. The subtree-control path is fixed under the verified root. |
+| `adc5425ccc381c569aa6f566606c68b8` | Not exploitable. The fixed kill control is in the current attempt directory. |
+| `9d4cab29bb39a492949555acbcba5232` | Not exploitable. The operator root must have the cgroup mount prefix, canonical path and cgroup v2 filesystem type. |
+| `83398b9fe964ad3733c5b8859e49cc17` | Not exploitable. The fixed memory control is read back against the numeric limit. |
+| `88d03bd001f83486438dd732ac0b0d10` | Not exploitable. The child name uses a locally generated UUID and sequence under the verified root. |
+| `a4aa768836d1824bd225497f9e85c0d6` | Not exploitable. The fixed events control is read from the newly created directory. |
+| `4c5dc55bfb65ee2142e536bab2c0a058` | Not exploitable. The fixed process control verifies the numeric child PID in the owned directory. |
+| `db94f9aeb93adeaa6f0279a415cd2c45` | Not exploitable. The fixed memory events file detects OOM kills in the owned directory. |
+| `a7900d9f35575249abe492eb3b5682e3` | Not exploitable. The /proc entry is locally enumerated and must contain only digits. |
+| `3e3cbddfd29d70ce66e18b6889400248` | Not exploitable. Only the operator supplies the absolute executable path. |
+| `9c20fb8639c1794301e8cd511da92522` | Not exploitable. The fixed events control confirms the owned directory is empty before removal. |
+| `27751c87f3db194264ced12cc74406cd` | Not exploitable. The fixed swap control is read back against 0 in the owned directory. |
+| `ee9bf1663daa59d7156ca3756bd12efb` | Fixed. The stdout error listener uses the shared error classifier. |
+| `243f918019f1746797866d0392298b2e` | Fixed. The stdin error listener uses the shared error classifier. |
+| `1bd9fcc6add345d7f55c9fbbf2e9c22f` | Fixed. The stderr error listener uses the shared error classifier. |
 
 ## Supply-chain evidence
 
