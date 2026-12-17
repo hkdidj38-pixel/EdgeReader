@@ -89,9 +89,13 @@ jobs:
           node scripts/check-browser-vendor-patch.mjs 2>&1 | tee vendor-check.log
       - name: Rust formatting checks
         run: |
+          set +e
           set -o pipefail
           cargo fmt --check --manifest-path apify/browser/Cargo.toml 2>&1 | tee rustfmt-bridge.log
+          bridge_status=$?
           cargo fmt --check --manifest-path apify/browser/vendor/oxibrowser-core/Cargo.toml 2>&1 | tee rustfmt-vendor.log
+          vendor_status=$?
+          if [ "$bridge_status" -ne 0 ] || [ "$vendor_status" -ne 0 ]; then exit 1; fi
       - name: Rust Clippy (locked, all bridge targets)
         run: |
           set -o pipefail
@@ -145,6 +149,15 @@ jobs:
           # LAST lines of each log).
           if [ -f vendor-check.log ]; then
             echo "::notice title=CI-EVIDENCE vendor patch check::$(encode <(tail -c 2500 vendor-check.log))"
+          fi
+          if [ -f rustfmt-bridge.log ]; then
+            echo "::error title=CI-EVIDENCE rustfmt bridge::$(encode <(tail -c 2500 rustfmt-bridge.log))"
+          fi
+          if [ -f rustfmt-vendor.log ]; then
+            echo "::error title=CI-EVIDENCE rustfmt vendored core::$(encode <(tail -c 2500 rustfmt-vendor.log))"
+          fi
+          if [ -f rust-clippy.log ]; then
+            echo "::error title=CI-EVIDENCE rust clippy::$(encode <(tail -c 2500 rust-clippy.log))"
           fi
           if [ -f rust-test.log ]; then
             echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 2500 rust-test.log))"
