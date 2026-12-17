@@ -84,7 +84,9 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Verify the reviewed OxiBrowser patch is the resolved dependency
-        run: node scripts/check-browser-vendor-patch.mjs
+        run: |
+          set -o pipefail
+          node scripts/check-browser-vendor-patch.mjs 2>&1 | tee vendor-check.log
       - name: Rust formatting checks
         run: |
           set -o pipefail
@@ -122,6 +124,7 @@ jobs:
         with:
           name: actor-lane-evidence
           path: |
+            vendor-check.log
             rustfmt-bridge.log
             rustfmt-vendor.log
             rust-clippy.log
@@ -129,7 +132,7 @@ jobs:
             apify-test.log
             browser-security-test.log
             browser-security-results.json
-          if-no-files-found: error
+          if-no-files-found: ignore
       # Annotations survive restricted sandboxes: job logs and artifact
       # downloads both redirect to blob hosts some sandboxes cannot reach,
       # but the check-runs annotations API is served from api.github.com.
@@ -140,6 +143,9 @@ jobs:
           # GitHub truncates annotation messages at 4096 chars: keep the
           # encoded payload well under that (the test summaries are the
           # LAST lines of each log).
+          if [ -f vendor-check.log ]; then
+            echo "::notice title=CI-EVIDENCE vendor patch check::$(encode <(tail -c 2500 vendor-check.log))"
+          fi
           if [ -f rust-test.log ]; then
             echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 2500 rust-test.log))"
           fi

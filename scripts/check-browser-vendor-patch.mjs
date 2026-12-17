@@ -19,7 +19,7 @@ if (!/disable_websocket:\s*true/.test(bridge) || !/disable_websocket/.test(coreC
 }
 const metadata = JSON.parse(execFileSync("cargo", [
   "metadata", "--locked", "--format-version", "1", "--manifest-path", manifest,
-], { encoding: "utf8" }));
+], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
 const core = metadata.packages.find((pkg) => pkg.name === "oxibrowser-core");
 if (!core || resolve(core.manifest_path) !== resolve(root, "apify/browser/vendor/oxibrowser-core/Cargo.toml")) {
   throw new Error("Cargo metadata does not resolve oxibrowser-core to the reviewed patched source");
