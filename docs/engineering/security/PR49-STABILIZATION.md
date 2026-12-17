@@ -81,8 +81,9 @@ preserves fixed error reporting.
 
 The other 20 findings received individual, commented dispositions in Codacy.
 No coding standard, file, security rule or status check was disabled. The
-following table records the review of each issue. The Codacy analysis must
-run again to apply the dispositions.
+following table records the review of each issue. The scan of
+`bc6054c1c67a73f99bcc9b49eee6acb7f7bb9868` reported zero issues.
+GitHub's PR-filtered code scanning view reported zero open alerts.
 
 | Issue ID | Disposition and reason |
 | --- | --- |
@@ -122,5 +123,28 @@ The first hybrid scan in [run 49974461022](https://github.com/hkdidj38-pixel/Edg
 failed with 58 HIGH package findings across 20 unique advisories in the
 Debian runtime. Five package findings had fixed versions. The hybrid image now
 uses the same Alpine base as the static image and builds the bridge for musl
-with a pinned Rust image. The next image build, binary execution and scan must
-verify this change. No Debian findings were exempted.
+with a pinned Rust image. The [security workflow](https://github.com/hkdidj38-pixel/EdgeReader/actions/runs/49984815085)
+verified both image scans. No Debian findings were exempted.
+
+## Follow-up image and dependency findings
+
+The static and hybrid Trivy reports each contain zero HIGH or CRITICAL
+findings and six MEDIUM package entries. The image policy has no vulnerability
+exceptions. The reports and CycloneDX SBOMs are attached to the security
+workflow.
+
+| Finding | Disposition |
+| --- | --- |
+| CVE-2026-38753 | Three Alpine package entries for BusyBox 1.38.0-r9. Trivy reports 1.38.0-r10 as fixed. The service does not invoke the BusyBox awk command with request input. Review a tested, pinned base-image refresh. |
+| CVE-2026-141399 | css-what 6.2.2 selector serialization recursion. The service does not emit stylesheets. Review the compatible upstream selector dependency update. |
+| CVE-2026-141400 | css-what 6.2.2 selector parsing recursion. The extraction path bounds selector length and catches parse errors. Review the compatible upstream selector dependency update. |
+| CVE-2026-141401 | css-what 6.2.2 stylesheet rule boundaries. The service does not emit stylesheets. Review the compatible upstream selector dependency update. |
+
+The reported css-what fix is 8.1.0. The current dependency tree uses 6.x
+through Cheerio. Avoid forcing an untested major version into that tree.
+These MEDIUM findings remain open for review and are not security clearance.
+
+The locked Rust audit reports no vulnerabilities and six unmaintained
+transitive crates without a fixed upgrade in its output. The warnings remain
+visible in CI. Track upstream replacements for bincode, chrono, paste,
+rustybuzz, ttf-parser and unsafe-libyaml.
