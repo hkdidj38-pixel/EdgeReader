@@ -1322,7 +1322,7 @@ async fn run(req: Request) -> String {
         budget: Some(budget.clone()),
     })
     .await;
-    let Some(proxy) = proxy else {
+    let Some(mut proxy) = proxy else {
         return error_json("INTERNAL", "browser bridge failed");
     };
 
@@ -2102,11 +2102,13 @@ mod tests {
                 }))
                 .unwrap(),
             ),
+            budget: AttemptNetworkBudget::new(Duration::from_secs(5), 1024),
         };
         let fixture = BridgeRequestPolicy {
             pinned: false,
             allowed_hosts: vec!["127.0.0.1".to_string()],
             robots: None,
+            budget: AttemptNetworkBudget::new(Duration::from_secs(5), 1024),
         };
         let u = |s: &str| Url::parse(s).unwrap();
         assert!(pinned.evaluate("GET", &u("https://example.com/page"), &[]));
@@ -2238,6 +2240,7 @@ mod tests {
             pinned: false,
             allowed_hosts: vec!["127.0.0.1".to_string()],
             robots: Some(snap),
+            budget: AttemptNetworkBudget::new(Duration::from_secs(5), 1024),
         };
         let u = |s: &str| Url::parse(s).unwrap();
         assert!(policy.evaluate("GET", &u("http://127.0.0.1:4321/public"), &[]));
