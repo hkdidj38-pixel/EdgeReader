@@ -1,6 +1,6 @@
 /**
  * Verify the launcher passes arguments as data and uses a fixed search path.
- * A regular directory exercises the shell handoff without requiring cgroups.
+ * A regular directory exercises the executable handoff without requiring cgroups.
  */
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -18,7 +18,7 @@ describe("contained launcher", () => {
     expect(() => spawnContained(group, "node")).toThrow("absolute path");
   });
 
-  it("ignores inherited PATH and preserves shell metacharacters as arguments", async () => {
+  it("ignores inherited PATH and preserves metacharacters as arguments", async () => {
     const dir = mkdtempSync(join(tmpdir(), "edgereader-launch-"));
     const oldPath = process.env.PATH;
     try {

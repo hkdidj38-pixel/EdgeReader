@@ -30,17 +30,20 @@ export interface AttemptCgroup {
   destroy(): Promise<void>;
 }
 
-// The shell is a small trusted launcher. Its exec replaces the shell only
-// after the kernel has moved it. No browser executable runs before that move.
-const LAUNCH = `set -eu
-printf '%s\\n' "$$" > "$1/cgroup.procs" || exit 125
-found=0
-while IFS= read -r member; do
-  if [ "$member" = "$$" ]; then found=1; fi
-done < "$1/cgroup.procs"
-[ "$found" = 1 ] || exit 125
-shift
-exec "$@"`;
+// This fixed launcher moves itself into the group before execve replaces it
+// with the browser. Paths and arguments are passed as data, never shell code.
+const LAUNCH = `
+const fs = require("node:fs");
+const [dir, binary, ...args] = process.argv.slice(1);
+try {
+  const procs = dir + "/cgroup.procs";
+  fs.writeFileSync(procs, String(process.pid));
+  if (!fs.readFileSync(procs, "utf8").split("\\n").includes(String(process.pid))) process.exit(125);
+  process.execve(binary, [binary, ...args], { PATH: "/usr/local/bin:/usr/bin:/bin" });
+} catch {
+  process.exit(125);
+}
+`;
 
 export function spawnContained(
   group: AttemptCgroup,
@@ -48,7 +51,7 @@ export function spawnContained(
   args: string[] = [],
 ): ChildProcessWithoutNullStreams {
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
-  return spawn("/bin/sh", ["-c", LAUNCH, "edgereader-launch", group.dir, binary, ...args], {
+  return spawn(process.execPath, ["-e", LAUNCH, "--", group.dir, binary, ...args], {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,

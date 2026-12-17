@@ -15,14 +15,14 @@ continue to flag validated dynamic paths. Such findings require review.
 | 33, clear-text logging | The Actor entrypoints log fixed event names and failure classes. Exception messages and environment values are not logged. | CodeQL on the updated PR head |
 | 31, incomplete sanitization | Inline and block code use a delimiter longer than any input backtick run. Link destinations and image labels are escaped. | Markdown delimiter and link regression tests, then CodeQL |
 
-The first stabilization scan also reported CodeQL alert 44, a medium-severity
-environment-dependent shell command. The launcher now uses a fixed search path
-and rejects relative executable paths. Its regression test passes shell
-metacharacters as data and verifies the inherited search path is ignored.
+Stabilization scans reported medium alerts 44 and 45 for the shell launcher.
+The launcher now uses a fixed Node program and `execve`, with a fixed search
+path and an absolute executable path. It enters the cgroup before executing
+the browser. Regression tests verify argument handling and the fixed path.
 
 GitHub showed no high-severity alerts for PR 49 after the first stabilization
 scan. Alerts 31 and 33 remained open on `main`, which this work does not modify.
-The next PR scan must confirm the launcher change.
+The next PR scan must confirm removal of the shell alert.
 
 ## Codacy findings
 
