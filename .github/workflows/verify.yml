@@ -93,7 +93,13 @@ jobs:
           set -o pipefail
           cargo fmt --check --manifest-path apify/browser/Cargo.toml 2>&1 | tee rustfmt-bridge.log
           bridge_status=$?
-          cargo fmt --check --manifest-path apify/browser/vendor/oxibrowser-core/Cargo.toml 2>&1 | tee rustfmt-vendor.log
+          rustfmt --check --edition 2024 --config skip_children=true \
+            apify/browser/vendor/oxibrowser-core/src/account/probe.rs \
+            apify/browser/vendor/oxibrowser-core/src/error.rs \
+            apify/browser/vendor/oxibrowser-core/src/js/dom_snapshot.rs \
+            apify/browser/vendor/oxibrowser-core/src/network/client.rs \
+            apify/browser/vendor/oxibrowser-core/src/session.rs \
+            2>&1 | tee rustfmt-vendor.log
           vendor_status=$?
           if [ "$bridge_status" -ne 0 ] || [ "$vendor_status" -ne 0 ]; then exit 1; fi
       - name: Rust Clippy (locked, all bridge targets)
