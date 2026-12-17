@@ -17,37 +17,18 @@
  * extraction engine is not duplicated.
  */
 
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Actor } from "apify";
-import { ActorInputError, createDefaultRouterDeps, runStaticBatch, validateActorInput } from "./router";
-import {
-  buildNodeEnv,
-  cleanupIntervalFromEnv,
-  resolveExecutionMode,
-  resolveStorageDir,
-  type StartedServer,
-  startCleanupTimer,
-  startEdgeReaderServer,
-} from "./server";
-import { SqliteSnapshotStore } from "./sqlite-store";
-
-function sanitizedMessage(err: unknown): string {
-  if (err instanceof ActorInputError) return err.message;
-  const name = (err as { name?: unknown })?.name;
-  const code = (err as { code?: unknown })?.code;
-  if (name === "ActorInputError" && code === "NOT_FOUND") return "Actor input not found.";
-  if (typeof code === "string" && code !== "") return `Actor run failed (${code}).`;
-  return "Actor run failed.";
-}
+import { createDefaultRouterDeps, runStaticBatch, ActorInputError, validateActorInput } from "./router";
+import { resolveExecutionMode } from "./server";
+import { runServerMode } from "./server-lifecycle";
 
 async function runBatch(): Promise<void> {
   let rawInput: unknown;
   try {
     rawInput = await Actor.getInput();
   } catch (err) {
-    const code = (err as { code?: unknown })?.code;
+    const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
     if (code === "NOT_FOUND") throw new ActorInputError("Actor input not found.");
     throw err;
   }
@@ -64,56 +45,7 @@ async function runBatch(): Promise<void> {
 }
 
 async function runServer(): Promise<void> {
-  // SDK v4: Actor.configuration exposes containerPort (env ACTOR_WEB_SERVER_PORT, default 4321).
-  const port = Number(Actor.configuration.containerPort);
-  if (!Number.isInteger(port) || port <= 0) {
-    throw new Error("Invalid container port.");
-  }
-  const storageDir = resolveStorageDir();
-  mkdirSync(storageDir, { recursive: true });
-  const sqlite = SqliteSnapshotStore.openForServer(join(storageDir, "edgereader.sqlite"));
-  // Tokens must never survive a server restart. Keep snapshots local to this
-  // single process and explicitly invalidate previously issued POST tokens.
-  const store = sqlite;
-  const env = buildNodeEnv({ store });
-  // Signal handlers are registered BEFORE listen so a signal during
-  // startup cannot be missed; a SECOND signal forces immediate shutdown
-  // instead of being swallowed behind a wedged drain.
-  let started: StartedServer | undefined;
-  let stopCleanup: (() => Promise<void>) | undefined;
-  const done = new Promise<void>((resolve) => {
-    let shuttingDown = false;
-    const finish = (): void => {
-      process.off("SIGTERM", shutdown);
-      process.off("SIGINT", shutdown);
-      sqlite.close();
-      resolve();
-    };
-    const shutdown = (): void => {
-      if (shuttingDown) {
-        finish();
-        return;
-      }
-      shuttingDown = true;
-      // Close the listener and wait for the cleanup before closing SQLite.
-      void (async () => {
-        await Promise.allSettled([
-          started?.close() ?? Promise.resolve(),
-          stopCleanup?.() ?? Promise.resolve(),
-        ]);
-        finish();
-      })();
-    };
-    process.on("SIGTERM", shutdown);
-    process.on("SIGINT", shutdown);
-  });
-  started = await startEdgeReaderServer({ env, port });
-  stopCleanup = startCleanupTimer(
-    { deleteExpired: () => store.deleteExpired() },
-    cleanupIntervalFromEnv(),
-  );
-  console.log(JSON.stringify({ event: "actor-server-listening", port: started.port }));
-  await done;
+  await runServerMode();
 }
 
 export async function main(): Promise<void> {
@@ -129,7 +61,7 @@ export async function main(): Promise<void> {
     }
 
   } catch (err) {
-    console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
+    console.error(JSON.stringify({ event: "actor-run-failed", failure: err instanceof ActorInputError ? "invalid-input" : "internal" }));
     await Actor.fail("Actor run failed.");
   }
 }

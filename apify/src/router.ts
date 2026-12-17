@@ -104,6 +104,7 @@ export interface ActorResultItem {
 }
 
 export interface RouterDeps {
+  signal?: AbortSignal;
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
   fetchFn?: typeof fetch;
@@ -171,7 +172,22 @@ const ALLOWED_INPUT_KEYS = new Set(["urls", "mode", "outputFields"]);
  * failures become structured per-item outcomes in the router, not whole-run
  * failures; shape failures reject the whole input.
  */
-export function validateActorInput(raw: unknown): StaticBatchInput {
+export interface BatchInputOptions {
+  /** Modes this profile accepts (the static profile: exactly ["static"]). */
+  allowedModes: readonly ActorMode[];
+  /** Mode applied when the field is omitted. */
+  defaultMode: ActorMode;
+  /** Error text thrown for a mode outside allowedModes. */
+  modeErrorMessage: string;
+}
+
+/**
+ * Shared Actor input validation for both build profiles: field whitelist,
+ * URL/output bounds, and mode policy supplied by the profile (the static
+ * entrypoint keeps its exact "Unsupported execution mode: static only."
+ * contract; the hybrid entrypoint additionally accepts "hybrid").
+ */
+export function validateBatchInput(raw: unknown, options: BatchInputOptions): StaticBatchInput {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ActorInputError("Actor input must be an object.");
   }
@@ -181,9 +197,10 @@ export function validateActorInput(raw: unknown): StaticBatchInput {
       throw new ActorInputError(`Unsupported input field: ${key}`);
     }
   }
-  const mode = input["mode"];
-  if (mode !== undefined && mode !== "static") {
-    throw new ActorInputError("Unsupported execution mode: static only.");
+  const rawMode = input["mode"];
+  const mode = rawMode === undefined ? options.defaultMode : rawMode;
+  if (typeof mode !== "string" || !(options.allowedModes as readonly string[]).includes(mode)) {
+    throw new ActorInputError(options.modeErrorMessage);
   }
   const urls = input["urls"];
   if (!Array.isArray(urls) || urls.length === 0 || urls.length > MAX_ACTOR_URLS) {
@@ -212,7 +229,16 @@ export function validateActorInput(raw: unknown): StaticBatchInput {
     }
     outputFields = rawFields as OutputField[];
   }
-  return { urls: urls as string[], mode: (mode as ActorMode | undefined) ?? "static", outputFields };
+  return { urls: urls as string[], mode: mode as ActorMode, outputFields };
+}
+
+/** Static profile: mode must be "static" (or omitted). */
+export function validateActorInput(raw: unknown): StaticBatchInput {
+  return validateBatchInput(raw, {
+    allowedModes: ["static"],
+    defaultMode: "static",
+    modeErrorMessage: "Unsupported execution mode: static only.",
+  });
 }
 
 function errorItem(
@@ -249,6 +275,7 @@ export async function processUrl(
   const destinationPolicy = createDestinationPolicy(
     { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
     {
+      ...(deps.signal ? { signal: deps.signal } : {}),
       ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
       ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
       ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
@@ -261,6 +288,7 @@ export async function processUrl(
   const hostRateLimiter = deps.hostRateLimiter ?? defaultActorHostLimiter();
 
   const fetched = await fetchPage(canonical.url.toString(), {
+    ...(deps.signal ? { signal: deps.signal } : {}),
     method: "GET",
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),

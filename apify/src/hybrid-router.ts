@@ -26,16 +26,8 @@
  * a REQUIRES_JAVASCRIPT limitation. Exactly one outcome per input.
  */
 
-import { processDocument } from "../../src/core/document";
-import { ApiError } from "../../src/core/errors";
-import type { Limitation } from "../../src/types/index";
-import { createDestinationPolicy } from "../../src/security/destination-policy";
-import { fetchRobotsGroups, selectGroup, ROBOTS_USER_AGENT } from "../../src/security/robots";
-import {
-  attemptBrowserRender,
-  type BrowserGateConfig,
-  type RobotsSnapshot,
-} from "./browser-adapter";
+import type { BrowserGateConfig } from "./browser-adapter";
+import { escalateToBrowser, FALLBACK_LIMITATION } from "./browser-fallback";
 import {
   ACTOR_BATCH_TIME_BUDGET_MS,
   ACTOR_FETCH_LIMITS,
@@ -52,62 +44,6 @@ export interface HybridDeps extends RouterDeps {
   browserTimeoutMs?: number;
 }
 
-const FALLBACK_LIMITATION: Limitation = {
-  code: "REQUIRES_JAVASCRIPT",
-  message: "Browser fallback did not improve extraction; static result returned.",
-};
-
-const MAX_SNAPSHOT_ORIGINS = 4;
-const MAX_SNAPSHOT_JSON_BYTES = 24 * 1024;
-
-/**
- * Build the bounded robots snapshot handed to the Rust bridge.
- * Uses the shared robots engine/cache (fetchRobotsGroups) — no second
- * fetcher. Returns null (fail closed, no browser attempt) when any
- * origin is unreachable under fail_closed or the snapshot exceeds caps.
- */
-export async function buildRobotsSnapshot(
-  targetUrl: string,
-  gate: BrowserGateConfig,
-  deps: HybridDeps,
-): Promise<RobotsSnapshot | null> {
-  try {
-    const target = new URL(targetUrl);
-    const origins: string[] = [target.origin];
-    for (const host of gate.allowedHosts) {
-      if (origins.length >= MAX_SNAPSHOT_ORIGINS) break;
-      const port =
-        host === target.hostname && target.port !== "" ? `:${target.port}` : "";
-      const origin = `${target.protocol}//${host}${port}`;
-      if (!origins.includes(origin)) origins.push(origin);
-    }
-    const snapshot: RobotsSnapshot = { v: 1, origins: [] };
-    for (const origin of origins) {
-      const loaded = await fetchRobotsGroups(origin, {
-        config: { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
-        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-        fetchOptions: {
-          ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-          ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-          ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
-          ...(deps.fetchLimits ? { limits: deps.fetchLimits } : {}),
-        },
-      });
-      if (loaded.status === "unreachable") return null;
-      const group = selectGroup(loaded.groups, ROBOTS_USER_AGENT);
-      snapshot.origins.push({
-        origin,
-        allow: group ? [...group.allow] : [],
-        disallow: group ? [...group.disallow] : [],
-      });
-    }
-    if (JSON.stringify(snapshot).length > MAX_SNAPSHOT_JSON_BYTES) return null;
-    return snapshot;
-  } catch {
-    return null;
-  }
-}
-
 function hasLowConfidence(item: ActorResultItem): boolean {
   return item.limitations.some((l) => l.code === "LOW_CONFIDENCE");
 }
@@ -119,7 +55,9 @@ export async function processUrlHybrid(
   mode: "static" | "hybrid",
   deps: HybridDeps = {},
 ): Promise<ActorResultItem> {
-  const staticItem = await processUrl(requestedUrl, index, outputFields, deps);
+  const signal = AbortSignal.timeout(deps.fetchLimits?.totalTimeoutMs ?? ACTOR_FETCH_LIMITS.totalTimeoutMs ?? 10_000);
+  const boundedDeps = { ...deps, signal: deps.signal ? AbortSignal.any([deps.signal, signal]) : signal };
+  const staticItem = await processUrl(requestedUrl, index, outputFields, boundedDeps);
   const execution: ActorExecution = {
     mode,
     fallbackAttempted: false,
@@ -130,7 +68,7 @@ export async function processUrlHybrid(
 
   if (mode !== "hybrid") return withExecution(staticItem);
   const gate = deps.browserGate ?? null;
-  if (!gate || (!gate.pinned && gate.allowedHosts.length === 0)) {
+  if (!gate || gate.allowedHosts.length === 0) {
     execution.fallbackError = "BROWSER_DISABLED";
     return withExecution(staticItem);
   }
@@ -141,39 +79,15 @@ export async function processUrlHybrid(
   }
 
   const targetUrl = staticItem.finalUrl ?? requestedUrl;
-  // G5: fresh shared-policy (robots) re-check of the exact escalation
-  // target. Fail closed on any parse/policy error; preserve static.
-  {
-    const policy = createDestinationPolicy(
-      { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
-      {
-        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
-        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
-        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
-        fetchLimits: deps.fetchLimits ?? ACTOR_FETCH_LIMITS,
-        bypassRobotsCache: true,
-      },
-    );
-    let verdict: { allowed: boolean; code?: string } = { allowed: false, code: "ROBOTS_UNREACHABLE" };
-    try {
-      verdict = await policy(new URL(targetUrl), 0, "page");
-    } catch {
-      verdict = { allowed: false, code: "ROBOTS_UNREACHABLE" };
-    }
-    if (!verdict.allowed) {
-      execution.fallbackError = verdict.code ?? "ROBOTS_DISALLOWED";
-      return withExecution({
-        ...staticItem,
-        limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
-      });
-    }
-  }
-
-  // G5: bounded robots snapshot for in-browser mediation (fail closed).
-  const robotsSnapshot = await buildRobotsSnapshot(targetUrl, gate, deps);
-  if (!robotsSnapshot) {
-    execution.fallbackError = "ROBOTS_UNREACHABLE";
+  // Shared escalation (browser-fallback.ts): robots re-check -> snapshot ->
+  // one bounded attempt -> deterministic selection. Identical code path to
+  // the REST/MCP fallback.
+  const outcome = await escalateToBrowser(targetUrl, gate, boundedDeps, {
+    includeContentHtml: false,
+  });
+  if (!outcome.improved) {
+    execution.fallbackError = outcome.error;
+    execution.fallbackAttempted = outcome.attempted;
     return withExecution({
       ...staticItem,
       limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
@@ -181,46 +95,6 @@ export async function processUrlHybrid(
   }
 
   execution.fallbackAttempted = true;
-  const attempt = await attemptBrowserRender(targetUrl, gate, {
-    timeoutMs: deps.browserTimeoutMs ?? 15_000,
-    maxResponseBytes: ACTOR_FETCH_LIMITS.maxCompressedBytes ?? 1024 * 1024,
-    maxSerializedBytes: ACTOR_FETCH_LIMITS.maxDecompressedBytes ?? 1024 * 1024,
-    robotsSnapshot,
-  });
-  if (!attempt.ok) {
-    execution.fallbackError = attempt.code;
-    return withExecution({
-      ...staticItem,
-      limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
-    });
-  }
-
-  let outputs;
-  try {
-    const fetchedAt = deps.now ? deps.now() : new Date().toISOString();
-    outputs = processDocument(attempt.html, attempt.finalUrl, null, fetchedAt, {
-      includeContentHtml: false,
-    });
-  } catch (err) {
-    execution.fallbackError = err instanceof ApiError ? err.code : "INTERNAL";
-    return withExecution({
-      ...staticItem,
-      limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
-    });
-  }
-
-  const browserMarkdown = outputs.markdown.trim();
-  const browserBetter =
-    browserMarkdown.length > 0 &&
-    !outputs.limitations.some((l) => l.code === "LOW_CONFIDENCE");
-  if (!browserBetter) {
-    execution.fallbackError = "NO_IMPROVEMENT";
-    return withExecution({
-      ...staticItem,
-      limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
-    });
-  }
-
   execution.fallbackSucceeded = true;
   execution.selectedSource = "browser";
   const wanted = new Set(outputFields);
@@ -228,15 +102,15 @@ export async function processUrlHybrid(
     schemaVersion: 1,
     index,
     requestedUrl,
-    finalUrl: attempt.finalUrl,
+    finalUrl: outcome.finalUrl,
     status: "ok",
-    limitations: outputs.limitations,
-    truncated: outputs.truncated,
+    limitations: outcome.outputs.limitations,
+    truncated: outcome.outputs.truncated,
     execution,
   };
-  if (wanted.has("markdown")) item.markdown = outputs.markdown;
-  if (wanted.has("metadata")) item.metadata = outputs.metadata;
-  if (wanted.has("actions")) item.actions = outputs.actions;
+  if (wanted.has("markdown")) item.markdown = outcome.outputs.markdown;
+  if (wanted.has("metadata")) item.metadata = outcome.outputs.metadata;
+  if (wanted.has("actions")) item.actions = outcome.outputs.actions;
   return item;
 }
 

@@ -1,0 +1,19 @@
+{
+  "actorSpecification": 1,
+  "name": "edgereader-hybrid",
+  "title": "EdgeReader Hybrid",
+  "description": "Static-first extraction with an operator-configured, restricted browser fallback. Strict delegated cgroup v2 is required. Hosted compatibility is unverified. No unrestricted browser access.",
+  "version": "0.1",
+  "dockerfile": "../Dockerfile.hybrid",
+  "dockerContextDir": "..",
+  "readme": "../ACTOR.md",
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "defaultMemoryMbytes": 512,
+  "minMemoryMbytes": 256,
+  "maxMemoryMbytes": 512,
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp"
+}

@@ -1,5 +1,4 @@
-# TEMPLATE — NOT executed in OX cycle-4 sandbox (no Docker available there).
-# Intended home: .github/workflows/experimental-hybrid-container.yml
+# Manual fixture smoke test. This workflow does not deploy or publish.
 # Purpose: build the opt-in experimental hybrid runtime image (combined
 # hardened candidate), measure size, and smoke-test it under a hard
 # 256 MiB container memory limit against loopback fixtures only.
@@ -18,12 +17,12 @@ jobs:
           persist-credentials: false
       - name: Build experimental hybrid runtime target
         run: |
-          docker build --target runtime -f apify/Dockerfile \
+          docker build --target runtime-hybrid -f apify/Dockerfile \
             -t edgereader-hybrid:ci .
           docker images edgereader-hybrid:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}' | tee hybrid-image-size.txt
       - name: Default static image must exclude the bridge binary
         run: |
-          docker build -t edgereader-static:ci .
+          docker build -f apify/Dockerfile -t edgereader-static:ci .
           if docker run --rm --entrypoint sh edgereader-static:ci \
                -c 'test -x /usr/local/bin/edgereader-browser'; then
             echo "FAIL: static image contains browser binary" >&2; exit 1
@@ -51,7 +50,7 @@ jobs:
           {"version":1,"url":"http://127.0.0.1:18099/hydrated","timeoutMs":10000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}
           JSON
           grep -q '"status":"ok"' hybrid-smoke.json
-          grep -q 'Hydrated marker' hybrid-smoke.json || true
+          grep -q 'Hydrated marker' hybrid-smoke.json
       - name: Upload measurements
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

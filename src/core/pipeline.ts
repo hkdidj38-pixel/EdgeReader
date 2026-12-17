@@ -16,7 +16,7 @@ import type { Snapshot } from "../types/index";
 import type { BodyDecoder } from "./body-codec";
 import { type DocumentOutputs, processDocument } from "./document";
 import { ApiError } from "./errors";
-import { type FetchFailure, fetchPage, type TransportFn } from "./fetcher";
+import { DEFAULT_FETCH_LIMITS, type FetchFailure, fetchPage, type TransportFn } from "./fetcher";
 import { canonicalize } from "./url-policy";
 
 // Compatibility re-exports: the runtime-independent document core now lives in
@@ -123,6 +123,23 @@ export async function persistSignedSnapshot(input: {
   return { snapshot, snapshotToken };
 }
 
+/** Stop waiting at the request deadline, including for injected fallbacks. */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      reject(new ApiError("TIMEOUT", "Request deadline exceeded."));
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function openUrl(
   rawUrl: string,
   ownerHash: string,
@@ -130,6 +147,9 @@ export async function openUrl(
   deps: PipelineDeps = {},
 ): Promise<OpenPipelineResult> {
   const config = loadConfig(env);
+  const signal = AbortSignal.timeout(
+    env.fetchLimits?.totalTimeoutMs ?? DEFAULT_FETCH_LIMITS.totalTimeoutMs,
+  );
   const canonical = canonicalize(rawUrl, config.allowSingleLabelHosts);
   if (canonical.error || !canonical.url) {
     throw new ApiError("INVALID_INPUT", canonical.error?.message ?? "Invalid URL.");
@@ -143,6 +163,7 @@ export async function openUrl(
   // (Node.js runtime injects the pinned transport + 1 MiB profile via env).
   const effective: PipelineDeps = { ...transportDepsFromEnv(env), ...deps };
   const fetched = await fetchPage(url.toString(), {
+    signal,
     ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
     ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
     ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
@@ -155,6 +176,7 @@ export async function openUrl(
     destinationPolicy: createDestinationPolicy(
       { robotsPolicy: config.robotsPolicy },
       {
+        signal,
         ...(effective.fetchFn ? { fetchFn: effective.fetchFn } : {}),
         ...(effective.ssrfCheckFn ? { ssrfCheckFn: effective.ssrfCheckFn } : {}),
         ...(effective.transportFn ? { transportFn: effective.transportFn } : {}),
@@ -175,11 +197,40 @@ export async function openUrl(
     fetched.encodingDeclared,
     fetchedAt,
   );
+
+  // Hybrid profile hook: after a SUCCESSFUL static extraction that carries
+  // LOW_CONFIDENCE, the server-controlled browser fallback may improve the
+  // result. Never reached after a security/policy denial (the fetch above
+  // threw), never without LOW_CONFIDENCE, and a null/throwing fallback
+  // keeps the static result byte-identical.
+  let finalOutputs = outputs;
+  let finalUrl = fetched.finalUrl;
+  if (env.browserFallback && outputs.limitations.some((l) => l.code === "LOW_CONFIDENCE")) {
+    try {
+      const improved = await untilAborted(
+        env.browserFallback({
+          url: fetched.finalUrl,
+          staticOutputs: outputs,
+          staticFinalUrl: fetched.finalUrl,
+          signal,
+        }),
+        signal,
+      );
+      if (improved) {
+        finalOutputs = improved.outputs;
+        finalUrl = improved.finalUrl;
+      }
+    } catch {
+      // Fallback is best-effort: static result stands.
+    }
+  }
+
+  if (signal.aborted) throw new ApiError("TIMEOUT", "Request deadline exceeded.");
   return persistSignedSnapshot({
     env,
     config,
-    outputs,
-    finalUrl: fetched.finalUrl,
+    outputs: finalOutputs,
+    finalUrl,
     ownerHash,
     ...(deps.now ? { now: deps.now() } : {}),
   });

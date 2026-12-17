@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
 import { clearRobotsCache } from "../../src/security/robots";
+import type { BrowserGateConfig } from "../src/browser-adapter";
 import { processUrlHybrid, type HybridDeps } from "../src/hybrid-router";
 import { OUTPUT_FIELDS } from "../src/router";
 
@@ -58,7 +59,7 @@ beforeAll(() => {
   writeFileSync(counterFile, "0");
   bridgeBin = join(dir, "bridge.cjs");
   const script = [
-    "#!/usr/bin/env node",
+    `#!${process.execPath}`,
     'const fs = require("fs");',
     `const counterFile = ${JSON.stringify(counterFile)};`,
     `const HYDRATED = ${JSON.stringify(HYDRATED)};`,
@@ -87,7 +88,13 @@ function deps(
   };
 }
 
-const makeGate = () => ({ binaryPath: bridgeBin, allowedHosts: ["93.184.216.34"] });
+// Explicit test process-group isolation: fixture tests are hermetic and
+// never touch cgroupfs; production gates resolve strict cgroup isolation.
+const makeGate = (): BrowserGateConfig => ({
+  binaryPath: bridgeBin,
+  allowedHosts: ["93.184.216.34"],
+  isolation: { mode: "test-process-group" },
+});
 
 describe("hybrid routing", () => {
   it("static mode never spawns the browser", async () => {

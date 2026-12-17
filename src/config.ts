@@ -5,6 +5,7 @@
  */
 
 import type { BodyDecoder } from "./core/body-codec";
+import type { DocumentOutputs } from "./core/document";
 import type { FetchLimits, TransportFn } from "./core/fetcher";
 import type { SnapshotStore } from "./storage/store";
 
@@ -20,6 +21,36 @@ export interface Config {
   snapshotTtlSeconds: number;
 }
 
+/**
+ * Result of a server-controlled browser-fallback attempt (hybrid profile).
+ * Replacing the static outputs means the caller persists these instead.
+ */
+export interface BrowserFallbackResult {
+  outputs: DocumentOutputs;
+  finalUrl: string;
+}
+
+/**
+ * Hybrid-profile only: escalates a LOW_CONFIDENCE static result through the
+ * server-controlled browser pipeline. Contract:
+ *
+ * - return null  -> keep the static result unchanged (no limitation added);
+ * - return value -> use these outputs (failure results carry
+ *   REQUIRES_JAVASCRIPT on top of the static limitations);
+ * - throw        -> best-effort: caller keeps the static result unchanged.
+ *
+ * Never invoked after a security/policy denial (the fetch already failed)
+ * and never without a preceding LOW_CONFIDENCE static success. Wired only
+ * by the hybrid entrypoint from server environment — never from request
+ * input.
+ */
+export type BrowserFallback = (input: {
+  url: string;
+  staticOutputs: DocumentOutputs;
+  staticFinalUrl: string;
+  signal?: AbortSignal;
+}) => Promise<BrowserFallbackResult | null>;
+
 /** Deployment variables and runtime wiring. */
 export interface Env {
   STORE?: SnapshotStore;
@@ -33,6 +64,12 @@ export interface Env {
   EGRESS_MODE: string;
   ALLOW_SINGLE_LABEL_HOSTS: string;
   SNAPSHOT_TTL_SECONDS: string;
+  /** Hybrid profile: server-injected browser fallback (see BrowserFallback). */
+  browserFallback?: BrowserFallback;
+  /** Isolation behind browserFallback, for accurate capability reporting. */
+  hybridIsolation?: "cgroup_v2" | null;
+  /** False after a containment cleanup failure. */
+  hybridReady?: () => boolean;
 }
 
 /** Resolve the injected snapshot store, failing closed if absent. */

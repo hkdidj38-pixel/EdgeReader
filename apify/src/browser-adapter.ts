@@ -5,30 +5,48 @@
  * (apify/browser). Server-controlled gate only: the binary path and allowed
  * hosts come from server environment (EDGEREADER_BROWSER_*), never Actor
  * input. Each attempt is a fresh subprocess with a minimal environment (PATH
- * only — no inherited secrets), no shell, bounded stdout, a hard deadline
- * with SIGKILL, and structured sanitized outcomes. The bridge process exits
- * after each attempt, so no browser process can outlive its attempt.
+ * only, with no inherited secrets). A trusted launcher enters the verified
+ * cgroup before it executes the bridge. Teardown is confirmed before the
+ * slot is released. Output and execution time are bounded.
  *
- * SECURITY BOUNDARY: upstream OxiBrowser cannot pin connections to validated
- * addresses (DNS-precheck TOCTOU, narrower blocklist — see browser/src/main.rs
- * and EVIDENCE). The gate therefore defaults to disabled, and an enabled gate
- * must list fixture hosts explicitly; arbitrary-URL browser execution remains
- * NO-GO until a connection-time enforcement boundary exists.
+ * SECURITY BOUNDARY: the bridge mediates requests and pins validated IPs at
+ * connection time. The gate requires explicit hosts and strict containment.
+ * Arbitrary-destination browser execution remains disabled.
  */
 
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import {
+  createAttemptCgroup,
+  spawnContained,
+  DEFAULT_BROWSER_MEMORY_MAX_MIB,
+  DEFAULT_CGROUP_ROOT,
+  type AttemptCgroup,
+} from "./browser-cgroup";
+
+/**
+ * Memory containment for each browser attempt. "cgroup" is the supported
+ * mode: a per-attempt cgroup v2 directory with memory.max as a hard
+ * boundary. "test-process-group" is explicit fixture/test mode without
+ * memory containment and must never be selected silently. See
+ * browserGateFromEnv.
+ */
+export type BrowserIsolation =
+  | { mode: "cgroup"; root: string; maxMemoryBytes: number }
+  | { mode: "test-process-group" };
 
 export interface BrowserGateConfig {
   binaryPath: string;
   allowedHosts: string[];
-  /**
-   * Pinned-enforcement mode (server env EDGEREADER_BROWSER_PINNED=1): the
-   * bridge proxy resolves once, classifies every address with the shared
-   * classifier table, and dials validated IPs for non-allowlisted hosts.
-   * Fixture tier (default) bypasses classification for allowlisted hosts.
-   */
+  /** Require connection-time address validation in the bridge. */
   pinned?: boolean;
+  /**
+   * Required: every attempt declares its isolation mode. Production
+   * gates resolve "cgroup"; fixture tests opt into
+   * "test-process-group" explicitly. No field = no spawn.
+   */
+  isolation: BrowserIsolation;
 }
 
 export interface BrowserRenderLimits {
@@ -56,14 +74,6 @@ export interface RobotsSnapshot {
   origins: RobotsOriginSnapshot[];
 }
 
-/// Hard RSS ceiling for one bridge process (MiB, VmHWM sampled every
-/// 25 ms on Linux; best-effort early termination, NOT an allocation
-/// boundary — see cycle-5 findings). Sized below typical container
-/// limits so a runaway heap is killed by the adapter (structured
-/// RESOURCE_LIMIT_EXCEEDED, Node service unaffected) before any
-/// cgroup OOM can threaten the orchestrator.
-export const MAX_BROWSER_RSS_MIB = 192;
-
 export type BrowserRenderOutcome =
   | { ok: true; finalUrl: string; html: string; elements: number }
   | { ok: false; code: string; message: string };
@@ -77,7 +87,9 @@ const FIXED_MESSAGES: Record<string, string> = {
   INVALID_URL: "Invalid URL.",
   PROTOCOL_ERROR: "Browser bridge protocol error.",
   BROWSER_DISABLED: "Browser gate is disabled.",
+  ISOLATION_UNAVAILABLE: "Browser memory isolation unavailable.",
   INTERNAL: "Browser bridge failed.",
+  TEARDOWN_FAILED: "Browser containment cleanup failed.",
 };
 
 /// OX cycle-4 candidate (G6): hard cap on concurrently spawned bridge
@@ -92,26 +104,43 @@ function fail(code: string): BrowserRenderOutcome {
   return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
 }
 
-/**
- * Build the server-side gate from environment. Disabled unless
- * EDGEREADER_BROWSER_ENABLED=1. An enabled gate with no allowlisted hosts
- * refuses every destination (fail closed) without spawning.
- */
+/** Supported environment configuration always requires cgroup v2. */
+function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | null {
+  if (env.EDGEREADER_BROWSER_ISOLATION && env.EDGEREADER_BROWSER_ISOLATION !== "cgroup") return null;
+  const mib = Number(env.EDGEREADER_BROWSER_MEMORY_MAX_MIB ?? DEFAULT_BROWSER_MEMORY_MAX_MIB);
+  if (!Number.isInteger(mib) || mib < 16 || mib > 16_384) return null;
+  return {
+    mode: "cgroup",
+    root: env.EDGEREADER_CGROUP_ROOT ?? DEFAULT_CGROUP_ROOT,
+    maxMemoryBytes: mib * 1024 * 1024,
+  };
+}
+
+/** Check the operator-supplied executable before starting the hybrid service. */
+export function isBrowserExecutable(path: string): boolean {
+  if (!isAbsolute(path)) return false;
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve operator configuration. An explicit host list is always required. */
 export function browserGateFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): BrowserGateConfig | null {
   if (env.EDGEREADER_BROWSER_ENABLED !== "1") return null;
   const binaryPath = env.EDGEREADER_BROWSER_BINARY ?? "";
-  if (binaryPath === "" || !existsSync(binaryPath)) return null;
-  const allowedHosts = (env.EDGEREADER_BROWSER_ALLOWED_HOSTS ?? "")
-    .split(",")
-    .map((h) => h.trim().toLowerCase())
-    .filter((h) => h !== "");
-  return {
-    binaryPath,
-    allowedHosts,
-    ...(env.EDGEREADER_BROWSER_PINNED === "1" ? { pinned: true } : {}),
-  };
+  if (!isBrowserExecutable(binaryPath)) return null;
+  const isolation = resolveIsolationFromEnv(env);
+  if (isolation === null) return null;
+  const allowedHosts = [...new Set((env.EDGEREADER_BROWSER_ALLOWED_HOSTS ?? "")
+    .split(",").map((host) => host.trim().toLowerCase()).filter(Boolean))];
+  if (allowedHosts.length === 0) return null;
+  return { binaryPath, allowedHosts, isolation, pinned: true };
 }
 
 interface BridgeOk {
@@ -123,169 +152,231 @@ interface BridgeOk {
   error?: { code?: string };
 }
 
-/** One bounded browser attempt via a fresh bridge subprocess. Never throws. */
+/** A failed cleanup disables all further attempts in this process. */
+let containmentHealthy = true;
+export function browserContainmentHealthy(): boolean {
+  return containmentHealthy;
+}
+
+// Fixture mode uses a process group only. Supported mode always uses cgroup.kill,
+// which also covers descendants that leave the process group.
+function liveGroupMembers(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw err;
+  }
+  // A zombie has terminated and cannot execute or hold resources. Some
+  // container init processes do not reap orphaned zombies promptly.
+  for (const entry of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (fields[0] !== "Z" && Number(fields[2]) === pgid) return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+    }
+  }
+  return false;
+}
+
+async function confirmGroupGone(pgid: number): Promise<void> {
+  const until = Date.now() + 2_000;
+  while (liveGroupMembers(pgid)) {
+    if (Date.now() >= until) throw new Error("Browser process group remains alive.");
+    await new Promise((done) => setTimeout(done, 25));
+  }
+}
+
+/** One bounded browser attempt via a fresh subprocess. Never throws. */
 export async function attemptBrowserRender(
   url: string,
   gate: BrowserGateConfig,
   limits: BrowserRenderLimits,
   signal?: AbortSignal,
 ): Promise<BrowserRenderOutcome> {
-  if (!gate.pinned && gate.allowedHosts.length === 0) return fail("POLICY_DENIED");
-  // Cheap pre-check mirroring the bridge's own (defense in depth, not the boundary).
-  let host = "";
+  if (!containmentHealthy) return fail("TEARDOWN_FAILED");
+  let target: URL;
   try {
-    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    target = new URL(url);
   } catch {
     return fail("INVALID_URL");
   }
-  if (!gate.pinned && !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
-  if (browserAttemptsInFlight >= MAX_CONCURRENT_BROWSER_ATTEMPTS) {
-    return fail("RESOURCE_LIMIT_EXCEEDED");
+  const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password ||
+      !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
+  if (gate.isolation.mode === "cgroup" && !limits.robotsSnapshot) return fail("POLICY_DENIED");
+  if (gate.isolation.mode === "cgroup" && (target.port !== "" && !["80", "443"].includes(target.port))) {
+    return fail("POLICY_DENIED");
   }
+  if (browserAttemptsInFlight >= MAX_CONCURRENT_BROWSER_ATTEMPTS) return fail("RESOURCE_LIMIT_EXCEEDED");
   browserAttemptsInFlight++;
 
+  let group: AttemptCgroup | null = null;
+  try {
+    if (gate.isolation.mode === "cgroup") {
+      group = createAttemptCgroup(gate.isolation);
+      if (!group) {
+        browserAttemptsInFlight--;
+        return fail("ISOLATION_UNAVAILABLE");
+      }
+    }
+  } catch {
+    containmentHealthy = false;
+    browserAttemptsInFlight--;
+    console.error(JSON.stringify({ event: "browser-teardown-failed" }));
+    return fail("TEARDOWN_FAILED");
+  }
+
   const request = {
-    version: 1,
-    url,
-    timeoutMs: limits.timeoutMs,
-    maxResponseBytes: limits.maxResponseBytes,
-    maxSerializedBytes: limits.maxSerializedBytes,
-    maxDomNodes: 20_000,
-    maxDepth: 512,
-    allowedHosts: gate.allowedHosts,
-    enforcePinned: gate.pinned === true,
+    version: 1, url, timeoutMs: limits.timeoutMs,
+    maxResponseBytes: limits.maxResponseBytes, maxSerializedBytes: limits.maxSerializedBytes,
+    maxDomNodes: 20_000, maxDepth: 512, allowedHosts: gate.allowedHosts,
+    // Strict runs validate every connection, including allowlisted hosts.
+    enforcePinned: gate.isolation.mode === "cgroup" || gate.pinned === true,
     ...(limits.robotsSnapshot ? { robotsSnapshot: limits.robotsSnapshot } : {}),
   };
-  // JSON overhead over the serialized HTML is bounded by fixed fields.
   const stdoutCap = limits.maxSerializedBytes + 256 * 1024;
 
   return await new Promise<BrowserRenderOutcome>((resolve) => {
     let settled = false;
+    let closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    let notifyClose: (() => void) | undefined;
     let onAbort: (() => void) | undefined;
-    const cleanup = (): void => {
-      if (rssTimer !== undefined) clearInterval(rssTimer);
-      if (timer !== undefined) clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    const chunks: Buffer[] = [];
+    let stdoutBytes = 0;
+
+    const killGroup = (): void => {
+      // Strict attempts use the owned cgroup for descendants. Kill only the
+      // direct child here, including a launcher that has not joined yet.
+      if (group) {
+        if (!closed && child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        return;
+      }
+      const pid = child?.pid;
+      if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return;
+      try { process.kill(-pid, "SIGKILL"); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+      }
+    };
+    const waitForClose = async (): Promise<void> => {
+      if (closed || !child) return;
+      await new Promise<void>((done, reject) => {
+        const deadline = setTimeout(() => { reject(new Error("Browser did not close.")); }, 2_000);
+        notifyClose = () => { clearTimeout(deadline); done(); };
+      });
     };
     const finish = (outcome: BrowserRenderOutcome): void => {
       if (settled) return;
       settled = true;
-      browserAttemptsInFlight--;
-      cleanup();
-      resolve(outcome);
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      void (async () => {
+        let result = outcome;
+        let cleanupFailed = false;
+        let oom = false;
+        // Attempt every cleanup step even if an earlier one fails.
+        try { oom = group?.oomKilled() ?? false; } catch { cleanupFailed = true; }
+        try { killGroup(); } catch { cleanupFailed = true; }
+        try { if (group) await group.destroy(); } catch { cleanupFailed = true; }
+        try { await waitForClose(); } catch { cleanupFailed = true; }
+        try {
+          if (!group && child?.pid !== undefined) await confirmGroupGone(child.pid);
+        } catch { cleanupFailed = true; }
+        if (cleanupFailed || !containmentHealthy) {
+          containmentHealthy = false;
+          console.error(JSON.stringify({ event: "browser-teardown-failed" }));
+          result = fail("TEARDOWN_FAILED");
+        } else if (oom) {
+          result = fail("RESOURCE_LIMIT_EXCEEDED");
+        }
+        // Keep the slot until teardown is confirmed or the circuit is closed.
+        browserAttemptsInFlight--;
+        resolve(result);
+      })();
     };
-    let rssTimer: ReturnType<typeof setInterval> | undefined;
-    let child: ReturnType<typeof spawn>;
+
     try {
-      child = spawn(gate.binaryPath, [], {
-        env: { PATH: process.env.PATH ?? "" },
-        stdio: ["pipe", "pipe", "pipe"],
-        shell: false,
-      });
+      child = group
+        ? spawnContained(group, gate.binaryPath)
+        : spawn(gate.binaryPath, [], {
+            env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+            stdio: "pipe", shell: false, detached: true,
+          });
     } catch {
       finish(fail("INTERNAL"));
       return;
     }
-    const chunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    const kill = (): void => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* already exited */
-      }
+    const spawned = child;
+    const onProcessError = (error: NodeJS.ErrnoException): void => {
+      const code = error.code === "ENOMEM" ? "RESOURCE_LIMIT_EXCEEDED" : "INTERNAL";
+      finish(fail(code));
     };
-    onAbort = (): void => {
-      kill();
-      finish(fail("TIMEOUT"));
-    };
-    timer = setTimeout(() => {
-      kill();
-      finish(fail("TIMEOUT"));
-    }, limits.timeoutMs + 2_000);
-    if (signal) {
-      if (signal.aborted) {
-        kill();
-        finish(fail("TIMEOUT"));
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (child.pid !== undefined && Number.isInteger(child.pid) && child.pid > 0) {
-      const pid: number = child.pid;
-      rssTimer = setInterval(() => {
-        let fd: number | undefined;
-        try {
-          // fd-based read of the /proc entry for a spawn-owned numeric
-          // pid (never user input): the path cannot traverse because
-          // pid is a validated positive integer and the suffix is fixed.
-          // codacy-disable-next-line -- spawn-owned validated integer pid; fixed /proc suffix, traversal impossible
-          fd = openSync(`/proc/${pid}/status`, "r");
-          const buf = Buffer.alloc(8192);
-          const n = readSync(fd, buf, 0, buf.length, 0);
-          const status = buf.toString("utf8", 0, n);
-          const m = /VmHWM:\s+(\d+) kB/.exec(status);
-          if (m && Number(m[1]) / 1024 > MAX_BROWSER_RSS_MIB) {
-            kill();
-            finish(fail("RESOURCE_LIMIT_EXCEEDED"));
-          }
-        } catch {
-          /* process exited or /proc unavailable: monitor is best-effort */
-        } finally {
-          if (fd !== undefined) {
-            try {
-              closeSync(fd);
-            } catch {
-              /* already closed */
-            }
-          }
-        }
-      }, 25);
-    }
-    child.on("error", () => finish(fail("INTERNAL")));
-    child.stderr?.on("data", () => {
-      /* drain and discard: diagnostics never enter outcomes */
-    });
-    child.stdout?.on("data", (chunk: Buffer) => {
+    spawned.on("error", onProcessError);
+    spawned.stdin?.on("error", onProcessError);
+    spawned.stderr?.on("error", onProcessError);
+    spawned.stderr?.resume();
+    spawned.stdout?.on("error", onProcessError);
+    spawned.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
       stdoutBytes += chunk.length;
-      if (stdoutBytes > stdoutCap) {
-        kill();
-        finish(fail("RESOURCE_LIMIT_EXCEEDED"));
-        return;
-      }
+      if (stdoutBytes > stdoutCap) { finish(fail("RESOURCE_LIMIT_EXCEEDED")); return; }
       chunks.push(chunk);
     });
-    child.on("close", () => {
+    // A descendant may hold the pipes open. Kill it as soon as the leader
+    // exits, then wait for close to drain the remaining output.
+    spawned.on("exit", () => {
       if (settled) return;
+      try {
+        killGroup();
+        group?.requestKill();
+      } catch {
+        containmentHealthy = false;
+        finish(fail("TEARDOWN_FAILED"));
+      }
+    });
+    spawned.on("close", (code) => {
+      closed = true;
+      notifyClose?.();
+      if (settled) return;
+      if (group && code === 125) { finish(fail("ISOLATION_UNAVAILABLE")); return; }
+      if (code !== 0) { finish(fail("INTERNAL")); return; }
       let parsed: BridgeOk;
       try {
-        const text = Buffer.concat(chunks).toString("utf8").trim();
-        const lastLine = text.split("\n").filter(Boolean).pop() ?? "";
-        parsed = JSON.parse(lastLine) as BridgeOk;
+        const line = Buffer.concat(chunks).toString("utf8").trim().split("\n").filter(Boolean).pop() ?? "";
+        const value: unknown = JSON.parse(line);
+        if (typeof value !== "object" || value === null || !("version" in value) || value.version !== 1) {
+          finish(fail("PROTOCOL_ERROR"));
+          return;
+        }
+        parsed = value as BridgeOk;
       } catch {
-        finish(fail("INTERNAL"));
-        return;
-      }
-      if (parsed.version !== 1) {
-        finish(fail("PROTOCOL_ERROR"));
-        return;
+        finish(fail("INTERNAL")); return;
       }
       if (parsed.status === "ok" && typeof parsed.finalUrl === "string" && typeof parsed.html === "string") {
         finish({ ok: true, finalUrl: parsed.finalUrl, html: parsed.html, elements: parsed.elements ?? 0 });
-        return;
+      } else if (parsed.status === "error" && typeof parsed.error?.code === "string" &&
+                 Object.hasOwn(FIXED_MESSAGES, parsed.error.code)) {
+        finish(fail(parsed.error.code));
+      } else {
+        finish(fail("INTERNAL"));
       }
-      if (parsed.status === "error") {
-        finish(fail(typeof parsed.error?.code === "string" ? parsed.error.code : "INTERNAL"));
-        return;
-      }
-      finish(fail("INTERNAL"));
     });
+
+    onAbort = () => { finish(fail("TIMEOUT")); };
+    timer = setTimeout(() => { finish(fail("TIMEOUT")); }, limits.timeoutMs + 2_000);
+    // All process and stream handlers are registered before cancellation.
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) { onAbort(); return; }
+    }
     try {
-      child.stdin?.write(`${JSON.stringify(request)}\n`);
-      child.stdin?.end();
+      spawned.stdin?.end(`${JSON.stringify(request)}\n`);
     } catch {
-      kill();
       finish(fail("INTERNAL"));
     }
   });

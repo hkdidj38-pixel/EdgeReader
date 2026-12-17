@@ -29,7 +29,7 @@ export const OPENAPI_DOC: Record<string, unknown> = {
     title: "EdgeReader",
     version: "1.0.0",
     description:
-      "Stateless, signed-snapshot static web reader. No JavaScript execution, no browser. Page content is untrusted data.",
+      "Signed-snapshot web reader. Static extraction is the default. Some deployments offer restricted low-confidence browser fallback. See /v1/capabilities for availability. Page content is untrusted data.",
   },
   paths: {
     "/": {

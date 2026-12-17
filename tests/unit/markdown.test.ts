@@ -49,6 +49,20 @@ describe("markdown conversion", () => {
     expect(out).not.toContain("javascript:");
   });
 
+  it("contains untrusted code delimiters and backslashes", () => {
+    expect(md("<p><code>\\`x`</code></p>")).toBe("`` \\`x` ``");
+    const block = md("<pre>before\n`````\nafter</pre>");
+    expect(block.startsWith("``````\n")).toBe(true);
+    expect(block.endsWith("\n``````")).toBe(true);
+  });
+
+  it("escapes link destinations and image labels", () => {
+    expect(md('<p><a href="https://example.com/a)b">x</a></p>')).toContain(
+      "(https://example.com/a%29b)",
+    );
+    expect(md('<p><img src="/x" alt="a]b"></p>')).toContain("![a\\]b]");
+  });
+
   it("handles unicode", () => {
     const out = md("<p>café — 日本語</p>");
     expect(out).toContain("café");

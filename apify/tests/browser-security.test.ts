@@ -19,8 +19,9 @@ import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { attemptBrowserRender } from "../src/browser-adapter";
+import { attemptBrowserRender, type BrowserGateConfig } from "../src/browser-adapter";
 import { createNodeHttpTransport } from "../src/node-http-transport";
+import { cgroup2Ready, ensureTestCgroup } from "./helpers/cgroup";
 
 const BRIDGE =
   process.env.EDGEREADER_BROWSER_BINARY ??
@@ -178,7 +179,14 @@ afterAll(async () => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-const gate = () => ({ binaryPath: BRIDGE, allowedHosts: ["127.0.0.1"] });
+const gate = (): BrowserGateConfig => ({
+  binaryPath: BRIDGE,
+  allowedHosts: ["127.0.0.1"],
+  // Explicit test process-group isolation (fixture tier): hermetic tests
+  // never touch cgroupfs; the strict-cgroup real-bridge test below prepares
+  // and uses its own containment.
+  isolation: { mode: "test-process-group" },
+});
 const LIMITS = { timeoutMs: 15_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 };
 const local = (path: string) => `http://127.0.0.1:${port}${path}`;
 
@@ -205,6 +213,7 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: proxy enforcement (pinned tier)",
       binaryPath: BRIDGE,
       allowedHosts: [],
       pinned: true,
+      isolation: { mode: "test-process-group" },
     }, LIMITS);
     expect(out.ok).toBe(false);
     expect(hits).toHaveLength(0);
@@ -321,3 +330,29 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge improves a static LOW_CONFIDENCE s
     expect(after.markdown).toContain("Hydrated marker text");
   }, 60_000);
 });
+
+describe.skipIf(!BRIDGE_PRESENT || !cgroup2Ready())(
+  "real bridge: cgroup memory containment (Gate 1)",
+  () => {
+    let cgroupRoot = "";
+    beforeAll(() => {
+      // cgroup v2 present: preparation failure is a loud test failure,
+      // never a silent skip (no RSS-only downgrade).
+      cgroupRoot = ensureTestCgroup("security");
+    });
+
+    it("strict mode denies loopback and leaves the service alive", async () => {
+      const contained: BrowserGateConfig = {
+        binaryPath: BRIDGE, allowedHosts: ["127.0.0.1"],
+        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 128 * 1024 * 1024 },
+      };
+      const limits = { ...LIMITS, robotsSnapshot: {
+        v: 1 as const, origins: [{ origin: "http://127.0.0.1", allow: [], disallow: [] }],
+      } };
+      const out = await attemptBrowserRender("http://127.0.0.1/", contained, limits);
+      expect(out).toMatchObject({ ok: false });
+      if (!out.ok) expect(["POLICY_DENIED", "NAVIGATION_FAILED"]).toContain(out.code);
+      expect(process.pid).toBeGreaterThan(0);
+    }, 120_000);
+  },
+);

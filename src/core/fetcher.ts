@@ -116,6 +116,8 @@ export interface FetchFailure {
 export type FetchOutcome = FetchSuccess | FetchFailure;
 
 export interface FetchOptions {
+  /** Optional deadline shared with the caller and its policy checks. */
+  signal?: AbortSignal;
   method?: "GET" | "POST";
   body?: string;
   headers?: Record<string, string>;
@@ -303,6 +305,11 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         : ssrfCheck(hostname, undefined, hop));
 
   const controller = new AbortController();
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+  if (options.signal?.aborted) onExternalAbort();
   let timedOutBy: "perHop" | "total" | null = null;
   const totalTimer = setTimeout(() => {
     timedOutBy = "total";
@@ -614,6 +621,7 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
     }
   } finally {
     clearTimeout(totalTimer);
+    options.signal?.removeEventListener("abort", onExternalAbort);
     if (perHopTimer) clearTimeout(perHopTimer);
   }
 }

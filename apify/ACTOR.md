@@ -63,3 +63,16 @@ The same Actor also serves HTTP requests (Server Actor / standby mode). The batc
 - Form submission stays disabled unless the operator enables `POST_FORMS=authorized_only` (single-use HMAC-bound tokens still apply; sensitive forms remain denied).
 - MCP clients (e.g. Kilo Code): point the client at `<server-interface-url>/mcp` with headers `Authorization: Bearer <APIFY_API_TOKEN>` (consumed by the platform) and `X-Api-Key: <EDGEREADER_CLIENT_KEY>`. A copy-paste Kilo Code template and the full hosted-validation checklist are in the repository's `docs/release/HOSTED-VALIDATION.md`.
 - Pricing: no pay-per-event charging is configured in this codebase; runs consume platform usage (compute/storage) billed to the run owner's account. Any future pricing requires measured hosted costs and a separate owner decision.
+
+
+## Optional hybrid image
+
+The default Actor uses the static image. The explicit hybrid build uses
+`apify/Dockerfile.hybrid` and starts `dist/main-hybrid.js`. It requires a
+host allowlist and a delegated cgroup v2 subtree. It permits fallback only for
+successful low-confidence static results. Arbitrary destinations remain
+disabled. A failed containment probe prevents startup.
+
+Apify cgroup delegation and hosted behavior have not been verified. Do not
+enable the hybrid gate on hosted infrastructure until the owner authorizes and
+reviews that validation. See the repository's BOUNDARIES.md for details.
