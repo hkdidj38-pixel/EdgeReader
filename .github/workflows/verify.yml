@@ -107,6 +107,19 @@ jobs:
             rust-test.log
             apify-test.log
           if-no-files-found: error
+      # Annotations survive restricted sandboxes: job logs and artifact
+      # downloads both redirect to blob hosts some sandboxes cannot reach,
+      # but the check-runs annotations API is served from api.github.com.
+      - name: Emit actor lane evidence as annotations
+        if: always()
+        run: |
+          encode() { local m; m="$(cat "$1")"; m="${m//%/%25}"; m="${m//$'\r'/\%0D}"; m="${m//$'\n'/\%0A}"; printf '%s' "$m"; }
+          if [ -f rust-test.log ]; then
+            echo "::error title=CI-EVIDENCE rust tests::$(encode <(tail -c 15000 rust-test.log))"
+          fi
+          if [ -f apify-test.log ]; then
+            echo "::error title=CI-EVIDENCE apify tests (real bridge)::$(encode <(tail -c 30000 apify-test.log))"
+          fi
 
   actor-image:
     name: Actor container build
@@ -245,3 +258,13 @@ jobs:
             bench-512.jsonl
             bench-512.err
           if-no-files-found: error
+      - name: Emit benchmark evidence as annotations
+        if: always()
+        run: |
+          encode() { local m; m="$(cat "$1")"; m="${m//%/%25}"; m="${m//$'\r'/\%0D}"; m="${m//$'\n'/\%0A}"; printf '%s' "$m"; }
+          if [ -f bench-256.jsonl ]; then
+            echo "::error title=CI-EVIDENCE bench 256MiB::$(encode <(cat bench-256.jsonl))"
+          fi
+          if [ -f bench-512.jsonl ]; then
+            echo "::error title=CI-EVIDENCE bench 512MiB::$(encode <(cat bench-512.jsonl))"
+          fi
