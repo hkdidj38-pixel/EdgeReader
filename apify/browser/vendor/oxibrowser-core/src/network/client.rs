@@ -143,7 +143,57 @@ impl wreq::cookie::CookieStore for JarCookieStore {
 /// (uppercasing is the implementor's contract) and the target URL.
 /// Returning false denies the request with a NetworkError (fail closed).
 pub trait RequestPolicy: Send + Sync + std::fmt::Debug {
+    /// Evaluate and account for one initial transport request.
     fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool;
+
+    /// Redirects are independent requests and must be counted separately.
+    /// Embedders that do not need distinct redirect accounting inherit the
+    /// conservative original behavior.
+    fn evaluate_redirect(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
+        self.evaluate(method, url, headers)
+    }
+
+    /// Account decoded response bytes. The default keeps upstream embedders
+    /// source-compatible and leaves accounting disabled when no policy exists.
+    fn account_decoded_response_bytes(&self, _bytes: usize) -> bool {
+        true
+    }
+
+    /// Mark a per-response hard cap failure in the shared attempt budget.
+    fn response_limit_exceeded(&self) {}
+
+    /// Release the in-flight request slot on body completion/cancellation.
+    fn request_finished(&self) {}
+
+    /// True when a request was denied because a hard attempt budget was hit.
+    fn resource_limit_exceeded(&self) -> bool {
+        false
+    }
+
+    /// True when a request was rejected by destination/method/credential policy.
+    fn policy_denied(&self) -> bool {
+        false
+    }
+}
+
+struct RequestFinishedGuard(Option<Arc<dyn RequestPolicy>>);
+
+impl RequestFinishedGuard {
+    fn new(policy: Option<Arc<dyn RequestPolicy>>) -> Self {
+        Self(policy)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RequestFinishedGuard {
+    fn drop(&mut self) {
+        if let Some(policy) = self.0.take() {
+            policy.request_finished();
+        }
+    }
 }
 
 pub struct HttpClient {
@@ -166,49 +216,47 @@ pub struct ChallengeOutcome {
 }
 
 impl HttpClient {
-    /// Read a response body with a streaming byte cap.
-    ///
-    /// Avoids loading the entire body into memory: keeps at most `max_bytes`
-    /// plus one network chunk resident at any time. Returns the body
-    /// as raw bytes plus a `truncated` flag. Callers that need a
-    /// `String` should apply their own lossy/text conversion after
-    /// charset detection.
+    /// Read a response body with a strict streaming byte cap. On overflow the
+    /// stream is dropped (cancelling the request) and no partial body is
+    /// returned as a successful response. Bytes are counted after wreq content
+    /// decoding, so compressed expansion is included in the shared budget.
     pub(crate) async fn read_body_limited(
+        &self,
         response: Response,
         max_bytes: usize,
-    ) -> Result<(Vec<u8>, bool)> {
-        // Stream the body chunk-by-chunk, stopping as soon as `max_bytes` is
-        // reached. This avoids buffering an oversized body in memory even when
-        // the server omits or falsifies `Content-Length` (true incremental
-        // back-pressure, not a post-hoc truncate). Returns the bytes read plus
-        // a `truncated` flag.
+    ) -> Result<Vec<u8>> {
         use futures::StreamExt;
 
-        let mut buf: Vec<u8> = Vec::new();
-        let mut truncated = false;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| CoreError::NetworkError(e.to_string()))?;
-            let remaining = max_bytes.saturating_sub(buf.len());
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            if chunk.len() <= remaining {
+        let policy = self.request_policy.clone();
+        let _request_guard = RequestFinishedGuard::new(policy.clone());
+        let result = async {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| CoreError::NetworkError(e.to_string()))?;
+                if policy
+                    .as_ref()
+                    .is_some_and(|p| !p.account_decoded_response_bytes(chunk.len()))
+                {
+                    return Err(CoreError::ResourceLimitExceeded(
+                        "aggregate decoded response bytes".into(),
+                    ));
+                }
+                if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+                    if let Some(policy) = &policy {
+                        policy.response_limit_exceeded();
+                    }
+                    return Err(CoreError::ResourceLimitExceeded(
+                        "response body byte limit".into(),
+                    ));
+                }
                 buf.extend_from_slice(&chunk);
-            } else {
-                buf.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-                break;
             }
+            Ok(buf)
         }
-        if truncated {
-            tracing::warn!(
-                max_bytes,
-                "response body truncated at size limit (streamed)"
-            );
-        }
-        Ok((buf, truncated))
+        .await;
+
+        result
     }
 
     /// Build a new HTTP client from browser config.
@@ -249,29 +297,26 @@ impl HttpClient {
             // wreq consults it for every request (including internal
             // redirect hops, which never pass through this wrapper) and
             // feeds every response's Set-Cookie back into it. The redirect
-            // policy stays SSRF-only.
+            // hook also invokes the shared request policy per hop.
             .redirect(wreq::redirect::Policy::custom(move |attempt| {
                 let url = match Url::parse(&attempt.uri.to_string()) {
                     Ok(u) => u,
-                    Err(_) => return attempt.stop(),
+                    Err(_) => return attempt.error("invalid redirect URL"),
                 };
-                if !check_url_ssrf(&url, &redirect_filter) {
-                    tracing::warn!("SSRF blocked: redirect to {} rejected (blocked IP)", url);
-                    return attempt.stop();
-                }
-                // OX cycle-4: per-hop request-policy evaluation. Method
-                // invariant: with a policy installed the bridge admits
-                // only GET/HEAD initial requests, and wreq preserves
-                // GET/HEAD across 301/302/303 (307/308 preserve as-is),
-                // so evaluating the hop as GET is sound under the hook.
+                // Every hop is charged before other policy checks so denied
+                // redirects cannot evade the attempt ledger.
                 if let Some(policy) = &redirect_policy_hook
-                    && !policy.evaluate("GET", &url, &[])
+                    && !policy.evaluate_redirect("GET", &url, &[])
                 {
                     tracing::warn!("request policy blocked redirect to {}", url);
-                    // Error (not stop): a denied hop must fail the request,
-                    // never surface the 3xx response as a successful page.
                     return attempt.error("request policy denied redirect");
                 }
+                if !check_url_ssrf(&url, &redirect_filter) {
+                    tracing::warn!("SSRF blocked: redirect to {} rejected (blocked IP)", url);
+                    return attempt.error("SSRF blocked redirect");
+                }
+                // The bridge admits only GET/HEAD initial requests, and
+                // wreq preserves GET/HEAD semantics across redirect statuses.
                 attempt.follow()
             }));
         // OX cycle-4: with a request policy installed, wreq's cookie
@@ -334,11 +379,44 @@ impl HttpClient {
         if let Some(policy) = &self.request_policy
             && !policy.evaluate(method, url, headers)
         {
-            return Err(CoreError::NetworkError(format!(
-                "request policy denied: {method} {url}"
-            )));
+            return Err(if policy.resource_limit_exceeded() {
+                CoreError::ResourceLimitExceeded("request policy budget".into())
+            } else {
+                CoreError::NetworkError(format!(
+                    "request policy denied: {method} {url}"
+                ))
+            });
         }
         Ok(())
+    }
+
+    /// Dispatch a previously policy-checked request and release its slot if
+    /// connection setup or response-header processing fails.
+    async fn send_request(&self, request: wreq::RequestBuilder) -> Result<Response> {
+        let mut request_guard = RequestFinishedGuard::new(self.request_policy.clone());
+        match request.send().await {
+            Ok(response) => {
+                // The response body reader (or explicit cancellation) now owns
+                // release. Keeping this guard armed until headers arrive makes
+                // request dispatch cancellation-safe.
+                request_guard.disarm();
+                Ok(response)
+            }
+            Err(error) => Err(CoreError::NetworkError(error.to_string())),
+        }
+    }
+
+    /// Current per-response decoded body cap.
+    pub(crate) fn max_response_body_bytes(&self) -> usize {
+        self.config.max_response_body_bytes
+    }
+
+    /// Explicitly cancel an unread response and release its request slot.
+    pub(crate) fn cancel_response(&self, response: Response) {
+        drop(response);
+        if let Some(policy) = &self.request_policy {
+            policy.request_finished();
+        }
     }
 
     /// Store all Set-Cookie headers from a response.
@@ -381,10 +459,7 @@ impl HttpClient {
         let mut request = self.client.get(url.as_str());
         request = apply_request_overrides(request, ov);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let response = self.send_request(request).await?;
 
         tracing::debug!(url = %url, status = response.status().as_u16(), "HTTP response received");
 
@@ -422,13 +497,13 @@ impl HttpClient {
         use wreq::header::{HeaderName, HeaderValue};
 
         self.check_ssrf(url)?;
-        self.check_request_policy(method, url, headers)?;
-
-        tracing::debug!(url = %url, method = %method, "HTTP request started");
 
         let method_upper = method.trim().to_ascii_uppercase();
         let method_obj = Method::from_bytes(method_upper.as_bytes())
             .map_err(|e| CoreError::NetworkError(format!("invalid method {method:?}: {e}")))?;
+        self.check_request_policy(method, url, headers)?;
+
+        tracing::debug!(url = %url, method = %method, "HTTP request started");
         let mut req_builder = self.client.request(method_obj, url.as_str());
 
         for (k, v) in headers {
@@ -444,10 +519,7 @@ impl HttpClient {
             req_builder = req_builder.body(bytes);
         }
 
-        let response = req_builder
-            .send()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let response = self.send_request(req_builder).await?;
 
         tracing::debug!(
             url = %url,
@@ -510,6 +582,7 @@ impl HttpClient {
 
         match auth_header {
             Some(auth) => {
+                self.cancel_response(response);
                 let mut headers2: Vec<(String, String)> = headers
                     .iter()
                     .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
@@ -631,17 +704,22 @@ impl HttpClient {
         let resp = self
             .request(url, "OPTIONS", &preflight_headers, None)
             .await?;
-        let h = resp.headers();
-        let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
-        let result = crate::network::cors::validate_preflight(
-            method,
-            request_headers,
-            get("access-control-allow-origin"),
-            get("access-control-allow-methods"),
-            get("access-control-allow-headers"),
-            get("access-control-allow-credentials"),
-            false,
-        );
+        let result = {
+            let h = resp.headers();
+            let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
+            crate::network::cors::validate_preflight(
+                method,
+                request_headers,
+                get("access-control-allow-origin"),
+                get("access-control-allow-methods"),
+                get("access-control-allow-headers"),
+                get("access-control-allow-credentials"),
+                false,
+            )
+        };
+        let _ = self
+            .read_body_limited(resp, self.config.max_response_body_bytes)
+            .await?;
         if result == crate::network::cors::PreflightResult::Denied {
             return Err(CoreError::NetworkError(format!(
                 "CORS preflight failed for {method} {url}"
@@ -679,10 +757,7 @@ impl HttpClient {
             let status = response.status().as_u16();
             let headers = Self::response_headers(&response);
             let max = self.config.max_response_body_bytes;
-            let (buf, truncated) = Self::read_body_limited(response, max).await?;
-            if truncated {
-                tracing::warn!(url = %url, max_bytes = max, "response body truncated at size limit");
-            }
+            let buf = self.read_body_limited(response, max).await?;
             let body = String::from_utf8_lossy(&buf).into_owned();
             let detected = challenge::detect(status, &headers, &body);
             let is_challenge = detected.is_some();
@@ -787,10 +862,7 @@ impl HttpClient {
                     }
                 }
 
-                let response = req_builder
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+                let response = self.send_request(req_builder).await?;
 
                 self.store_response_cookies(&effective_url, &response);
                 Ok(response)
@@ -837,10 +909,7 @@ impl HttpClient {
             .map(|s| s.to_string());
 
         let max = self.config.max_response_body_bytes;
-        let (buf, truncated) = Self::read_body_limited(response, max).await?;
-        if truncated {
-            tracing::warn!(url = %url, max_bytes = max, "response body truncated at size limit");
-        }
+        let buf = self.read_body_limited(response, max).await?;
 
         Ok(crate::encoding::decode_html(&buf, content_type.as_deref()))
     }
@@ -861,10 +930,7 @@ impl HttpClient {
     ) -> Result<Vec<u8>> {
         let response = self.fetch_with_overrides(url, ov).await?;
         let max = self.config.max_response_body_bytes;
-        let (buf, truncated) = Self::read_body_limited(response, max).await?;
-        if truncated {
-            tracing::warn!(url = %url, max_bytes = max, "response body truncated at size limit");
-        }
+        let buf = self.read_body_limited(response, max).await?;
         Ok(buf)
     }
 
@@ -892,14 +958,7 @@ impl HttpClient {
             .unwrap_or_default();
         let final_url = response.uri().to_string();
         let max = self.config.max_response_body_bytes;
-        let (body, truncated) = Self::read_body_limited(response, max).await?;
-        if truncated {
-            tracing::warn!(
-                url = %url,
-                max_bytes = max,
-                "sub-resource body truncated at size limit"
-            );
-        }
+        let body = self.read_body_limited(response, max).await?;
         Ok(FetchedResource {
             status,
             headers,
@@ -942,10 +1001,7 @@ impl HttpClient {
         let mut request = self.client.post(url.as_str()).body(body);
         request = apply_request_overrides(request, ov);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let response = self.send_request(request).await?;
 
         self.store_response_cookies(url, &response);
 
@@ -972,10 +1028,7 @@ impl HttpClient {
         let mut request = self.client.post(url.as_str()).json(json);
         request = apply_request_overrides(request, ov);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let response = self.send_request(request).await?;
 
         self.store_response_cookies(url, &response);
 
@@ -1002,10 +1055,7 @@ impl HttpClient {
         let mut request = self.client.post(url.as_str()).form(form);
         request = apply_request_overrides(request, ov);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let response = self.send_request(request).await?;
 
         self.store_response_cookies(url, &response);
 

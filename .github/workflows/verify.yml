@@ -81,23 +81,38 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build golang-go libfontconfig1-dev libclang-dev clang
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Verify the reviewed OxiBrowser patch is the resolved dependency
+        run: node scripts/check-browser-vendor-patch.mjs
+      - name: Rust formatting checks
+        run: |
+          set -o pipefail
+          cargo fmt --check --manifest-path apify/browser/Cargo.toml 2>&1 | tee rustfmt-bridge.log
+          cargo fmt --check --manifest-path apify/browser/vendor/oxibrowser-core/Cargo.toml 2>&1 | tee rustfmt-vendor.log
+      - name: Rust Clippy (locked, all bridge targets)
+        run: |
+          set -o pipefail
+          cargo clippy --locked --manifest-path apify/browser/Cargo.toml --all-targets -- -D warnings 2>&1 | tee rust-clippy.log
       - name: Build browser bridge (locked)
         run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
       - name: Rust bridge tests (locked, actual binary tests)
         run: |
           set -o pipefail
           cargo test --release --locked --manifest-path apify/browser/Cargo.toml 2>&1 | tee rust-test.log
-      - name: Actor tests (real bridge binary)
+      - name: Actor tests (real bridge binary; browser security skips forbidden)
         run: |
           set -o pipefail
+          test -x "$EDGEREADER_BROWSER_BINARY"
           test -f /sys/fs/cgroup/cgroup.controllers
           grep -qw memory /sys/fs/cgroup/cgroup.controllers
           sudo -n true
           npm --prefix apify test 2>&1 | tee apify-test.log
+          (cd apify && ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json) 2>&1 | tee browser-security-test.log
+          node scripts/assert-browser-security-results.mjs browser-security-results.json
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
+          EDGEREADER_REQUIRE_BROWSER_SECURITY: "1"
       - run: npm --prefix apify run build
       # Test logs as artifacts: raw job logs are not fetchable from every
       # sandbox (blob-storage redirect), but artifacts come via the API.
@@ -107,8 +122,13 @@ jobs:
         with:
           name: actor-lane-evidence
           path: |
+            rustfmt-bridge.log
+            rustfmt-vendor.log
+            rust-clippy.log
             rust-test.log
             apify-test.log
+            browser-security-test.log
+            browser-security-results.json
           if-no-files-found: error
       # Annotations survive restricted sandboxes: job logs and artifact
       # downloads both redirect to blob hosts some sandboxes cannot reach,
@@ -125,6 +145,9 @@ jobs:
           fi
           if [ -f apify-test.log ]; then
             echo "::error title=CI-EVIDENCE apify tests (real bridge)::$(encode <(tail -c 2500 apify-test.log))"
+          fi
+          if [ -f browser-security-results.json ]; then
+            echo "::notice title=CI-EVIDENCE required browser-security counts::$(encode browser-security-results.json)"
           fi
 
   actor-image:

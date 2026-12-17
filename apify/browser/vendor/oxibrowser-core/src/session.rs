@@ -695,11 +695,9 @@ fn handle_fetch_requests(
                                     .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                                     .map(|(_, v)| HttpClient::mime_without_params(v))
                                     .unwrap_or_default();
-                                let (resp_body, truncated) =
-                                    match HttpClient::read_body_limited(response, max_body_bytes)
-                                        .await
-                                    {
-                                        Ok((buf, truncated)) => (buf, truncated),
+                                let resp_body =
+                                    match http_client.read_body_limited(response, max_body_bytes).await {
+                                        Ok(buf) => buf,
                                         Err(e) => {
                                             fail_record(&network_log, Some(status));
                                             let _ = response_tx.send(FetchResponseMsg {
@@ -715,13 +713,6 @@ fn handle_fetch_requests(
                                             return;
                                         }
                                     };
-                                if truncated {
-                                    tracing::warn!(
-                                        url = %resp_url,
-                                        max_bytes = max_body_bytes,
-                                        "fetch body truncated"
-                                    );
-                                }
                                 let body_len = resp_body.len() as u64;
                                 let body = String::from_utf8_lossy(&resp_body).into_owned();
 
@@ -1122,6 +1113,7 @@ impl Session {
 
         // Check for HTTP errors
         if status >= 400 {
+            self.http_client.cancel_response(response);
             return Err(CoreError::HttpError {
                 status,
                 message: format!("HTTP {} for {}", status, parsed),
@@ -1141,10 +1133,7 @@ impl Session {
             .to_string();
         let response_headers = HttpClient::response_headers(&response);
         let max = self.config.max_response_body_bytes;
-        let (bytes, truncated) = HttpClient::read_body_limited(response, max).await?;
-        if truncated {
-            tracing::warn!(final_url = %final_url, max_bytes = max, "navigate body truncated");
-        }
+        let bytes = self.http_client.read_body_limited(response, max).await?;
 
         // Download handling: a `Content-Disposition: attachment` response (or
         // a non-HTML content type with a download dir configured) is saved to
@@ -1528,10 +1517,7 @@ impl Session {
                 .unwrap_or("text/html")
                 .to_string();
             let max = self.config.max_response_body_bytes;
-            let (bytes, truncated) = HttpClient::read_body_limited(response, max).await?;
-            if truncated {
-                tracing::warn!(url = %url, max_bytes = max, "history body truncated");
-            }
+            let bytes = self.http_client.read_body_limited(response, max).await?;
             let html = crate::encoding::decode_html(&bytes, Some(&ct_header));
             self.record_document_fetch(
                 &url,
@@ -1577,10 +1563,7 @@ impl Session {
                 .unwrap_or("text/html")
                 .to_string();
             let max = self.config.max_response_body_bytes;
-            let (bytes, truncated) = HttpClient::read_body_limited(response, max).await?;
-            if truncated {
-                tracing::warn!(url = %url, max_bytes = max, "history body truncated");
-            }
+            let bytes = self.http_client.read_body_limited(response, max).await?;
             let html = crate::encoding::decode_html(&bytes, Some(&ct_header));
             self.record_document_fetch(
                 &url,
@@ -1624,10 +1607,7 @@ impl Session {
                 .unwrap_or("text/html")
                 .to_string();
             let max = self.config.max_response_body_bytes;
-            let (bytes, truncated) = HttpClient::read_body_limited(response, max).await?;
-            if truncated {
-                tracing::warn!(url = %url, max_bytes = max, "reload body truncated");
-            }
+            let bytes = self.http_client.read_body_limited(response, max).await?;
             let html = crate::encoding::decode_html(&bytes, Some(&ct_header));
             self.record_document_fetch(
                 url,
@@ -1704,10 +1684,10 @@ impl Session {
 
         let final_url = Url::parse(&response.uri().to_string()).unwrap_or_else(|_| parsed.clone());
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| CoreError::NetworkError(e.to_string()))?;
+        let bytes = self
+            .http_client
+            .read_body_limited(response, self.config.max_response_body_bytes)
+            .await?;
 
         let html = crate::encoding::decode_html(&bytes, Some(&ct));
 

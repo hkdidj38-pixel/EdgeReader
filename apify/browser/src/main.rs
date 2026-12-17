@@ -37,7 +37,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use oxibrowser_core::Browser;
 use oxibrowser_core::config::BrowserConfig;
@@ -413,15 +414,173 @@ fn origin_of(url: &Url) -> String {
     }
 }
 
+const HARD_MAX_NETWORK_REQUESTS: usize = 128;
+const HARD_MAX_REDIRECTS: usize = 20;
+const HARD_MAX_CONCURRENT_REQUESTS: usize = 16;
+const HARD_MAX_AGGREGATE_BYTES: usize = 8 * 1024 * 1024;
+const FAILURE_NONE: u8 = 0;
+const FAILURE_RESOURCE_LIMIT: u8 = 1;
+const FAILURE_POLICY_DENIED: u8 = 2;
+const FAILURE_DEADLINE: u8 = 3;
+
+/// One immutable attempt deadline and atomic accounting ledger, shared by the
+/// bridge request-policy hook and every proxy connection. The TLS proxy counts
+/// wire bytes conservatively (TLS framing and request headers included); body
+/// readers separately count decompressed bytes.
+#[derive(Debug)]
+struct AttemptNetworkBudget {
+    deadline: Instant,
+    max_requests: usize,
+    max_redirects: usize,
+    max_concurrent: usize,
+    max_encoded_bytes: usize,
+    max_decoded_bytes: usize,
+    requests: AtomicUsize,
+    redirects: AtomicUsize,
+    concurrent: AtomicUsize,
+    encoded_bytes: AtomicUsize,
+    decoded_bytes: AtomicUsize,
+    failure: AtomicU8,
+}
+
+impl AttemptNetworkBudget {
+    fn new(timeout: Duration, max_response_bytes: usize) -> Arc<Self> {
+        let aggregate = max_response_bytes
+            .saturating_mul(8)
+            .min(HARD_MAX_AGGREGATE_BYTES);
+        Arc::new(Self {
+            deadline: Instant::now() + timeout,
+            max_requests: HARD_MAX_NETWORK_REQUESTS,
+            max_redirects: HARD_MAX_REDIRECTS,
+            max_concurrent: HARD_MAX_CONCURRENT_REQUESTS,
+            max_encoded_bytes: aggregate,
+            max_decoded_bytes: aggregate,
+            requests: AtomicUsize::new(0),
+            redirects: AtomicUsize::new(0),
+            concurrent: AtomicUsize::new(0),
+            encoded_bytes: AtomicUsize::new(0),
+            decoded_bytes: AtomicUsize::new(0),
+            failure: AtomicU8::new(FAILURE_NONE),
+        })
+    }
+
+    fn fail(&self, reason: u8) {
+        let _ = self.failure.compare_exchange(
+            FAILURE_NONE,
+            reason,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn check_deadline(&self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.fail(FAILURE_DEADLINE);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn reserve(counter: &AtomicUsize, max: usize, amount: usize) -> bool {
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_add(amount);
+            if next > max {
+                return false;
+            }
+            match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn begin_request(&self) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        let request = self.requests.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if request > self.max_requests {
+            self.fail(FAILURE_RESOURCE_LIMIT);
+            return false;
+        }
+        let active = self.concurrent.fetch_add(1, Ordering::SeqCst);
+        if active >= self.max_concurrent {
+            self.concurrent.fetch_sub(1, Ordering::SeqCst);
+            self.fail(FAILURE_RESOURCE_LIMIT);
+            return false;
+        }
+        true
+    }
+
+    fn begin_redirect(&self) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        let request = self.requests.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let redirect = self.redirects.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if request > self.max_requests || redirect > self.max_redirects {
+            self.fail(FAILURE_RESOURCE_LIMIT);
+            return false;
+        }
+        true
+    }
+
+    fn request_finished(&self) {
+        let _ = self.concurrent.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |active| Some(active.saturating_sub(1)),
+        );
+    }
+
+    fn account_encoded(&self, bytes: usize) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        if !Self::reserve(&self.encoded_bytes, self.max_encoded_bytes, bytes) {
+            self.fail(FAILURE_RESOURCE_LIMIT);
+            return false;
+        }
+        true
+    }
+
+    fn account_decoded(&self, bytes: usize) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        if !Self::reserve(&self.decoded_bytes, self.max_decoded_bytes, bytes) {
+            self.fail(FAILURE_RESOURCE_LIMIT);
+            return false;
+        }
+        true
+    }
+
+    fn code(&self) -> Option<&'static str> {
+        match self.failure.load(Ordering::SeqCst) {
+            FAILURE_RESOURCE_LIMIT => Some("RESOURCE_LIMIT_EXCEEDED"),
+            FAILURE_POLICY_DENIED => Some("POLICY_DENIED"),
+            FAILURE_DEADLINE => Some("TIMEOUT"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BridgeRequestPolicy {
     pinned: bool,
     allowed_hosts: Vec<String>,
     robots: Option<RobotsSnapshotIn>,
+    budget: Arc<AttemptNetworkBudget>,
 }
 
-impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
-    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
+impl BridgeRequestPolicy {
+    fn policy_allows(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
         let m = method.trim().to_ascii_uppercase();
         if m != "GET" && m != "HEAD" {
             return false;
@@ -432,9 +591,6 @@ impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
         if !url.username().is_empty() || url.password().is_some() {
             return false;
         }
-        // Credential headers are denied at the policy boundary (the
-        // cookie provider is also detached under a policy): page JS
-        // must not smuggle Cookie/Authorization through fetch/XHR.
         if headers.iter().any(|(name, _)| {
             let n = name.trim().to_ascii_lowercase();
             n == "cookie" || n == "authorization" || n == "proxy-authorization"
@@ -442,10 +598,7 @@ impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
             return false;
         }
         let host = host_of(url);
-        if host.is_empty() {
-            return false;
-        }
-        if !self.allowed_hosts.iter().any(|h| h == &host) {
+        if host.is_empty() || !self.allowed_hosts.iter().any(|h| h == &host) {
             return false;
         }
         if self.pinned {
@@ -457,6 +610,56 @@ impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
             }
         }
         self.robots_allows_url(url)
+    }
+}
+
+impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
+    fn evaluate(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
+        if !self.budget.begin_request() {
+            return false;
+        }
+        if !self.policy_allows(method, url, headers) {
+            // The first policy evaluation is the top-level navigation: report
+            // its denial to the bridge caller. Later denied subresources are
+            // failed individually and must not poison an otherwise valid page.
+            if self.budget.requests.load(Ordering::SeqCst) == 1 {
+                self.budget.fail(FAILURE_POLICY_DENIED);
+            }
+            self.budget.request_finished();
+            return false;
+        }
+        true
+    }
+
+    fn evaluate_redirect(&self, method: &str, url: &Url, headers: &[(String, String)]) -> bool {
+        if !self.budget.begin_redirect() {
+            return false;
+        }
+        if !self.policy_allows(method, url, headers) {
+            self.budget.fail(FAILURE_POLICY_DENIED);
+            return false;
+        }
+        true
+    }
+
+    fn account_decoded_response_bytes(&self, bytes: usize) -> bool {
+        self.budget.account_decoded(bytes)
+    }
+
+    fn response_limit_exceeded(&self) {
+        self.budget.fail(FAILURE_RESOURCE_LIMIT);
+    }
+
+    fn request_finished(&self) {
+        self.budget.request_finished();
+    }
+
+    fn resource_limit_exceeded(&self) -> bool {
+        self.budget.code() == Some("RESOURCE_LIMIT_EXCEEDED")
+    }
+
+    fn policy_denied(&self) -> bool {
+        self.budget.code() == Some("POLICY_DENIED")
     }
 }
 
@@ -481,7 +684,7 @@ impl BridgeRequestPolicy {
     }
 }
 
-const HARD_MAX_PROXY_REQUESTS: usize = 256;
+const HARD_MAX_PROXY_CONNECTIONS: usize = 256;
 
 #[derive(Clone)]
 struct ProxyPolicy {
@@ -492,11 +695,11 @@ struct ProxyPolicy {
     /// this to [80, 443] (never request-controlled); fixtures may list their
     /// ephemeral listener port explicitly (F7).
     allowed_ports: Vec<u16>,
-    /// OX cycle-4: hard cap on proxy-handled connections per bridge
-    /// process (navigation + subresources + JS fetch storms). Excess
-    /// connections receive 403 without dialing.
-    max_requests: usize,
-    request_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Independent socket-accept cap; logical HTTP requests are accounted by
+    /// the attempt-scoped RequestPolicy and are not inferred from connections.
+    max_connections: usize,
+    connection_count: Arc<AtomicUsize>,
+    budget: Option<Arc<AttemptNetworkBudget>>,
 }
 
 /// Resolve once, classify every address (pinned tier), dial the first validated.
@@ -524,6 +727,21 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
         return None;
     }
     ips.first().map(|ip| SocketAddr::new(*ip, port))
+}
+
+async fn resolve_proxy_destination(host: &str, port: u16, policy: &ProxyPolicy) -> Option<SocketAddr> {
+    if let Some(budget) = &policy.budget {
+        let remaining = budget.remaining();
+        if remaining.is_zero() {
+            budget.check_deadline();
+            return None;
+        }
+        tokio::time::timeout(remaining, resolve_and_pin(host, port, policy))
+            .await
+            .ok()?
+    } else {
+        resolve_and_pin(host, port, policy).await
+    }
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
@@ -573,6 +791,7 @@ async fn tunnel_capped(
     upstream: &mut TcpStream,
     cap_up: usize,
     cap_down: usize,
+    budget: Option<&AttemptNetworkBudget>,
 ) {
     let mut up = 0usize;
     let mut down = 0usize;
@@ -585,7 +804,17 @@ async fn tunnel_capped(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         up += n;
-                        if up > cap_up || upstream.write_all(&cbuf[..n]).await.is_err() { break; }
+                        if up > cap_up {
+                            if let Some(budget) = budget {
+                                budget.fail(FAILURE_RESOURCE_LIMIT);
+                            }
+                            break;
+                        }
+                        if budget.is_some_and(|b| !b.account_encoded(n))
+                            || upstream.write_all(&cbuf[..n]).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -594,7 +823,17 @@ async fn tunnel_capped(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         down += n;
-                        if down > cap_down || client.write_all(&ubuf[..n]).await.is_err() { break; }
+                        if down > cap_down {
+                            if let Some(budget) = budget {
+                                budget.fail(FAILURE_RESOURCE_LIMIT);
+                            }
+                            break;
+                        }
+                        if budget.is_some_and(|b| !b.account_encoded(n))
+                            || client.write_all(&ubuf[..n]).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -603,13 +842,16 @@ async fn tunnel_capped(
 }
 
 async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
-    // OX cycle-4: count every connection (denied ones included) so a
-    // request storm is capped regardless of destination policy outcome.
+    if policy.budget.as_ref().is_some_and(|b| !b.check_deadline()) {
+        return;
+    }
+    // Count every accepted connection (including denied ones) as a secondary
+    // socket-level defense; logical requests have their own shared ledger.
     let n = policy
-        .request_count
+        .connection_count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
-    if n > policy.max_requests {
+    if n > policy.max_connections {
         write_forbidden(&mut client).await;
         return;
     }
@@ -630,10 +872,21 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
             }
         }
     };
-    if tokio::time::timeout(Duration::from_secs(5), read_head)
-        .await
-        .is_err()
+    let header_timeout = policy
+        .budget
+        .as_ref()
+        .map(|b| b.remaining().min(Duration::from_secs(5)))
+        .unwrap_or(Duration::from_secs(5));
+    if header_timeout.is_zero()
+        || tokio::time::timeout(header_timeout, read_head).await.is_err()
         || head.is_empty()
+    {
+        return;
+    }
+    if policy
+        .budget
+        .as_ref()
+        .is_some_and(|b| !b.account_encoded(head.len()))
     {
         return;
     }
@@ -657,12 +910,16 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
             write_forbidden(&mut client).await;
             return;
         };
-        let Some(addr) = resolve_and_pin(&host, port, &policy).await else {
+        let Some(addr) = resolve_proxy_destination(&host, port, &policy).await else {
             write_forbidden(&mut client).await;
             return;
         };
-        let upstream =
-            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await;
+        let connect_timeout = policy
+            .budget
+            .as_ref()
+            .map(|b| b.remaining().min(Duration::from_secs(10)))
+            .unwrap_or(Duration::from_secs(10));
+        let upstream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await;
         let mut upstream = match upstream {
             Ok(Ok(s)) => s,
             _ => {
@@ -688,6 +945,7 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
                 .max_response_bytes
                 .saturating_mul(2)
                 .saturating_add(64 * 1024),
+            policy.budget.as_deref(),
         )
         .await;
         return;
@@ -734,12 +992,17 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
     }
     let host = host_of(&url);
     let port = url.port().unwrap_or(80);
-    let Some(addr) = resolve_and_pin(&host, port, &policy).await else {
+    let Some(addr) = resolve_proxy_destination(&host, port, &policy).await else {
         write_forbidden(&mut client).await;
         return;
     };
+    let connect_timeout = policy
+        .budget
+        .as_ref()
+        .map(|b| b.remaining().min(Duration::from_secs(10)))
+        .unwrap_or(Duration::from_secs(10));
     let mut upstream =
-        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
             Ok(Ok(s)) => s,
             _ => {
                 write_forbidden(&mut client).await;
@@ -775,6 +1038,13 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
         req_head.push_str(&format!("Host: {}\r\n", host));
     }
     req_head.push_str("Connection: close\r\n\r\n");
+    if policy
+        .budget
+        .as_ref()
+        .is_some_and(|b| !b.account_encoded(req_head.len()))
+    {
+        return;
+    }
     if upstream.write_all(req_head.as_bytes()).await.is_err() {
         return;
     }
@@ -786,23 +1056,54 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
         &mut upstream,
         256 * 1024,
         policy.max_response_bytes.saturating_add(64 * 1024),
+        policy.budget.as_deref(),
     )
     .await;
 }
 
-async fn start_proxy(policy: ProxyPolicy) -> Option<u16> {
+struct ProxyServer {
+    port: u16,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProxyServer {
+    async fn shutdown(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ProxyServer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
     let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
     let port = listener.local_addr().ok()?.port();
     let policy = Arc::new(policy);
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let p = policy.clone();
-            tokio::spawn(async move {
-                handle_proxy_conn(stream, p).await;
-            });
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let p = policy.clone();
+                        connections.spawn(async move { handle_proxy_conn(stream, p).await; });
+                    }
+                    Err(_) => break,
+                },
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
         }
+        // Dropping the JoinSet aborts every accepted connection handler.
     });
-    Some(port)
+    Some(ProxyServer { port, task: Some(task) })
 }
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -952,7 +1253,9 @@ fn serialize_bounded(
 fn map_core_error(err: &CoreError) -> &'static str {
     match err {
         CoreError::ConnectionTimeout(_) | CoreError::JsTimeout(_) => "TIMEOUT",
-        CoreError::JsRuntimeLimit(_) => "RESOURCE_LIMIT_EXCEEDED",
+        CoreError::JsRuntimeLimit(_) | CoreError::ResourceLimitExceeded(_) => {
+            "RESOURCE_LIMIT_EXCEEDED"
+        }
         _ => "NAVIGATION_FAILED",
     }
 }
@@ -965,7 +1268,8 @@ async fn run(req: Request) -> String {
     let timeout = Duration::from_millis(req.timeout_ms);
     let pinned = req.enforce_pinned == Some(true);
 
-    let proxy_port = start_proxy(ProxyPolicy {
+    let budget = AttemptNetworkBudget::new(timeout, req.max_response_bytes);
+    let proxy = start_proxy(ProxyPolicy {
         allowed_hosts: req
             .allowed_hosts
             .iter()
@@ -978,11 +1282,12 @@ async fn run(req: Request) -> String {
         // Operator-allowlisted fixture hosts are exempt inside
         // resolve_and_pin (ephemeral fixture listeners).
         allowed_ports: vec![80, 443],
-        max_requests: HARD_MAX_PROXY_REQUESTS,
-        request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        max_connections: HARD_MAX_PROXY_CONNECTIONS,
+        connection_count: Arc::new(AtomicUsize::new(0)),
+        budget: Some(budget.clone()),
     })
     .await;
-    let Some(proxy_port) = proxy_port else {
+    let Some(proxy) = proxy else {
         return error_json("INTERNAL", "browser bridge failed");
     };
 
@@ -996,7 +1301,7 @@ async fn run(req: Request) -> String {
         defer_window_globals: true,
         enable_ssrf_filter: pinned,
         accept_invalid_certs: false,
-        proxy: Some(format!("http://127.0.0.1:{}", proxy_port)),
+        proxy: Some(format!("http://127.0.0.1:{}", proxy.port)),
         http_username: None,
         http_password: None,
         cookie_file: None,
@@ -1011,6 +1316,7 @@ async fn run(req: Request) -> String {
                 .map(|h| h.trim().to_ascii_lowercase())
                 .collect(),
             robots: req.robots_snapshot.clone(),
+            budget: budget.clone(),
         })),
         max_sessions: 1,
         default_timeout: timeout,
@@ -1032,20 +1338,39 @@ async fn run(req: Request) -> String {
         ..Default::default()
     };
 
+    let deadline = tokio::time::Instant::from_std(budget.deadline);
     let work = async {
         let browser = Browser::new(config)
             .await
-            .map_err(|_| "NAVIGATION_FAILED")?;
+            .map_err(|_| budget.code().unwrap_or("NAVIGATION_FAILED"))?;
         let session = browser
             .new_session()
             .await
-            .map_err(|_| "NAVIGATION_FAILED")?;
+            .map_err(|_| budget.code().unwrap_or("NAVIGATION_FAILED"))?;
+        let mut guard = session.write().await;
         let result: Result<String, &'static str> = async {
-            let mut guard = session.write().await;
             guard
                 .navigate(parsed.as_str())
                 .await
-                .map_err(|e| map_core_error(&e))?;
+                .map_err(|e| budget.code().unwrap_or_else(|| map_core_error(&e)))?;
+            // Observe asynchronous fetch/XHR tasks started by page scripts before
+            // deciding success. A quiet window prevents pending resource-budget
+            // failures from racing the DOM snapshot/serialization response.
+            let mut quiet_since = None;
+            loop {
+                if guard.in_flight_requests() == 0 {
+                    let since = quiet_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= Duration::from_millis(250) {
+                        break;
+                    }
+                } else {
+                    quiet_since = None;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(code) = budget.code() {
+                return Err(code);
+            }
             let final_url = guard
                 .current_url()
                 .map(|u| u.as_str().to_string())
@@ -1058,19 +1383,21 @@ async fn run(req: Request) -> String {
             let snapshot = guard
                 .dom_snapshot()
                 .await
-                .map_err(|e| match map_core_error(&e) {
+                .map_err(|e| budget.code().unwrap_or_else(|| match map_core_error(&e) {
                     "TIMEOUT" => "TIMEOUT",
                     "RESOURCE_LIMIT_EXCEEDED" => "RESOURCE_LIMIT_EXCEEDED",
                     _ => "SERIALIZE_FAILED",
-                })?
+                }))?
                 .ok_or("SERIALIZE_FAILED")?;
+            if let Some(code) = budget.code() {
+                return Err(code);
+            }
             let (html, elements) = serialize_bounded(
                 &snapshot,
                 req.max_serialized_bytes,
                 req.max_dom_nodes,
                 req.max_depth,
             )?;
-            let _ = guard.close().await;
             let line = serde_json::to_string(&OkResponse {
                 version: 1,
                 status: "ok",
@@ -1082,10 +1409,15 @@ async fn run(req: Request) -> String {
             Ok(line)
         }
         .await;
-        result
+        let close_result = guard.close().await;
+        if result.is_ok() && close_result.is_err() {
+            Err("NAVIGATION_FAILED")
+        } else {
+            result
+        }
     };
 
-    match tokio::time::timeout(timeout, work).await {
+    let outcome = match tokio::time::timeout_at(deadline, work).await {
         Ok(Ok(line)) => line,
         Ok(Err(code)) => error_json(
             code,
@@ -1096,8 +1428,13 @@ async fn run(req: Request) -> String {
                 _ => "browser navigation failed",
             },
         ),
-        Err(_) => error_json("TIMEOUT", "browser execution timed out"),
-    }
+        Err(_) => {
+            budget.fail(FAILURE_DEADLINE);
+            error_json("TIMEOUT", "browser execution timed out")
+        }
+    };
+    proxy.shutdown().await;
+    outcome
 }
 
 // OX cycle-5 (G6) heap-isolation note (measured, decision recorded):
@@ -1132,6 +1469,53 @@ mod tests {
     use super::*;
     use oxibrowser_core::js::dom_snapshot::DomNode;
     use std::collections::HashMap;
+
+    #[test]
+    fn attempt_budget_counts_initial_requests_redirects_and_retries() {
+        let mut budget = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        let inner = Arc::get_mut(&mut budget).unwrap();
+        inner.max_requests = 3;
+        inner.max_redirects = 1;
+        assert!(budget.begin_request());
+        budget.request_finished();
+        assert!(budget.begin_redirect());
+        assert!(!budget.begin_redirect());
+        assert_eq!(budget.code(), Some("RESOURCE_LIMIT_EXCEEDED"));
+    }
+
+    #[test]
+    fn attempt_budget_caps_concurrency_and_releases_slots() {
+        let mut budget = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        Arc::get_mut(&mut budget).unwrap().max_concurrent = 2;
+        assert!(budget.begin_request());
+        assert!(budget.begin_request());
+        assert!(!budget.begin_request());
+        budget.request_finished();
+        assert!(budget.begin_request());
+    }
+
+    #[test]
+    fn attempt_budget_caps_encoded_and_decoded_bytes_independently() {
+        let mut budget = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        let inner = Arc::get_mut(&mut budget).unwrap();
+        inner.max_encoded_bytes = 10;
+        inner.max_decoded_bytes = 8;
+        assert!(budget.account_encoded(10));
+        assert!(!budget.account_encoded(1));
+        assert_eq!(budget.code(), Some("RESOURCE_LIMIT_EXCEEDED"));
+
+        let mut decoded = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        Arc::get_mut(&mut decoded).unwrap().max_decoded_bytes = 8;
+        assert!(decoded.account_decoded(8));
+        assert!(!decoded.account_decoded(1));
+    }
+
+    #[test]
+    fn attempt_budget_deadline_is_absolute_and_fail_closed() {
+        let budget = AttemptNetworkBudget::new(Duration::ZERO, 1024);
+        assert!(!budget.begin_request());
+        assert_eq!(budget.code(), Some("TIMEOUT"));
+    }
 
     #[test]
     fn unpinned_requests_are_limited_to_literal_loopback_fixtures() {
@@ -1316,10 +1700,12 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
-            max_requests: 256,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
-        let port = start_proxy(policy).await.unwrap();
+        let proxy_server = start_proxy(policy).await.unwrap();
+        let port = proxy_server.port;
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
             .write_all(
@@ -1358,10 +1744,12 @@ mod tests {
             pinned: false,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
-            max_requests: 256,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
-        let port = start_proxy(policy).await.unwrap();
+        let proxy_server = start_proxy(policy).await.unwrap();
+        let port = proxy_server.port;
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         client
             .write_all(
@@ -1400,8 +1788,9 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![80, 443],
-            max_requests: 256,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
         assert!(resolve_and_pin("93.184.216.34", 22, &policy).await.is_none());
         assert!(resolve_and_pin("93.184.216.34", 8443, &policy).await.is_none());
@@ -1416,8 +1805,9 @@ mod tests {
             pinned: false,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![443],
-            max_requests: 256,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
         assert!(resolve_and_pin("127.0.0.1", 54321, &fixture).await.is_some());
     }
@@ -1444,10 +1834,12 @@ mod tests {
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![443],
-            max_requests: 256,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
-        let port = start_proxy(policy).await.unwrap();
+        let proxy_server = start_proxy(policy).await.unwrap();
+        let port = proxy_server.port;
 
         // CONNECT to the ephemeral origin port: denied (port gate).
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1677,10 +2069,12 @@ mod tests {
             pinned: false,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
-            max_requests: 2,
-            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_connections: 2,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
         };
-        let port = start_proxy(policy).await.unwrap();
+        let proxy_server = start_proxy(policy).await.unwrap();
+        let port = proxy_server.port;
         let mut codes = Vec::new();
         for _ in 0..3 {
             let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
