@@ -11,7 +11,7 @@ An action map lists links and forms with stable references.
 
 The static engine is implemented and active by default.
 It fetches static HTML only.
-It does not execute JavaScript in the production runtime.
+The default static runtime does not execute JavaScript.
 It returns Markdown, metadata, and an action map.
 
 Server mode exposes REST endpoints and one MCP endpoint.
@@ -41,17 +41,17 @@ Batch mode does not use snapshots.
 
 An experimental Rust browser subsystem exists in `apify/browser/`.
 A static-first hybrid router exists in `apify/src/hybrid-router.ts`.
-Production entrypoints do not invoke the hybrid router.
+The static entrypoint does not invoke the hybrid router. An explicit hybrid entrypoint exists.
 The default production image excludes the browser binary.
 Read the [experimental browser](#experimental-browser-oxibrowser) section.
 
 ### Unsupported capabilities
 
-The production runtime does not render JavaScript.
-The production runtime takes no screenshots.
-The production runtime solves no CAPTCHA.
-The production runtime evades no anti-bot control.
-The production runtime does not support WebSocket.
+The default static runtime does not render JavaScript.
+Neither profile provides screenshots.
+Neither profile solves CAPTCHA.
+Neither profile evades anti-bot controls.
+WebSocket is disabled.
 
 ### Hosted capabilities awaiting validation
 
@@ -78,7 +78,7 @@ flowchart TD
     Hybrid[Static-first hybrid router] --> Bridge[Rust OxiBrowser bridge]
     Bridge --> Mediation[Request policy, robots snapshot, enforcing proxy]
   end
-  Server -.->|not wired in production| Experimental
+  Server -.->|explicit hybrid profile only| Experimental
 ```
 
 The server and batch modes share one extraction core.
@@ -95,7 +95,7 @@ That image contains no browser binary and no browser libraries.
 
 ### Prerequisites
 
-Install Node.js 24 or a newer version.
+Install Node.js 24.
 Install the Rust toolchain only to build the browser bridge for tests.
 Do not install Rust for the static server or batch mode.
 
@@ -274,32 +274,30 @@ Read [BOUNDARIES.md](BOUNDARIES.md) for runtime limits.
 - Hosted Apify Standby behavior is not yet validated.
 - No verified Store publication or active billing integration exists.
 
-## Experimental browser: OxiBrowser
+## Optional hybrid profile
 
-The repository contains an experimental Rust browser subsystem.
-Components live in `apify/browser/`, `apify/src/browser-adapter.ts`,
-and `apify/src/hybrid-router.ts`.
-The subsystem is integrated and test-covered.
-Production entrypoints do not invoke the hybrid router.
-The default static image excludes the browser binary.
-Browser execution remains disabled by default.
+The default image is static. Build the separate hybrid image explicitly with
 
-The experimental design includes an optimized release profile.
-It includes bounded DOM construction during parsing and mutation.
-It includes a pre-TLS request policy hook in the HTTP client.
-It includes robots snapshot enforcement for browser requests.
-It includes an enforcing proxy as an independent destination boundary.
-It includes adapter-side RSS monitoring and a concurrency cap of one.
+```bash
+docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid .
+```
 
-State these limits exactly:
+The hybrid entrypoint requires an explicit host allowlist and strict cgroup v2
+delegation. It attempts browser fallback only after a successful static result
+with LOW_CONFIDENCE. The bridge checks each request before TLS and the proxy
+validates the destination address at connection time. Unknown robots origins
+are denied. Arbitrary destinations remain disabled.
 
-- Arbitrary-destination browser execution remains blocked.
-- RSS monitoring is best-effort polling, not a strict memory boundary.
-- Strict JavaScript heap containment remains unresolved.
-- Browser execution is approved only for controlled fixture destinations.
+Set `EDGEREADER_BROWSER_ENABLED=1`, `EDGEREADER_BROWSER_ALLOWED_HOSTS` and
+`EDGEREADER_CGROUP_ROOT` only on an approved, delegated host. See
+[BOUNDARIES.md](BOUNDARIES.md) for the required controls. The hybrid startup
+probe refuses to start without strict containment. Hosted Apify delegation
+has not been verified. Keep the hosted gate disabled until validation is
+authorized and complete.
 
-Do not enable browser gates in production.
-Do not treat the experimental path as a public capability.
+The Dockerfile for the hybrid image is generated from `apify/Dockerfile`.
+Run `node scripts/sync-hybrid-dockerfile.mjs` after changing the source.
+The CI check verifies that both files agree.
 
 ## Development and verification
 

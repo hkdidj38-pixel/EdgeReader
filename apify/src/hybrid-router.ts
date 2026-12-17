@@ -30,6 +30,7 @@ import type { BrowserGateConfig } from "./browser-adapter";
 import { escalateToBrowser, FALLBACK_LIMITATION } from "./browser-fallback";
 import {
   ACTOR_BATCH_TIME_BUDGET_MS,
+  ACTOR_FETCH_LIMITS,
   processUrl,
   type ActorExecution,
   type ActorResultItem,
@@ -54,7 +55,9 @@ export async function processUrlHybrid(
   mode: "static" | "hybrid",
   deps: HybridDeps = {},
 ): Promise<ActorResultItem> {
-  const staticItem = await processUrl(requestedUrl, index, outputFields, deps);
+  const signal = AbortSignal.timeout(deps.fetchLimits?.totalTimeoutMs ?? ACTOR_FETCH_LIMITS.totalTimeoutMs ?? 10_000);
+  const boundedDeps = { ...deps, signal: deps.signal ? AbortSignal.any([deps.signal, signal]) : signal };
+  const staticItem = await processUrl(requestedUrl, index, outputFields, boundedDeps);
   const execution: ActorExecution = {
     mode,
     fallbackAttempted: false,
@@ -65,7 +68,7 @@ export async function processUrlHybrid(
 
   if (mode !== "hybrid") return withExecution(staticItem);
   const gate = deps.browserGate ?? null;
-  if (!gate || (!gate.pinned && gate.allowedHosts.length === 0)) {
+  if (!gate || gate.allowedHosts.length === 0) {
     execution.fallbackError = "BROWSER_DISABLED";
     return withExecution(staticItem);
   }
@@ -79,7 +82,7 @@ export async function processUrlHybrid(
   // Shared escalation (browser-fallback.ts): robots re-check -> snapshot ->
   // one bounded attempt -> deterministic selection. Identical code path to
   // the REST/MCP fallback.
-  const outcome = await escalateToBrowser(targetUrl, gate, deps, {
+  const outcome = await escalateToBrowser(targetUrl, gate, boundedDeps, {
     includeContentHtml: false,
   });
   if (!outcome.improved) {

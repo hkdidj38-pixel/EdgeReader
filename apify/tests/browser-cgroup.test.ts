@@ -2,7 +2,7 @@
  * Gate 1 — cgroup v2 memory containment for browser attempts:
  * memory.max enforcement with the Node service surviving browser OOM,
  * process/descendant cleanup on every termination path (success, timeout,
- * cancellation, crash), startup probe rehearsal, stale-cgroup sweep, and
+ * cancellation, crash), startup probe rehearsal, instance isolation, and
  * fail-closed behavior when containment cannot be established.
  *
  * Skipped ONLY when this host has no cgroup v2 + memory controller
@@ -10,12 +10,12 @@
  * preparation fails, these tests fail loudly — no silent downgrade.
  */
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { attemptBrowserRender, type BrowserGateConfig } from "../src/browser-adapter";
-import { currentCgroupPath, probeCgroupIsolation, sweepStaleAttemptCgroups } from "../src/browser-cgroup";
+import { createAttemptCgroup, currentCgroupPath, probeCgroupIsolation } from "../src/browser-cgroup";
 import { cgroup2Ready, ensureTestCgroup } from "./helpers/cgroup";
 
 const MIB = 1024 * 1024;
@@ -28,6 +28,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     timeoutMs: 8_000,
     maxResponseBytes: 4 * MIB,
     maxSerializedBytes: 4 * MIB,
+    robotsSnapshot: { v: 1 as const, origins: [{ origin: "http://127.0.0.1", allow: [], disallow: [] }] },
   };
 
   beforeAll(() => {
@@ -67,6 +68,8 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     for (;;) {
       try {
         process.kill(pid, 0);
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")) return true;
       } catch {
         return true;
       }
@@ -143,8 +146,8 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
        const fs = require("node:fs");
        let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
          // spawned only after the adapter wrote stdin — i.e. after the
-         // bridge was migrated into its attempt cgroup
-         const g = spawn("sleep", ["30"], { stdio: "ignore" });
+         // bridge started inside its attempt cgroup
+         const g = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
          g.unref(); // bridge must exit after responding; adapter kills the group
          // record pid + live cgroup membership now: the adapter tears the
          // attempt down BEFORE its promise resolves, so the test cannot
@@ -161,7 +164,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     const gpid = Number(pidLine);
     expect(Number.isInteger(gpid) && gpid > 0).toBe(true);
     // Containment proof: while alive, the descendant's cgroup was the att dir.
-    expect(membershipLines.join("\n")).toContain("edgereader-tests/cgroup/att-");
+    expect(membershipLines.join("\n")).toContain(`${root.slice("/sys/fs/cgroup".length)}/att-`);
     // …and it dies with the attempt.
     expect(await waitForProcessGone(gpid)).toBe(true);
     expect(attemptDirs()).toEqual([]);
@@ -174,7 +177,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
       `const { spawn } = require("node:child_process");
        const fs = require("node:fs");
        let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
-         const g = spawn("sleep", ["30"], { stdio: "ignore" });
+         const g = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
          fs.writeFileSync(${JSON.stringify(gpidFile)}, String(g.pid));
          setInterval(()=>{}, 1000);
        });`,
@@ -193,7 +196,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
       `const { spawn } = require("node:child_process");
        const fs = require("node:fs");
        let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
-         const g = spawn("sleep", ["30"], { stdio: "ignore" });
+         const g = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
          fs.writeFileSync(${JSON.stringify(gpidFile)}, String(g.pid));
          process.exit(1);
        });`,
@@ -263,18 +266,50 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     );
   });
 
-  it("sweepStaleAttemptCgroups kills leftovers from a crashed run", async () => {
-    const stale = join(root, "att-stale-test");
-    mkdirSync(stale);
-    writeFileSync(join(stale, "memory.max"), String(128 * MIB));
+  it("does not remove another instance's active cgroup", async () => {
+    const other = join(root, "att-other-instance");
+    mkdirSync(other);
     const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
-    expect(sleeper.pid).toBeDefined();
-    // user -> user migration: the runner lives in <root>/service (owned by us)
-    writeFileSync(join(stale, "cgroup.procs"), String(sleeper.pid));
-    expect(readFileSync(join(stale, "cgroup.procs"), "utf8")).toContain(String(sleeper.pid));
-    const swept = await sweepStaleAttemptCgroups(root);
-    expect(swept).toBeGreaterThanOrEqual(1);
-    expect(existsSync(stale)).toBe(false);
-    expect(await waitForProcessGone(sleeper.pid as number)).toBe(true);
+    try {
+      expect(sleeper.pid).toBeDefined();
+      writeFileSync(join(other, "cgroup.procs"), String(sleeper.pid));
+      expect(await probeCgroupIsolation({ root, maxMemoryBytes: 128 * MIB })).toBe(true);
+      expect(readFileSync(join(other, "cgroup.procs"), "utf8")).toContain(String(sleeper.pid));
+      process.kill(sleeper.pid as number, 0);
+    } finally {
+      sleeper.kill("SIGKILL");
+      await new Promise<void>((done) => sleeper.once("close", () => done()));
+      rmdirSync(other);
+    }
+  });
+
+  it("runs initialization and rapid allocations inside the verified limits", async () => {
+    const bin = fakeBinary("immediate.cjs", `
+      const fs = require("node:fs");
+      const membership = fs.readFileSync("/proc/self/cgroup", "utf8");
+      if (!membership.includes("/att-")) process.exit(2);
+      const blocks = Array.from({ length: 4 }, () => Buffer.alloc(8 * 1024 * 1024, 1));
+      process.stdin.resume();
+      process.stdin.on("end", () => console.log(JSON.stringify({
+        version: 1, status: "ok", finalUrl: "http://127.0.0.1/",
+        html: "<html>" + blocks.length + "</html>", elements: 0
+      })));
+    `);
+    const out = await attemptBrowserRender("http://127.0.0.1/", cgroupGate(bin), LIMITS);
+    expect(out).toMatchObject({ ok: true, html: "<html>4</html>" });
+    expect(attemptDirs()).toEqual([]);
+  });
+
+  it("reads back memory, swap and OOM settings before launch", async () => {
+    const group = createAttemptCgroup({ root, maxMemoryBytes: 128 * MIB });
+    expect(group).not.toBeNull();
+    if (!group) throw new Error("cgroup unavailable");
+    try {
+      expect(readFileSync(join(group.dir, "memory.max"), "utf8").trim()).toBe(String(128 * MIB));
+      expect(readFileSync(join(group.dir, "memory.swap.max"), "utf8").trim()).toBe("0");
+      expect(readFileSync(join(group.dir, "memory.oom.group"), "utf8").trim()).toBe("1");
+    } finally {
+      await group.destroy();
+    }
   });
 });

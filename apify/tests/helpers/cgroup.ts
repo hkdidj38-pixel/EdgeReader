@@ -10,6 +10,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentCgroupPath } from "../../src/browser-cgroup";
@@ -24,6 +25,7 @@ export function cgroup2Ready(): boolean {
 }
 
 const CGROUP_MOUNT = "/sys/fs/cgroup";
+const labels = new Map<string, string>();
 
 /** Filesystem root of the test subtree for `label`, preparing it if needed. */
 export function ensureTestCgroup(label: string): string {
@@ -32,15 +34,17 @@ export function ensureTestCgroup(label: string): string {
     throw new Error(`EDGEREADER_CGROUP_TEST_BASE must live under ${CGROUP_MOUNT}: ${base}`);
   }
   const rel = base.slice(CGROUP_MOUNT.length); // "/edgereader-tests"
-  const expected = `${rel}/${label}/service`;
-  if (currentCgroupPath() === expected) return join(base, label);
+  const uniqueLabel = labels.get(label) ?? `${label}-${randomUUID()}`;
+  labels.set(label, uniqueLabel);
+  const expected = `${rel}/${uniqueLabel}/service`;
+  if (currentCgroupPath() === expected) return join(base, uniqueLabel);
 
   if (!cgroup2Ready()) {
     throw new Error("cgroup v2 with the memory controller is required for Gate 1 tests");
   }
   const script = resolve(dirname(fileURLToPath(import.meta.url)), "../../../scripts/prepare-test-cgroup.sh");
   try {
-    execFileSync("sudo", ["-n", "bash", script, String(process.pid), label, base], {
+    execFileSync("sudo", ["-n", "bash", script, String(process.pid), uniqueLabel, base], {
       stdio: "pipe",
       encoding: "utf8",
     });
@@ -55,5 +59,5 @@ export function ensureTestCgroup(label: string): string {
   if (after !== expected) {
     throw new Error(`cgroup delegation failed: expected ${expected}, got ${after ?? "unknown"}`);
   }
-  return join(base, label);
+  return join(base, uniqueLabel);
 }

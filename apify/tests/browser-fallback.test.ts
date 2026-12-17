@@ -5,7 +5,7 @@
  * preservation with REQUIRES_JAVASCRIPT, includeContentHtml for the REST
  * extract contract, and gate-disabled -> null (static unchanged).
  * Uses a fake bridge binary (counter proves spawn counts); hermetic
- * experimental RSS-only isolation — never touches cgroupfs.
+ * test process-group isolation. These fixtures never touch cgroupfs.
  */
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +14,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { TransportFn } from "../../src/core/fetcher";
 import { clearRobotsCache } from "../../src/security/robots";
 import type { BrowserGateConfig } from "../src/browser-adapter";
-import { createBrowserFallback, escalateToBrowser } from "../src/browser-fallback";
+import { buildRobotsSnapshot, createBrowserFallback, escalateToBrowser } from "../src/browser-fallback";
 import type { HybridDeps } from "../src/hybrid-router";
 
 const NOW = "2026-12-11T00:00:00.000Z";
@@ -121,7 +121,7 @@ function gate(binaryPath = bridgeBin): BrowserGateConfig {
   return {
     binaryPath,
     allowedHosts: ["93.184.216.34"],
-    isolation: { mode: "experimental-rss-only" },
+    isolation: { mode: "test-process-group" },
   };
 }
 
@@ -140,6 +140,19 @@ function deps(
 const lowPage = (): Map<string, { status: number; body?: string }> =>
   new Map([[`${A}/low`, { status: 200, body: STATIC_LOW }]]);
 
+describe("robots snapshot byte limits", () => {
+  it("rejects non-ASCII rules over the UTF-8 byte limit", async () => {
+    const rules = Array.from({ length: 20 }, (_, i) => `Disallow: /${"é".repeat(800)}${i}\n`).join("");
+    const transportFn = responseTransport(lowPage(), "User-agent: *\n" + rules);
+    expect(await buildRobotsSnapshot(`${A}/low`, gate(), deps(lowPage(), { transportFn }))).toBeNull();
+  });
+  it("accepts a bounded non-ASCII snapshot", async () => {
+    const transportFn = responseTransport(lowPage(), "User-agent: *\nDisallow: /" + "é".repeat(100) + "\n");
+    expect(await buildRobotsSnapshot(`${A}/low`, gate(), deps(lowPage(), { transportFn })))
+      .toMatchObject({ v: 1, origins: [{ disallow: ["/" + "é".repeat(100)] }] });
+  });
+});
+
 describe("createBrowserFallback (REST/MCP openUrl contract)", () => {
   it("returns null when the gate is missing or has no destinations", async () => {
     const before = count();
@@ -148,7 +161,7 @@ describe("createBrowserFallback (REST/MCP openUrl contract)", () => {
       await fb({ url: `${A}/low`, staticOutputs: stubOutputs(), staticFinalUrl: `${A}/low` }),
     ).toBeNull();
     const noDest = createBrowserFallback({
-      browserGate: { binaryPath: bridgeBin, allowedHosts: [], isolation: { mode: "experimental-rss-only" } },
+      browserGate: { binaryPath: bridgeBin, allowedHosts: [], isolation: { mode: "test-process-group" } },
     });
     expect(
       await noDest({ url: `${A}/low`, staticOutputs: stubOutputs(), staticFinalUrl: `${A}/low` }),

@@ -15,7 +15,8 @@ export function capabilitiesRoute(env: Env) {
     // Static profile: browserFallback is absent -> strict false. Hybrid
     // profile: the server-controlled fallback executes JS only on
     // low-confidence static results (advertised as the exact trigger).
-    const hybridAvailable = env.browserFallback !== undefined;
+    const hybridConfigured = env.browserFallback !== undefined;
+    const hybridAvailable = hybridConfigured && (env.hybridReady?.() ?? true);
     const executionCapability = hybridAvailable ? "low_confidence_fallback" : false;
     return c.json({
       version: "1.0.0",
@@ -48,8 +49,8 @@ export function capabilitiesRoute(env: Env) {
           env.fetchLimits?.maxDecompressedBytes ?? DEFAULT_FETCH_LIMITS.maxDecompressedBytes,
         max_compressed_bytes:
           env.fetchLimits?.maxCompressedBytes ?? DEFAULT_FETCH_LIMITS.maxCompressedBytes,
-        max_redirects: DEFAULT_FETCH_LIMITS.maxRedirects,
-        total_timeout_ms: DEFAULT_FETCH_LIMITS.totalTimeoutMs,
+        max_redirects: env.fetchLimits?.maxRedirects ?? DEFAULT_FETCH_LIMITS.maxRedirects,
+        total_timeout_ms: env.fetchLimits?.totalTimeoutMs ?? DEFAULT_FETCH_LIMITS.totalTimeoutMs,
         snapshot_ttl_seconds: config.snapshotTtlSeconds,
         max_links: MAX_LINKS,
         max_forms: MAX_FORMS,
@@ -74,7 +75,9 @@ export function capabilitiesRoute(env: Env) {
       // Accurate hybrid deployment reporting: only present facts, never
       // aspirational capability. Static deployments report available:false.
       hybrid: {
+        configured: hybridConfigured,
         available: hybridAvailable,
+        unrestricted_destinations: false,
         fallback_trigger: hybridAvailable ? "low_confidence_static" : null,
         isolation: env.hybridIsolation ?? null,
       },

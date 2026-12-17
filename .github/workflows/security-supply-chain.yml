@@ -30,32 +30,81 @@ jobs:
           fail-on-severity: high
 
   image-scan:
-    name: Static image scan
+    name: ${{ matrix.profile }} image scan
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [static, hybrid]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Build static Actor image
-        run: docker build --target runtime-static -f apify/Dockerfile -t edgereader-security:local .
-      # Report first so existing findings can be triaged before enforcement.
-      - name: Report image vulnerabilities
+      - name: Build actual profile image
+        run: |
+          if [ "${{ matrix.profile }}" = hybrid ]; then
+            node scripts/sync-hybrid-dockerfile.mjs --check
+            docker build -f apify/Dockerfile.hybrid -t edgereader-scan:local .
+          else
+            docker build -f apify/Dockerfile -t edgereader-scan:local .
+          fi
+      - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: edgereader-security:local
+          image-ref: edgereader-scan:local
           format: json
           output: trivy-report.json
-          severity: HIGH,CRITICAL
           exit-code: '0'
-      - name: Upload image report
+      - name: Enforce image vulnerability policy
+        run: python3 scripts/check-image-vulnerabilities.py "${{ matrix.profile }}" trivy-report.json
+      - name: Generate image SBOM
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: edgereader-scan:local
+          format: cyclonedx
+          output: image-sbom.cdx.json
+          exit-code: '0'
+      - name: Upload image evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: edgereader-static-image-report
-          path: trivy-report.json
+          name: edgereader-${{ matrix.profile }}-image-security
+          path: |
+            trivy-report.json
+            image-sbom.cdx.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
+
+  rust-audit:
+    name: Rust dependency audit and SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install locked audit tool
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit locked Rust dependencies
+        run: cargo audit --file apify/browser/Cargo.lock
+      - name: Generate Rust dependency SBOM
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: apify/browser
+          format: cyclonedx
+          output: rust-sbom.cdx.json
+          exit-code: '0'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: edgereader-rust-sbom
+          path: rust-sbom.cdx.json
+          retention-days: 14
+          if-no-files-found: error
 
   sbom:
     name: Dependency SBOM

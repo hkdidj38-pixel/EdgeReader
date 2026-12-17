@@ -26,6 +26,7 @@ import { createDestinationPolicy } from "../../src/security/destination-policy";
 import { fetchRobotsGroups, selectGroup, ROBOTS_USER_AGENT } from "../../src/security/robots";
 import {
   attemptBrowserRender,
+  browserContainmentHealthy,
   type BrowserGateConfig,
   type RobotsSnapshot,
 } from "./browser-adapter";
@@ -64,10 +65,12 @@ export async function buildRobotsSnapshot(
     }
     const snapshot: RobotsSnapshot = { v: 1, origins: [] };
     for (const origin of origins) {
+      if (deps.signal?.aborted) return null;
       const loaded = await fetchRobotsGroups(origin, {
         config: { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
         ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
         fetchOptions: {
+          ...(deps.signal ? { signal: deps.signal } : {}),
           ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
           ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
           ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
@@ -82,7 +85,11 @@ export async function buildRobotsSnapshot(
         disallow: group ? [...group.disallow] : [],
       });
     }
-    if (JSON.stringify(snapshot).length > MAX_SNAPSHOT_JSON_BYTES) return null;
+    if (snapshot.origins.some((entry) =>
+      entry.allow.length + entry.disallow.length > 512 ||
+      [...entry.allow, ...entry.disallow].some((rule) => Buffer.byteLength(rule, "utf8") > 2048)
+    )) return null;
+    if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > MAX_SNAPSHOT_JSON_BYTES) return null;
     return snapshot;
   } catch {
     return null;
@@ -106,6 +113,13 @@ export async function escalateToBrowser(
   deps: HybridDeps,
   options: { includeContentHtml?: boolean } = {},
 ): Promise<EscalationOutcome> {
+  if (!browserContainmentHealthy()) return { improved: false, error: "TEARDOWN_FAILED", attempted: false };
+  let host: string;
+  try { host = new URL(targetUrl).hostname.toLowerCase().replace(/^\[|\]$/g, ""); }
+  catch { return { improved: false, error: "INVALID_URL", attempted: false }; }
+  if (deps.signal?.aborted || !gate.allowedHosts.includes(host)) {
+    return { improved: false, error: deps.signal?.aborted ? "TIMEOUT" : "POLICY_DENIED", attempted: false };
+  }
   // Fresh shared-policy (robots) re-check of the exact escalation target.
   // Fail closed on any parse/policy error; preserve static.
   {
@@ -118,6 +132,7 @@ export async function escalateToBrowser(
         ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
         fetchLimits: deps.fetchLimits ?? ACTOR_FETCH_LIMITS,
         bypassRobotsCache: true,
+        ...(deps.signal ? { signal: deps.signal } : {}),
       },
     );
     let verdict: { allowed: boolean; code?: string } = { allowed: false, code: "ROBOTS_UNREACHABLE" };
@@ -133,6 +148,7 @@ export async function escalateToBrowser(
 
   // Bounded robots snapshot for in-browser mediation (fail closed).
   const robotsSnapshot = await buildRobotsSnapshot(targetUrl, gate, deps);
+  if (deps.signal?.aborted) return { improved: false, error: "TIMEOUT", attempted: false };
   if (!robotsSnapshot) {
     return { improved: false, error: "ROBOTS_UNREACHABLE", attempted: false };
   }
@@ -142,7 +158,7 @@ export async function escalateToBrowser(
     maxResponseBytes: ACTOR_FETCH_LIMITS.maxCompressedBytes ?? 1024 * 1024,
     maxSerializedBytes: ACTOR_FETCH_LIMITS.maxDecompressedBytes ?? 1024 * 1024,
     robotsSnapshot,
-  });
+  }, deps.signal);
   if (!attempt.ok) {
     return { improved: false, error: attempt.code, attempted: true };
   }
@@ -180,10 +196,10 @@ export async function escalateToBrowser(
  * REQUIRES_JAVASCRIPT limitation (batch parity).
  */
 export function createBrowserFallback(deps: HybridDeps): BrowserFallback {
-  return async ({ url, staticOutputs, staticFinalUrl }) => {
+  return async ({ url, staticOutputs, staticFinalUrl, signal }) => {
     const gate = deps.browserGate ?? null;
-    if (!gate || (!gate.pinned && gate.allowedHosts.length === 0)) return null;
-    const outcome = await escalateToBrowser(url, gate, deps, { includeContentHtml: true });
+    if (!gate || gate.allowedHosts.length === 0) return null;
+    const outcome = await escalateToBrowser(url, gate, { ...deps, ...(signal ? { signal } : {}) }, { includeContentHtml: true });
     if (outcome.improved) {
       return { outputs: outcome.outputs, finalUrl: outcome.finalUrl };
     }

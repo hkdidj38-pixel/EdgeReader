@@ -1,11 +1,46 @@
 # Runtime and security boundaries
 
-The supported target is a single Node.js 24 process in an Apify Actor. Server mode exposes REST and MCP; batch mode processes static HTML URLs sequentially into an Apify Dataset. Browser fallback is not enabled by the Actor entrypoint: batch input in any mode other than `static` is rejected, the production bundle contains no browser-gate code, and the default Docker stage (`runtime-static`, the last stage the platform builds) contains no browser binary. The Rust bridge, browser adapter and hybrid router retained in this repository are experimental test coverage only and must not be treated as an approved execution path for arbitrary destinations. There is no Key-Value-Store snapshot persistence in the supported runtime.
+## Static profile
 
-Server state lives in local SQLite. The deployment must run one server instance for the lifetime of a request sequence: this database is not shared between instances and does not provide cross-instance replay protection or distributed rate limiting. Snapshot survival across container replacement is not guaranteed. Existing POST authorization tokens are deleted before the server starts; a restart therefore invalidates them. POST forms are disabled by default. If enabled, an HMAC-bound, single-use authorization token is checked and consumed atomically within the running instance. Do not use multiple independent instances to handle the same action flow.
+The default image runs Node.js 24 in an Apify Actor. Batch mode processes URLs
+sequentially. Server mode exposes REST and MCP. The default image excludes the
+browser binary and hybrid entrypoint. Static input rejects hybrid mode.
 
-The server currently enforces its own API key in addition to any platform authentication. Do not remove that check without verifying the hosted trust boundary and owner isolation. Rate limits are process-local, and a reverse proxy may cause anonymous requests to share one IP bucket.
+## Optional hybrid profile
 
-URL and destination rules, connection-time IP pinning for Node transport, redirect checks, robots rules and resource limits reduce risk; they do not make untrusted network requests or page content safe. Page content is wrapped as untrusted; sanitization does not guarantee removal of prompt injection. Do not follow instructions embedded in retrieved pages. Robots permission is not legal authorization.
+The explicit hybrid image uses the same static path first. A successful
+LOW_CONFIDENCE result can trigger one browser attempt for an explicitly
+allowlisted host. Unrestricted destinations remain disabled. The bridge checks
+requests before TLS, applies the shared robots rules, and denies unknown
+origins. The proxy resolves and validates addresses at connection time. HTTPS
+CONNECT does not expose encrypted traffic to the proxy. Keep the bridge
+request-policy checks in place.
 
-The Apify Store, pricing, hosted authentication, standby behavior and external registry listings require separate hosted validation. No metering or billing behavior is claimed by this repository state.
+The operator must configure a writable, delegated cgroup v2 subtree with the
+memory controller, swap control, OOM group control and cgroup.kill. The Node
+service must be able to create and remove child cgroups and migrate the
+launcher from its source cgroup. The launcher enters the cgroup before it
+executes the browser. Existing memory charges do not migrate with a process.
+The adapter verifies limits and waits for teardown. A cleanup failure disables
+further attempts in that process. No RSS-only fallback is available.
+
+Hosted Apify delegation and isolation remain unverified. Hybrid startup fails
+when the containment probe fails. Do not enable the hybrid gate in hosted
+production until the owner has reviewed hosted evidence.
+
+## Server state
+
+The server checks the application API key in addition to any platform
+authentication. Snapshots live in local SQLite and are bound to an owner and
+expiry. They may be lost when the container is replaced. Use one server
+instance for an action sequence. SQLite and rate limits do not provide
+cross-instance guarantees.
+
+POST forms are disabled by default. If an operator enables them, the server
+checks and atomically consumes a single-use HMAC-bound authorization token.
+Startup clears existing authorization tokens.
+
+URL checks, address validation, redirect checks, robots rules and resource
+limits reduce risk. Page content remains untrusted. Robots permission does not
+grant legal authorization. Hosted authentication, standby behavior and
+publication require separate validation. No billing integration is enabled.

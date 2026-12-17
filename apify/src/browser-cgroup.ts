@@ -1,279 +1,197 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
- * Responsibility: cgroup v2 memory containment for browser attempts (Gate 1).
- *
- * Layout (prepared by scripts/prepare-test-cgroup.sh):
- *
- *   <root>/                       process-free; subtree_control carries memory
- *   <root>/service/               the Node service process lives here
- *   <root>/att-<pid>-<seq>-<ts>/  one cgroup per browser attempt:
- *                                  memory.max = the hard boundary,
- *                                  memory.swap.max = 0, memory.oom.group = 1
- *
- * The bridge is spawned first (detached, never allowed to read its request
- * yet), stopped with SIGSTOP, moved into its attempt cgroup, verified, and
- * only then resumed and fed its request — so no browser work ever runs
- * outside the containment. Migration into a cgroup requires write access to
- * the SOURCE cgroup's cgroup.procs; on cgroup v2 that is the owner of the
- * nearest ancestor that has no internal processes, which is exactly why the
- * service must be relocated into <root>/service/ before anything else.
- *
- * All filesystem paths here are filesystem paths of a cgroup v2 mount (the
- * kernel's fs, not user files): creation, writes and rmdir are enforced by
- * cgroupfs itself, so a symlink planted under a writable root cannot redirect
- * memory.max or cgroup.procs to an arbitrary file (EIO/EPERM from the
- * non-cgroup inode), and every attempt cgroup is a direct child of the
- * prepared root — no `..` traversal can escape it.
+ * Responsibility: Create and verify a private cgroup v2 for each browser attempt.
+ * The launcher joins the cgroup before it execs the browser. Existing memory
+ * charges do not migrate with a process. Never sweep another instance's groups.
  */
-
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync, constants, mkdirSync, readFileSync, realpathSync, rmdirSync, statfsSync, writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
-/** Default hard boundary: 256 MiB (above the 192 MiB RSS fast-kill). */
 export const DEFAULT_BROWSER_MEMORY_MAX_MIB = 256;
 export const DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup/edgereader-browser";
+const MOUNT = "/sys/fs/cgroup";
+const INSTANCE = randomUUID();
 
 export interface CgroupIsolationConfig {
-  /** Filesystem path of the prepared cgroup v2 root (owner must be this user). */
   root: string;
-  /** memory.max for every attempt cgroup, in bytes. */
   maxMemoryBytes: number;
 }
 
 export interface AttemptCgroup {
-  dir: string;
-  /** Move a spawned pid into the attempt cgroup and verify it landed there. */
-  contain(pid: number): boolean;
-  /** True if the kernel OOM-killed something inside this cgroup. */
+  readonly dir: string;
+  contains(pid: number): boolean;
+  requestKill(): void;
   oomKilled(): boolean;
-  /** Kill everything inside (descendants included) and remove the cgroup. */
+  /** Resolves only after the kernel removes the empty cgroup. */
   destroy(): Promise<void>;
 }
 
-/** True when this host mounts cgroup v2 with the memory controller. */
+// The shell is a small trusted launcher. Its exec replaces the shell only
+// after the kernel has moved it. No browser executable runs before that move.
+const LAUNCH = `set -eu
+printf '%s\\n' "$$" > "$1/cgroup.procs" || exit 125
+found=0
+while IFS= read -r member; do
+  if [ "$member" = "$$" ]; then found=1; fi
+done < "$1/cgroup.procs"
+[ "$found" = 1 ] || exit 125
+shift
+exec "$@"`;
+
+export function spawnContained(
+  group: AttemptCgroup,
+  binary: string,
+  args: string[] = [],
+): ChildProcessWithoutNullStreams {
+  return spawn("/bin/sh", ["-c", LAUNCH, "edgereader-launch", group.dir, binary, ...args], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    stdio: "pipe",
+    detached: true,
+    shell: false,
+  });
+}
+
 export function cgroup2MemoryPresent(): boolean {
   try {
-    return readFileSync("/sys/fs/cgroup/cgroup.controllers", "utf8").includes("memory");
+    return statfsSync(MOUNT).type === 0x63677270 &&
+      readFileSync("/sys/fs/cgroup/cgroup.controllers", "utf8").split(/\s+/).includes("memory");
   } catch {
     return false;
   }
 }
 
-/**
- * Prepare <root> for containment: it must exist, expose the memory
- * controller to children, and be reachable as an ancestor of this process.
- * Returns false instead of throwing — callers decide fail-closed policy.
- */
+/** The operator must prepare and delegate this existing directory. */
 export function ensureCgroupRoot(root: string): boolean {
-  if (!cgroup2MemoryPresent()) return false;
-  let dir: string;
   try {
-    dir = resolve(root);
-    // The root must live inside the cgroup2 mount: anything else cannot
-    // be a real cgroup, and resolving the symlink chain keeps the later
-    // per-attempt mkdir underneath that mount.
-    const mount = resolve("/sys/fs/cgroup");
-    if (dir !== mount && !dir.startsWith(`${mount}/`)) return false;
-    mkdirSync(dir, { recursive: true });
+    const dir = resolve(root);
+    if (!cgroup2MemoryPresent() || !dir.startsWith(`${MOUNT}/`) ||
+        realpathSync(dir) !== dir || statfsSync(dir).type !== 0x63677270) return false;
     const control = join(dir, "cgroup.subtree_control");
-    if (!existsSync(control)) return false;
-    if (!readFileSync(control, "utf8").includes("memory")) {
-      // Needs write access (owner/root) and a process-free directory.
-      writeFileSync(control, "+memory");
-    }
-    return readFileSync(control, "utf8").includes("memory");
+    if (!readFileSync(control, "utf8").split(/\s+/).includes("memory")) writeFileSync(control, "+memory");
+    return readFileSync(control, "utf8").split(/\s+/).includes("memory");
   } catch {
     return false;
   }
 }
 
-let attemptSeq = 0;
+let sequence = 0;
 
-/**
- * Create the per-attempt cgroup with its memory limits. Returns null when
- * containment cannot be established (caller must fail the attempt closed).
- */
 export function createAttemptCgroup(cfg: CgroupIsolationConfig): AttemptCgroup | null {
-  if (!ensureCgroupRoot(cfg.root)) return null;
-  const root = resolve(cfg.root);
-  const dir = join(root, `att-${process.pid}-${++attemptSeq}-${Date.now().toString(36)}`);
+  if (!Number.isSafeInteger(cfg.maxMemoryBytes) || cfg.maxMemoryBytes <= 0 || !ensureCgroupRoot(cfg.root)) return null;
+  const dir = join(resolve(cfg.root), `att-${INSTANCE}-${++sequence}`);
+  let created = false;
   try {
     mkdirSync(dir);
+    created = true;
     writeFileSync(join(dir, "memory.max"), String(cfg.maxMemoryBytes));
-    try {
-      writeFileSync(join(dir, "memory.swap.max"), "0");
-    } catch {
-      /* swap accounting is unavailable: memory.max alone still bounds anon+cache */
-    }
-    try {
-      writeFileSync(join(dir, "memory.oom.group"), "1");
-    } catch {
-      /* oom.group is best-effort; per-pid kill still covers it */
-    }
+    writeFileSync(join(dir, "memory.swap.max"), "0");
+    writeFileSync(join(dir, "memory.oom.group"), "1");
+    if (readFileSync(join(dir, "memory.max"), "utf8").trim() !== String(cfg.maxMemoryBytes) ||
+        readFileSync(join(dir, "memory.swap.max"), "utf8").trim() !== "0" ||
+        readFileSync(join(dir, "memory.oom.group"), "utf8").trim() !== "1") throw new Error("Invalid cgroup limits");
+    accessSync(join(dir, "cgroup.kill"), constants.W_OK);
+    readFileSync(join(dir, "cgroup.events"), "utf8");
   } catch {
-    try {
-      rmdirSync(dir);
-    } catch {
-      /* nothing to clean */
+    if (created) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        throw new Error("Could not remove an unconfigured browser cgroup.");
+      }
     }
     return null;
   }
 
-  const readProcs = (): number[] => {
-    try {
-      return readFileSync(join(dir, "cgroup.procs"), "utf8")
-        .split("\n")
-        .map((l) => Number(l.trim()))
-        .filter((n) => Number.isInteger(n) && n > 0);
-    } catch {
-      return [];
-    }
-  };
-
   return {
     dir,
-    contain(pid: number): boolean {
-      if (!Number.isInteger(pid) || pid <= 0) return false;
+    contains(pid): boolean {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
       try {
-        writeFileSync(join(dir, "cgroup.procs"), String(pid));
+        return readFileSync(join(dir, "cgroup.procs"), "utf8").split("\n").includes(String(pid));
       } catch {
         return false;
       }
-      // Verify membership rather than trusting the write: a silently
-      // unmigrated bridge must never look contained.
-      return readProcs().includes(pid);
+    },
+    requestKill(): void {
+      writeFileSync(join(dir, "cgroup.kill"), "1");
     },
     oomKilled(): boolean {
-      try {
-        const events = readFileSync(join(dir, "memory.events"), "utf8");
-        const m = /oom_kill\s+(\d+)/.exec(events);
-        return m !== null && Number(m[1]) > 0;
-      } catch {
-        return false;
-      }
+      const events = readFileSync(join(dir, "memory.events"), "utf8");
+      return /^oom_kill [1-9][0-9]*$/m.test(events);
     },
     async destroy(): Promise<void> {
-      // 1) kill the whole group from inside the cgroup (kernel-side, covers
-      //    every descendant, including ones that changed process group)
-      try {
-        writeFileSync(join(dir, "cgroup.kill"), "1");
-      } catch {
-        /* older kernel: fall through to per-pid kill */
-      }
-      // 2) belt and braces: SIGKILL whatever still reports in
-      for (const pid of readProcs()) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-      }
-      // 3) remove the cgroup (retries while the kernel finishes teardown)
-      for (let i = 0; i < 40; i++) {
-        try {
+      this.requestKill();
+      const until = Date.now() + 2_000;
+      do {
+        const events = readFileSync(join(dir, "cgroup.events"), "utf8");
+        if (/^populated 0$/m.test(events)) {
           rmdirSync(dir);
           return;
-        } catch {
-          await new Promise((r) => setTimeout(r, 25));
         }
-      }
+        await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+      } while (Date.now() < until);
+      throw new Error("Browser cgroup remains populated.");
     },
   };
 }
 
-/**
- * Full rehearsal of the containment mechanics: prepare the root, create an
- * attempt cgroup, migrate a throwaway process in, verify, tear down. The
- * hybrid entrypoints call this at startup — if it fails, supported hybrid
- * execution stays disabled instead of degrading silently.
- */
+/** Verify a fresh executable starts inside the configured cgroup. */
 export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<boolean> {
-  if (!ensureCgroupRoot(cfg.root)) return false;
-  const attempt = createAttemptCgroup(cfg);
-  if (attempt === null) return false;
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-    env: { PATH: process.env.PATH ?? "" },
-    stdio: ["ignore", "ignore", "ignore"],
-  });
+  let group: AttemptCgroup | null;
+  try {
+    group = createAttemptCgroup(cfg);
+  } catch {
+    return false;
+  }
+  if (!group) return false;
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let closed: Promise<void> = Promise.resolve();
   let contained = false;
   try {
-    if (child.pid !== undefined) contained = attempt.contain(child.pid);
+    child = spawnContained(group, process.execPath, ["-e", "process.stdout.write('ready'); setInterval(()=>{},1000)"]);
+    let ready = false;
+    child.on("error", () => {});
+    child.stdin.on("error", () => {});
+    child.stderr.on("data", () => {});
+    child.stdout.on("data", () => { ready = true; });
+    closed = new Promise((done) => child?.once("close", () => done()));
+    const until = Date.now() + 2_000;
+    while (!ready && child.exitCode === null && child.signalCode === null && Date.now() < until) {
+      await new Promise((done) => setTimeout(done, 10));
+    }
+    contained = ready && child.pid !== undefined && group.contains(child.pid);
+  } catch {
+    contained = false;
   } finally {
     try {
-      child.kill("SIGKILL");
+      await group.destroy();
+      await Promise.race([closed, new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Probe did not close.")), 2_000).unref())]);
     } catch {
-      /* already exited */
+      contained = false;
+      child?.kill("SIGKILL");
     }
-    await attempt.destroy();
   }
   return contained;
 }
 
-/**
- * Remove attempt cgroups left behind by a previous crash (stale att-* and
- * probe dirs): kill anything still inside, then rmdir. Called at hybrid
- * startup before the first attempt.
- */
-export async function sweepStaleAttemptCgroups(root: string): Promise<number> {
-  if (!ensureCgroupRoot(root)) return 0;
-  const base = resolve(root);
-  let swept = 0;
-  let entries: string[];
-  try {
-    entries = readdirSync(base);
-  } catch {
-    return 0;
-  }
-  for (const name of entries) {
-    if (!/^(att-|\.probe-)/.test(name)) continue;
-    const dir = join(base, name);
-    try {
-      const procs = readFileSync(join(dir, "cgroup.procs"), "utf8")
-        .split("\n")
-        .map((l) => Number(l.trim()))
-        .filter((n) => Number.isInteger(n) && n > 0);
-      for (const pid of procs) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-      }
-      for (let i = 0; i < 40; i++) {
-        try {
-          rmdirSync(dir);
-          swept++;
-          break;
-        } catch {
-          await new Promise((r) => setTimeout(r, 25));
-        }
-      }
-    } catch {
-      /* entry vanished mid-sweep */
-    }
-  }
-  return swept;
-}
-
-/** Resolve the parent cgroup path of this process ("0::/a/b" -> "/a/b"). */
+/** Resolve the current cgroup path, for delegation diagnostics. */
 export function currentCgroupPath(): string | null {
   try {
-    const line = readFileSync("/proc/self/cgroup", "utf8")
-      .split("\n")
-      .find((l) => l.startsWith("0::"));
-    if (!line) return null;
-    return line.slice(line.indexOf(":") + 2).trim();
+    const line = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"));
+    return line ? line.slice(3).trim() : null;
   } catch {
     return null;
   }
 }
 
-/** Filesystem path of the cgroup directory that contains this process. */
 export function currentCgroupDir(): string | null {
   const rel = currentCgroupPath();
-  if (rel === null || !rel.startsWith("/")) return null;
-  const dir = resolve(`/sys/fs/cgroup${rel}`);
-  return dir === "/sys/fs/cgroup" ? null : dir;
+  if (!rel?.startsWith("/")) return null;
+  const dir = resolve(`${MOUNT}${rel}`);
+  return dir === MOUNT ? null : dir;
 }

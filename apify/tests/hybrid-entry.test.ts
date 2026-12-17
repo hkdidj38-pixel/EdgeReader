@@ -4,11 +4,10 @@
  *   field/URL/output bounds, static message preserved for the static
  *   profile via validateActorInput.
  * - validateHybridConfig: fail-fast startup checks with the offending
- *   knob named, explicit experimental RSS-only acceptance, strict cgroup
- *   probe (skipped only without cgroup v2), stale-cgroup sweep.
+ *   knob named, rejection of RSS-only isolation, strict cgroup
+ *   probe (skipped only without cgroup v2).
  */
-import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -66,20 +65,15 @@ describe("validateHybridConfig", () => {
     ).rejects.toThrow(/EDGEREADER_BROWSER_ALLOWED_HOSTS/);
     await expect(
       validateHybridConfig({ ...BASE, EDGEREADER_BROWSER_ISOLATION: "rss-only" }),
-    ).rejects.toThrow(/EXPERIMENTAL_FIXTURES/);
+    ).rejects.toThrow(/strict cgroup isolation/);
     await expect(validateHybridConfig({ ...BASE, EDGEREADER_BROWSER_MEMORY_MAX_MIB: "lots" })).rejects.toThrow(
       /isolation configuration is invalid/,
     );
   });
 
-  it("accepts explicitly marked experimental RSS-only isolation (fixture tier)", async () => {
-    const gate = await validateHybridConfig({
-      ...BASE,
-      EDGEREADER_BROWSER_ISOLATION: "rss-only",
-      EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES: "1",
-    });
-    expect(gate.isolation).toEqual({ mode: "experimental-rss-only" });
-    expect(gate.binaryPath).toBe("/bin/true");
+  it("rejects RSS-only even with the former fixture marker", async () => {
+    await expect(validateHybridConfig({ ...BASE, EDGEREADER_BROWSER_ISOLATION: "rss-only",
+      EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES: "1" })).rejects.toThrow(/strict cgroup isolation/);
   });
 
   it("rejects a cgroup root outside the cgroup2 mount (probe fails closed)", async () => {
@@ -113,41 +107,7 @@ describe.skipIf(!cgroup2Ready())("validateHybridConfig with prepared cgroup root
     expect(gate.isolation).toEqual({ mode: "cgroup", root, maxMemoryBytes: 128 * 1024 * 1024 });
   });
 
-  it("sweeps stale attempt cgroups left by a crashed run", async () => {
-    const stale = join(root, "att-stale-hybrid-entry");
-    mkdirSync(stale);
-    writeFileSync(join(stale, "memory.max"), String(128 * 1024 * 1024));
-    const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
-    writeFileSync(join(stale, "cgroup.procs"), String(sleeper.pid));
-    const gate = await validateHybridConfig({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_BROWSER_ALLOWED_HOSTS: "127.0.0.1",
-      EDGEREADER_CGROUP_ROOT: root,
-    });
-    expect(gate.isolation.mode).toBe("cgroup");
-    expect(existsSync(stale)).toBe(false);
-    try {
-      process.kill(sleeper.pid as number, "SIGKILL");
-    } catch {
-      /* already swept */
-    }
-  });
 
-  it("fake binary gate resolution stays hermetic (rss-only marker path)", async () => {
-    const bin = join(dir, "fake-bridge");
-    writeFileSync(bin, "#!/bin/sh\nexit 0\n");
-    chmodSync(bin, 0o755);
-    const gate = await validateHybridConfig({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: bin,
-      EDGEREADER_BROWSER_ALLOWED_HOSTS: "127.0.0.1",
-      EDGEREADER_BROWSER_ISOLATION: "rss-only",
-      EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES: "1",
-    });
-    expect(gate.binaryPath).toBe(bin);
-    expect(gate.isolation).toEqual({ mode: "experimental-rss-only" });
-  });
 });
 
 describe("HybridConfigError", () => {

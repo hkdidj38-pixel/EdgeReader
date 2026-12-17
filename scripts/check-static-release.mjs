@@ -44,6 +44,7 @@ check(
     hybridActor.defaultMemoryMbytes <= hybridActor.maxMemoryMbytes,
 );
 check("hybrid dockerContextDir is repo root (..)", hybridActor.dockerContextDir === "..");
+check("hybrid Actor uses its explicit Dockerfile", hybridActor.dockerfile === "../Dockerfile.hybrid");
 check("hybrid dataset schema linked", hybridActor.storages?.dataset === "./dataset_schema.json");
 check("no gate env forced on (hybrid)", hybridActor.environmentVariables?.EDGEREADER_BROWSER_ENABLED === undefined);
 check("hybrid server interface enabled", hybridActor.usesStandbyMode === true);

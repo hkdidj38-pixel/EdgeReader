@@ -8,8 +8,8 @@
  *
  * - Input accepts mode "static" | "hybrid" (default "hybrid").
  * - Browser configuration is validated ONCE at startup
- *   (validateHybridConfig: enabled, binary, allowlist-or-pinned,
- *   isolation resolution, stale-cgroup sweep, containment probe); invalid
+ *   (validateHybridConfig: enabled, binary, allowlist, isolation and
+ *   containment probe); invalid
  *   configuration fails the run instead of degrading silently.
  * - BATCH runs runHybridBatch (static-first with bounded browser
  *   fallback), one Dataset item per input URL, same streaming/time-budget
@@ -25,17 +25,18 @@ import { pathToFileURL } from "node:url";
 import { Actor } from "apify";
 import { ActorInputError, createDefaultRouterDeps } from "./router";
 import { createBrowserFallback } from "./browser-fallback";
+import { browserContainmentHealthy } from "./browser-adapter";
 import { HybridConfigError, validateHybridConfig, validateHybridInput } from "./hybrid-entry";
 import { runHybridBatch } from "./hybrid-router";
 import { resolveExecutionMode } from "./server";
-import { runServerMode, sanitizedMessage } from "./server-lifecycle";
+import { runServerMode } from "./server-lifecycle";
 
 async function runBatch(): Promise<void> {
   let rawInput: unknown;
   try {
     rawInput = await Actor.getInput();
   } catch (err) {
-    const code = (err as { code?: unknown })?.code;
+    const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
     if (code === "NOT_FOUND") throw new ActorInputError("Actor input not found.");
     throw err;
   }
@@ -61,7 +62,8 @@ async function runServer(): Promise<void> {
   await runServerMode({
     extraEnv: {
       browserFallback: createBrowserFallback({ ...createDefaultRouterDeps(), browserGate: gate }),
-      hybridIsolation: gate.isolation.mode === "cgroup" ? "cgroup_v2" : "experimental_rss_only",
+      hybridIsolation: "cgroup_v2",
+      hybridReady: browserContainmentHealthy,
     },
   });
 }
@@ -79,11 +81,11 @@ export async function main(): Promise<void> {
     }
   } catch (err) {
     if (err instanceof HybridConfigError) {
-      console.error(JSON.stringify({ event: "hybrid-config-invalid", reason: err.reason }));
+      console.error(JSON.stringify({ event: "hybrid-config-invalid", reason: "invalid-configuration" }));
       await Actor.fail("Hybrid configuration invalid.");
       return;
     }
-    console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
+    console.error(JSON.stringify({ event: "actor-run-failed", failure: err instanceof ActorInputError ? "invalid-input" : "internal" }));
     await Actor.fail("Actor run failed.");
   }
 }

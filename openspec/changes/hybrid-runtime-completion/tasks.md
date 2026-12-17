@@ -156,3 +156,15 @@ each section below mapping to its commit group.
       Verification commits `2370843`, `ed6969b`, `fdccfcf`, `b029a6a`, `c504ab7`
       follow (CI evidence pipeline).
       **PR #49 (draft, no auto-merge): https://github.com/hkdidj38-pixel/EdgeReader/pull/49**
+
+## 8. Stabilization review
+
+- [x] Inspect the two CodeQL alerts and 22 added Codacy findings. Record each
+  disposition in `docs/engineering/security/PR49-STABILIZATION.md`.
+- [x] Correct the browser lifecycle and strict pre-exec containment. Add tests
+  for failure, cancellation, ownership and UTF-8 snapshot limits.
+- [x] Make the hybrid image explicit. Add image scans, Rust audit and SBOMs.
+- [x] Review open PRs. Record the review in
+  `docs/engineering/PR-RECONCILIATION.md`.
+- [ ] Verify all checks on the updated PR head and review new scan findings.
+- [ ] Verify hosted cgroup delegation under separate owner authorization.

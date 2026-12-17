@@ -109,6 +109,19 @@ interface OpenBody {
 }
 
 describe("hybrid read fallback (REST)", () => {
+  it("enforces the overall deadline even if a fallback does not settle", async () => {
+    const env = envWithPage(
+      { status: 200, body: LOW_PAGE },
+      {
+        fetchLimits: { totalTimeoutMs: 80 },
+        browserFallback: async () => await new Promise(() => {}),
+      },
+    );
+    const res = await open(env);
+    expect(res.status).toBe(504);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe("TIMEOUT");
+  });
+
   it("keeps the static result untouched when no fallback is configured", async () => {
     const env = envWithPage({ status: 200, body: LOW_PAGE });
     const res = await open(env);
@@ -237,7 +250,33 @@ describe("capabilities + MCP description accuracy", () => {
     expect(caps.javascript_execution).toBe(false);
     expect(caps.browser_rendering).toBe(false);
     expect(caps.screenshots).toBe(false);
-    expect(caps.hybrid).toEqual({ available: false, fallback_trigger: null, isolation: null });
+    expect(caps.hybrid).toEqual({
+      configured: false,
+      available: false,
+      unrestricted_destinations: false,
+      fallback_trigger: null,
+      isolation: null,
+    });
+  });
+
+  it("reports a configured fallback as unavailable after containment failure", async () => {
+    const caps = await capabilities(
+      envWithPage(
+        { status: 200, body: LOW_PAGE },
+        {
+          browserFallback: improvingFallback([]),
+          hybridIsolation: "cgroup_v2",
+          hybridReady: () => false,
+        },
+      ),
+    );
+    expect(caps.browser_rendering).toBe(false);
+    expect(caps.hybrid).toMatchObject({
+      configured: true,
+      available: false,
+      fallback_trigger: null,
+      unrestricted_destinations: false,
+    });
   });
 
   it("hybrid deployment: exact fallback trigger + isolation reported", async () => {
@@ -250,7 +289,9 @@ describe("capabilities + MCP description accuracy", () => {
     expect(caps.browser_rendering).toBe("low_confidence_fallback");
     expect(caps.screenshots).toBe(false);
     expect(caps.hybrid).toEqual({
+      configured: true,
       available: true,
+      unrestricted_destinations: false,
       fallback_trigger: "low_confidence_static",
       isolation: "cgroup_v2",
     });

@@ -99,6 +99,18 @@ function renderChildrenInline(node: DomNode, base: string): string {
   return out;
 }
 
+// Choose a delimiter longer than any run in untrusted code. Backslashes
+// remain literal inside Markdown code spans.
+function backtickFence(text: string, minimum: number): string {
+  let longest = 0;
+  for (const run of text.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
+  return "`".repeat(Math.max(minimum, longest + 1));
+}
+
+function linkDestination(url: string): string {
+  return url.replace(/[()\\<>]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function renderInline(node: DomNode, base: string): string {
   if (node.type === "text") return escapeText(collapse(node.data ?? ""));
   if (node.type !== "tag" && node.type !== "script" && node.type !== "style") {
@@ -135,19 +147,21 @@ function renderInline(node: DomNode, base: string): string {
         .filter((c) => c.type === "text")
         .map((c) => c.data ?? "")
         .join("");
-      return `\`${inner.replace(/`/g, "\\`")}\``;
+      const fence = backtickFence(inner, 1);
+      const pad = /^(`| )|(`| )$/.test(inner) && /[^ ]/.test(inner) ? " " : "";
+      return `${fence}${pad}${inner}${pad}${fence}`;
     }
     case "a": {
       const href = safeUrl(attr(node, "href"), base);
       const inner = renderChildrenInline(node, base).trim();
       if (!href) return inner;
-      return `[${inner || href}](${href})`;
+      return `[${inner || escapeText(href)}](${linkDestination(href)})`;
     }
     case "img": {
       const src = safeUrl(attr(node, "src"), base);
-      const alt = collapse(attr(node, "alt") ?? "").trim();
+      const alt = escapeText(collapse(attr(node, "alt") ?? "").trim());
       if (!src) return alt ? `[image: ${alt}]` : "";
-      return `![${alt}](${src})`;
+      return `![${alt}](${linkDestination(src)})`;
     }
     default:
       return renderChildrenInline(node, base);
@@ -259,7 +273,7 @@ function renderBlock(node: DomNode, base: string): string {
       const cls = attr(node, "class") ?? "";
       const langMatch = /language-([a-z0-9]+)/i.exec(cls);
       const lang = langMatch?.[1] ? langMatch[1] : "";
-      const fence = code.includes("```") ? "````" : "```";
+      const fence = backtickFence(code, 3);
       return `${fence}${lang}\n${code}\n${fence}`;
     }
     case "blockquote": {

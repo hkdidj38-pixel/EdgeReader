@@ -29,6 +29,7 @@ export interface DestinationPolicyConfig {
 }
 
 export interface DestinationPolicyDeps {
+  signal?: AbortSignal;
   fetchFn?: typeof fetch;
   ssrfCheckFn?: (hostname: string, hop: number) => Promise<SsrfDecision>;
   transportFn?: TransportFn;
@@ -70,6 +71,7 @@ export function createDestinationPolicy(
         path: `${canonicalUrl.pathname}${canonicalUrl.search}`,
         ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
         fetchOptions: {
+          ...(deps.signal ? { signal: deps.signal } : {}),
           ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
           ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
           ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),

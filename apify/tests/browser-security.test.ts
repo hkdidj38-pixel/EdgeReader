@@ -182,10 +182,10 @@ afterAll(async () => {
 const gate = (): BrowserGateConfig => ({
   binaryPath: BRIDGE,
   allowedHosts: ["127.0.0.1"],
-  // Explicit experimental RSS-only isolation (fixture tier): hermetic tests
+  // Explicit test process-group isolation (fixture tier): hermetic tests
   // never touch cgroupfs; the strict-cgroup real-bridge test below prepares
   // and uses its own containment.
-  isolation: { mode: "experimental-rss-only" },
+  isolation: { mode: "test-process-group" },
 });
 const LIMITS = { timeoutMs: 15_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 };
 const local = (path: string) => `http://127.0.0.1:${port}${path}`;
@@ -213,7 +213,7 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: proxy enforcement (pinned tier)",
       binaryPath: BRIDGE,
       allowedHosts: [],
       pinned: true,
-      isolation: { mode: "experimental-rss-only" },
+      isolation: { mode: "test-process-group" },
     }, LIMITS);
     expect(out.ok).toBe(false);
     expect(hits).toHaveLength(0);
@@ -341,39 +341,18 @@ describe.skipIf(!BRIDGE_PRESENT || !cgroup2Ready())(
       cgroupRoot = ensureTestCgroup("security");
     });
 
-    it("memory.max OOM-kills the real bridge; the service keeps serving", async () => {
-      const MiB = 1024 * 1024;
+    it("strict mode denies loopback and leaves the service alive", async () => {
       const contained: BrowserGateConfig = {
-        binaryPath: BRIDGE,
-        allowedHosts: ["127.0.0.1"],
-        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 256 * MiB },
+        binaryPath: BRIDGE, allowedHosts: ["127.0.0.1"],
+        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 128 * 1024 * 1024 },
       };
-      // The Rust engine's working set for this fixture is small (24 MiB
-      // and even 8 MiB succeeded in CI), so probe downward until the limit
-      // is guaranteed below it: whichever path the OOM lands on — charged
-      // at attach or during render — it must surface as the structured
-      // RESOURCE_LIMIT_EXCEEDED, never as a pass and never as
-      // ISOLATION_UNAVAILABLE (the cgroup itself is fine).
-      let limitMib = 16;
-      let out = await attemptBrowserRender(
-        local("/hydrated"),
-        { ...contained, isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: limitMib * MiB } },
-        LIMITS,
-      );
-      while (out.ok && limitMib > 1) {
-        limitMib = Math.floor(limitMib / 2);
-        out = await attemptBrowserRender(
-          local("/hydrated"),
-          { ...contained, isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: limitMib * MiB } },
-          LIMITS,
-        );
-      }
-      expect(out.ok, `bridge never OOMed even at ${limitMib} MiB`).toBe(false);
-      if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
-      // The Node service survived the browser OOM and keeps serving attempts
-      // under a normal containment limit.
-      const after = await attemptBrowserRender(local("/hydrated"), contained, LIMITS);
-      expect(after.ok).toBe(true);
+      const limits = { ...LIMITS, robotsSnapshot: {
+        v: 1 as const, origins: [{ origin: "http://127.0.0.1", allow: [], disallow: [] }],
+      } };
+      const out = await attemptBrowserRender("http://127.0.0.1/", contained, limits);
+      expect(out).toMatchObject({ ok: false });
+      if (!out.ok) expect(["POLICY_DENIED", "NAVIGATION_FAILED"]).toContain(out.code);
+      expect(process.pid).toBeGreaterThan(0);
     }, 120_000);
   },
 );

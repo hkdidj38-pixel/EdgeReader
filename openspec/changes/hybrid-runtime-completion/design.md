@@ -36,44 +36,23 @@ container evidence must come from CI lanes; cgroup v2 is available and writable
 
 ## Decisions
 
-1. **Gate 1 enforcement lives in `browser-adapter.ts`** (the only spawn point), not
-   in the Rust bridge: the adapter creates a per-attempt cgroup
-   (`/sys/fs/cgroup/edgereader-browser/<attempt>`), writes `memory.max`, moves the
-   child PID into `cgroup.procs` before releasing it, and removes the directory in a
-   `finally`-style cleanup covering exit/timeout/abort/crash. Alternatives rejected:
-   (a) enforcing in Rust — the bridge cannot reliably contain itself before its own
-   startup allocations; (b) Docker-level `--memory` only — no per-attempt cleanup
-   and no descendant granularity; (c) PR_SET_PDEATHSIG — covers parent death but not
-   timeout/abort paths or cgroup removal.
-2. **Fail-closed gate**: `browserGateFromEnv` (or a wrapper used at hybrid startup)
-   returns "unavailable" when cgroup v2 cannot be established, and the hybrid
-   entrypoint rejects startup. RSS-only mode requires an explicit experimental env
-   marker (`EDGEREADER_BROWSER_RSS_ONLY=1` plus fixture marker) and is used only in
-   dedicated fixture tests — never as an automatic fallback.
-3. **Hybrid entrypoint = new file** (`apify/src/main-hybrid.ts` or a `mode` branch in
-   `main.ts` selected by input/env) that validates config then calls `runHybridBatch`.
-   Static `main.ts` path stays byte-identical in behavior; `check-static-release.mjs`
-   keeps asserting the static bundle has no browser references.
-4. **Fallback hook point is `openUrl`** in `src/core/pipeline.ts` — it already serves
-   both `routes/open.ts` and MCP `edge_open`. After `processDocument` returns with
-   `LOW_CONFIDENCE` and no security denial, call a new `tryBrowserFallback` that
-   reuses `buildRobotsSnapshot`/`attemptBrowserRender`-style logic; on any browser
-   failure, return the static snapshot unchanged. `edge_act`/`routes/act.ts`
-   (`processDocument` direct) are intentionally out of scope for fallback (writes
-   stay static) — capabilities report must reflect exactly this.
-5. **Capability info** in `routes/capabilities.ts` gains a `hybrid` block computed
-   from the same gate/isolation state the pipeline uses, keeping
-   `javascript_execution/browser_rendering` accurate per profile.
-6. **Phase 6 naming**: rename the Docker stage `runtime` → `runtime-hybrid` and
-   update `verify.yml:105`, `experimental-hybrid-container.yml`, and
-   `check-static-release.mjs` (last stage must remain `runtime-static`). Rationale:
-   the mission mandates explicit profile names; renaming a stage is mechanical and
-   the static contract (last stage, no browser in static) is preserved.
-7. **PR stacking**: five branches stacked in dependency order
-   (`fix/browser-lifecycle` → `feat/browser-resource-isolation` →
-   `feat/hybrid-actor-runtime` → `feat/hybrid-rest-mcp` →
-   `feat/hybrid-release-packaging`), each opened as a draft with its evidence in the
-   body, no auto-merge.
+1. Keep the shared static pipeline and the explicit hybrid entrypoint. The
+   default image remains static. The hybrid Dockerfile is generated from the
+   canonical Dockerfile and checked in CI.
+2. Create a unique cgroup per attempt under an operator-delegated root. Verify
+   memory.max, memory.swap.max and memory.oom.group by readback. Require
+   cgroup.kill. A trusted launcher joins the cgroup before it execs the bridge.
+3. Hold the slot until the child closes and the cgroup is empty and removed.
+   On cleanup failure, report the failure and deny later attempts. Never sweep
+   other instances' cgroups.
+4. Share the robots matcher and request deadline with the static path. Bound
+   the serialized robots snapshot in UTF-8 bytes. Require an explicit host
+   allowlist and validate addresses at connection time. Deny unknown origins.
+5. Report configured and available fallback separately. Unrestricted browser
+   execution remains disabled. Keep POST forms off by default.
+6. Scan both images and audit the Rust lockfile. Treat unaccepted high and
+   critical image findings as failures. Generate SBOMs for both images and
+   the dependency sets.
 
 ## Risks / Trade-offs
 

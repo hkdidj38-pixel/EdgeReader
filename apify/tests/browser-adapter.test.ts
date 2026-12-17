@@ -58,6 +58,7 @@ describe("browserGateFromEnv", () => {
     expect(gate).toEqual({
       binaryPath: "/bin/true",
       allowedHosts: ["fixture.test", "127.0.0.1"],
+      pinned: true,
       isolation: {
         mode: "cgroup",
         root: "/sys/fs/cgroup/edgereader-browser",
@@ -74,7 +75,7 @@ describe("attemptBrowserRender concurrency cap (G6)", () => {
         const req=JSON.parse(d);
         setTimeout(()=>console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>hi</html>",elements:1})), 400);
       });`);
-    const gate: BrowserGateConfig = { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } };
+    const gate: BrowserGateConfig = { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } };
     const started = Date.now();
     const results = await Promise.all([
       attemptBrowserRender("http://127.0.0.1:9/a", gate, LIMITS),
@@ -88,22 +89,7 @@ describe("attemptBrowserRender concurrency cap (G6)", () => {
     expect(Date.now() - started).toBeLessThan(900);
   });
 
-  it.skipIf(process.platform !== "linux")(
-    "kills a bridge process exceeding the RSS ceiling with RESOURCE_LIMIT_EXCEEDED",
-    async () => {
-      const bin = fakeBinary("hog.mjs", `
-        const b = Buffer.alloc(300 * 1024 * 1024, 1);
-        let d = ""; process.stdin.on("data", c => d += c);
-        setTimeout(() => console.log(JSON.stringify({version:1,status:"ok",finalUrl:"http://127.0.0.1:9/",html:"<html></html>",elements:0})), 30000);
-      `);
-      const gate: BrowserGateConfig = { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } };
-      const started = Date.now();
-      const out = await attemptBrowserRender("http://127.0.0.1:9/hog", gate, { timeoutMs: 20_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 });
-      expect(out.ok).toBe(false);
-      if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
-      expect(Date.now() - started).toBeLessThan(10_000);
-    },
-  );
+
 });
 
 describe("attemptBrowserRender", () => {
@@ -115,7 +101,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1:9/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out).toEqual({ ok: true, finalUrl: "http://127.0.0.1:9/x", html: "<html>hi</html>", elements: 3 });
@@ -125,7 +111,7 @@ describe("attemptBrowserRender", () => {
     const bin = fakeBinary("never.mjs", `console.log("{}")`);
     const out = await attemptBrowserRender(
       "http://93.184.216.34/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -135,85 +121,37 @@ describe("attemptBrowserRender", () => {
   it("refuses an empty allowlist without spawning", async () => {
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: [], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: [], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
     if (!out.ok) expect(out.code).toBe("POLICY_DENIED");
   });
 
-  it("pinned gate with empty allowlist still spawns (proxy classifier governs)", async () => {
-    const bin = fakeBinary("pinned.mjs", `
-      let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
-        const req=JSON.parse(d);
-        console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>pinned:"+String(req.enforcePinned)+"</html>",elements:1}));
-      });`);
+  it("denies an empty allowlist even when pinning is requested", async () => {
     const out = await attemptBrowserRender(
       "http://93.184.216.34/x",
-      { binaryPath: bin, allowedHosts: [], pinned: true, isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: "/nonexistent", allowedHosts: [], pinned: true, isolation: { mode: "test-process-group" } },
       LIMITS,
     );
-    expect(out.ok).toBe(true);
-    if (out.ok) expect(out.html).toContain("pinned:true");
+    expect(out).toMatchObject({ ok: false, code: "POLICY_DENIED" });
   });
 
-  it("browserGateFromEnv parses pinned flag", () => {
-    const gate = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_BROWSER_PINNED: "1",
-    });
-    expect(gate?.pinned).toBe(true);
-    const unpinned = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-    });
-    expect(unpinned?.pinned).toBeUndefined();
+  it("requires an explicit host list and never enables RSS-only isolation", () => {
+    const env = { EDGEREADER_BROWSER_ENABLED: "1", EDGEREADER_BROWSER_BINARY: "/bin/true" };
+    expect(browserGateFromEnv(env)).toBeNull();
+    expect(browserGateFromEnv({ ...env, EDGEREADER_BROWSER_ALLOWED_HOSTS: "example.com",
+      EDGEREADER_BROWSER_ISOLATION: "rss-only", EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES: "1" })).toBeNull();
+    expect(browserGateFromEnv({ ...env, EDGEREADER_BROWSER_ALLOWED_HOSTS: "example.com" })?.pinned).toBe(true);
   });
 
-  it("isolation resolves to strict cgroup by default, with opt-out env", () => {
-    const def = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
+  it("resolves only strict cgroup configuration", () => {
+    const env = { EDGEREADER_BROWSER_ENABLED: "1", EDGEREADER_BROWSER_BINARY: "/bin/true",
+      EDGEREADER_BROWSER_ALLOWED_HOSTS: "example.com" };
+    expect(browserGateFromEnv(env)?.isolation).toEqual({
+      mode: "cgroup", root: "/sys/fs/cgroup/edgereader-browser", maxMemoryBytes: 256 * 1024 * 1024,
     });
-    expect(def?.isolation).toEqual({
-      mode: "cgroup",
-      root: "/sys/fs/cgroup/edgereader-browser",
-      maxMemoryBytes: 256 * 1024 * 1024,
-    });
-    const custom = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_CGROUP_ROOT: "/sys/fs/cgroup/custom-root",
-      EDGEREADER_BROWSER_MEMORY_MAX_MIB: "128",
-    });
-    expect(custom?.isolation).toEqual({
-      mode: "cgroup",
-      root: "/sys/fs/cgroup/custom-root",
-      maxMemoryBytes: 128 * 1024 * 1024,
-    });
-    const bad = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_BROWSER_MEMORY_MAX_MIB: "banana",
-    });
-    expect(bad).toBeNull();
-  });
-
-  it("RSS-only isolation requires the explicit experimental-fixture marker", () => {
-    const unmarked = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_BROWSER_ISOLATION: "rss-only",
-    });
-    expect(unmarked).toBeNull();
-    const marked = browserGateFromEnv({
-      EDGEREADER_BROWSER_ENABLED: "1",
-      EDGEREADER_BROWSER_BINARY: "/bin/true",
-      EDGEREADER_BROWSER_ISOLATION: "rss-only",
-      EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES: "1",
-    });
-    expect(marked?.isolation).toEqual({ mode: "experimental-rss-only" });
+    expect(browserGateFromEnv({ ...env, EDGEREADER_BROWSER_MEMORY_MAX_MIB: "banana" })).toBeNull();
   });
 
   it("maps bridge errors to sanitized fixed messages", async () => {
@@ -223,7 +161,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out).toEqual({
@@ -238,7 +176,7 @@ describe("attemptBrowserRender", () => {
     const started = Date.now();
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       { ...LIMITS, timeoutMs: 200 },
     );
     expect(out.ok).toBe(false);
@@ -253,7 +191,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       { ...LIMITS, maxSerializedBytes: 1024 },
     );
     expect(out.ok).toBe(false);
@@ -263,7 +201,7 @@ describe("attemptBrowserRender", () => {
   it("missing binary is a structured INTERNAL failure", async () => {
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -278,6 +216,8 @@ describe("attemptBrowserRender process lifecycle", () => {
     for (;;) {
       try {
         process.kill(pid, 0);
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")) return true;
       } catch {
         return true;
       }
@@ -303,7 +243,7 @@ describe("attemptBrowserRender process lifecycle", () => {
       const started = Date.now();
       const out = await attemptBrowserRender(
         "http://127.0.0.1/x",
-        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
         { ...LIMITS, timeoutMs: 300 },
       );
       expect(out.ok).toBe(false);
@@ -335,7 +275,7 @@ describe("attemptBrowserRender process lifecycle", () => {
       );
       const out = await attemptBrowserRender(
         "http://127.0.0.1/x",
-        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
         LIMITS,
       );
       expect(out.ok).toBe(false);
@@ -349,12 +289,24 @@ describe("attemptBrowserRender process lifecycle", () => {
     const bin = fakeBinary("instant-exit.cjs", "process.exit(7);");
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "experimental-rss-only" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
     if (!out.ok) expect(out.code).toBe("INTERNAL");
     // The Node service survived: we are still executing this suite.
     expect(true).toBe(true);
+  });
+});
+
+describe("cancellation before launch", () => {
+  it("handles an already-aborted signal with process handlers installed", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const out = await attemptBrowserRender("http://127.0.0.1/x", {
+      binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"],
+      isolation: { mode: "test-process-group" },
+    }, LIMITS, controller.signal);
+    expect(out).toMatchObject({ ok: false, code: "TIMEOUT" });
   });
 });

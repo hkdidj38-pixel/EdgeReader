@@ -92,6 +92,9 @@ jobs:
       - name: Actor tests (real bridge binary)
         run: |
           set -o pipefail
+          test -f /sys/fs/cgroup/cgroup.controllers
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers
+          sudo -n true
           npm --prefix apify test 2>&1 | tee apify-test.log
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
@@ -134,43 +137,61 @@ jobs:
       # Explicit non-default target: exercises the retained experimental
       # bridge inside an image. The platform/default build is the last
       # stage (`runtime-static`, no browser binary) verified below.
-      - name: Build Actor image (hybrid runtime, explicit target)
-        run: docker build --target runtime-hybrid -f apify/Dockerfile -t edgereader-hybrid:test .
+      - name: Build Actor image (hybrid default entrypoint)
+        run: |
+          node scripts/sync-hybrid-dockerfile.mjs --check
+          docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid:test .
+          test "$(docker image inspect edgereader-hybrid:test --format '{{json .Config.Cmd}}')" = '["node","dist/main-hybrid.js"]'
+          docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1)"
+
       - name: Default build is the static-only image (F8)
         run: |
           set -euo pipefail
           docker build -f apify/Dockerfile -t edgereader-default:test .
-          docker run --rm --entrypoint node edgereader-default:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in DEFAULT image'); process.exit(1); } console.log('default image is static-only');"
+          test "$(docker image inspect edgereader-default:test --format '{{json .Config.Cmd}}')" = '["node","dist/main.js"]'
+          test "$(docker run --rm --entrypoint id edgereader-default:test -u)" != "0"
+          docker run --rm --entrypoint node edgereader-default:test -e "const fs=require('fs'); for (const p of ['/usr/local/bin/edgereader-browser','/app/dist/main-hybrid.js','/usr/local/lib/node_modules/npm']) if (fs.existsSync(p)) { console.error('unexpected runtime artifact',p); process.exit(1); } console.log('default image is static-only');"
       - name: Image runs as non-root
         run: |
           who="$(docker run --rm --entrypoint id edgereader-hybrid:test -u)"
           echo "container uid: $who"
           test "$who" != "0"
-      - name: Run container under 256 MiB against a local fixture input
+      - name: Reject hybrid startup without strict delegation
         run: |
           set -euo pipefail
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
           mkdir -p ci-out
           chmod 777 ci-out
-          printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT.json
-          docker run --rm --memory=256m \
+          if docker run --rm --memory=256m \
             -e EDGEREADER_BROWSER_ENABLED=1 \
-            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
-            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=127.0.0.1 \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=example.com \
             -e EDGEREADER_BROWSER_ISOLATION=rss-only \
-            -e EDGEREADER_BROWSER_EXPERIMENTAL_FIXTURES=1 \
             -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
             -v "$PWD/ci-out:/app/storage" \
-            edgereader-hybrid:test
-          test -f ci-out/datasets/default/000000001.json
-          grep -q '"schemaVersion": 1' ci-out/datasets/default/000000001.json
-          grep -q '"code": "INVALID_INPUT"' ci-out/datasets/default/000000001.json
-          echo "container dataset written under 256m limit:" && cat ci-out/datasets/default/000000001.json
+            edgereader-hybrid:test > ci-hybrid-start.log 2>&1; then
+            echo "Hybrid unexpectedly accepted RSS-only isolation"; exit 1
+          fi
+          grep -q 'hybrid-config-invalid' ci-hybrid-start.log
+          test ! -e ci-out/datasets/default/000000001.json
+          if docker run --rm --memory=256m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=example.com \
+            -e EDGEREADER_CGROUP_ROOT=/sys/fs/cgroup/edgereader-unavailable \
+            -v "$PWD/ci-INPUT.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-out:/app/storage" \
+            edgereader-hybrid:test > ci-hybrid-undelegated.log 2>&1; then
+            echo "Hybrid unexpectedly accepted an undelegated cgroup"; exit 1
+          fi
+          grep -q 'hybrid-config-invalid' ci-hybrid-undelegated.log
+          test ! -e ci-out/datasets/default/000000001.json
       - name: Bridge binary present and allowlist-denying inside image
         run: |
           set -euo pipefail
           out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test)"
           echo "$out"
           grep -q 'POLICY_DENIED' <<<"$out"
+      - name: Adversarial hybrid container tests
+        run: node scripts/test-hybrid-container.mjs edgereader-hybrid:test
       - name: Static profile rejects hybrid input (default image)
         run: |
           set -euo pipefail
@@ -185,13 +206,13 @@ jobs:
             edgereader-default:test > ci-hybrid.log 2>&1; then
             echo "Hybrid input unexpectedly succeeded"; exit 1
           fi
-          grep -q 'Unsupported execution mode' ci-hybrid.log
+          grep -q '"event":"actor-run-failed".*"failure":"invalid-input"' ci-hybrid.log
           test ! -e ci-out2/datasets/default/000000001.json
       - name: Static-only image excludes browser binary and runs static Actor
         run: |
           set -euo pipefail
           docker build --target runtime-static -f apify/Dockerfile -t edgereader-static-only:test .
-          docker run --rm --entrypoint node edgereader-static-only:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser')) { console.error('browser binary present in static image'); process.exit(1); } console.log('no browser binary in static image');"
+          docker run --rm --entrypoint node edgereader-static-only:test -e "const fs=require('fs'); if (fs.existsSync('/usr/local/bin/edgereader-browser') || fs.existsSync('/app/dist/main-hybrid.js')) { console.error('browser binary present in static image'); process.exit(1); } console.log('no browser binary in static image');"
           mkdir -p ci-out3
           chmod 777 ci-out3
           printf '%s' '{"urls":["http://127.0.0.1:9/x"]}' > ci-INPUT3.json
@@ -224,63 +245,3 @@ jobs:
           curl -fsS -H 'X-Api-Key: ci-server-key' http://127.0.0.1:4321/v1/capabilities | grep -q '"post_forms":"disabled"'
           curl -fsS http://127.0.0.1:4321/openapi.json | grep -q '"/v1/open"'
           echo "server-mode container OK under 256m"
-      - name: Cgroup benchmark 256 MiB (100 attempts, in-container fixture)
-        run: |
-          set -euo pipefail
-          docker run --rm --memory=256m \
-            --entrypoint node \
-            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
-            -e BENCH_LABEL=ci-256m \
-            -v "$PWD/scripts:/bench:ro" \
-            edgereader-hybrid:test /bench/browser-benchmark.mjs > bench-256.jsonl 2>bench-256.err || true
-          tail -1 bench-256.jsonl
-          grep -q '"attempts":100' bench-256.jsonl
-          tail -1 bench-256.jsonl | grep -o '"peakBytes":"[0-9]*"'
-          tail -1 bench-256.jsonl | grep -o '"max":"[0-9]*"' || true
-      - name: Cgroup benchmark 512 MiB (100 attempts, in-container fixture)
-        run: |
-          set -euo pipefail
-          docker run --rm --memory=512m \
-            --entrypoint node \
-            -e EDGEREADER_BROWSER_BINARY=/usr/local/bin/edgereader-browser \
-            -e BENCH_LABEL=ci-512m \
-            -v "$PWD/scripts:/bench:ro" \
-            edgereader-hybrid:test /bench/browser-benchmark.mjs > bench-512.jsonl 2>bench-512.err || true
-          tail -1 bench-512.jsonl
-          grep -q '"attempts":100' bench-512.jsonl
-          tail -1 bench-512.jsonl | grep -o '"peakBytes":"[0-9]*"'
-          tail -1 bench-512.jsonl | grep -o '"max":"[0-9]*"' || true
-      - name: Upload benchmark evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: benchmark-evidence
-          path: |
-            bench-256.jsonl
-            bench-256.err
-            bench-512.jsonl
-            bench-512.err
-          if-no-files-found: error
-      - name: Emit benchmark evidence as annotations
-        if: always()
-        run: |
-          encode() { local m; m="$(cat "$1")"; m="${m//%/%25}"; m="${m//$'\r'/\%0D}"; m="${m//$'\n'/\%0A}"; printf '%s' "$m"; }
-          # Full jsonl rows overflow the 4096-char annotation cap: emit the
-          # aggregate summary (outcomes, latency percentiles, peaks, events).
-          summary() {
-            python3 - "$1" <<'PY'
-          import json, sys
-          with open(sys.argv[1]) as fh:
-              lines = [l for l in fh if l.strip()]
-          obj = json.loads(lines[-1])
-          keys = ("label", "cgroup", "attempts", "outcomes", "bridgePeakMiBMax",
-                  "simultaneousPeakMiBMax", "nodeParentVmHwmMiB", "latencyAllMs", "latencyOkMs")
-          print(json.dumps({k: obj[k] for k in keys if k in obj}, separators=(",", ":")))
-          PY
-          }
-          if [ -f bench-256.jsonl ]; then
-            echo "::error title=CI-EVIDENCE bench 256MiB summary::$(encode <(summary bench-256.jsonl))"
-          fi
-          if [ -f bench-512.jsonl ]; then
-            echo "::error title=CI-EVIDENCE bench 512MiB summary::$(encode <(summary bench-512.jsonl))"
-          fi

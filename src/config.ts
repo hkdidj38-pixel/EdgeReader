@@ -48,6 +48,7 @@ export type BrowserFallback = (input: {
   url: string;
   staticOutputs: DocumentOutputs;
   staticFinalUrl: string;
+  signal?: AbortSignal;
 }) => Promise<BrowserFallbackResult | null>;
 
 /** Deployment variables and runtime wiring. */
@@ -66,7 +67,9 @@ export interface Env {
   /** Hybrid profile: server-injected browser fallback (see BrowserFallback). */
   browserFallback?: BrowserFallback;
   /** Isolation behind browserFallback, for accurate capability reporting. */
-  hybridIsolation?: "cgroup_v2" | "experimental_rss_only" | null;
+  hybridIsolation?: "cgroup_v2" | null;
+  /** False after a containment cleanup failure. */
+  hybridReady?: () => boolean;
 }
 
 /** Resolve the injected snapshot store, failing closed if absent. */

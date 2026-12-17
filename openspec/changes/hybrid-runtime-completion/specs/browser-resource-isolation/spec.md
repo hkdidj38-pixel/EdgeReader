@@ -2,92 +2,52 @@
 
 ## Purpose
 
-cgroup v2 memory containment for browser processes so a browser memory explosion
-cannot take down the Node.js service: enforced `memory.max`, process and descendant
-cleanup across every termination path, fail-closed gating when strict isolation is
-unavailable, and an explicitly-marked RSS-only mode reserved for experimental
-fixture tests.
+Contain browser initialization and execution in a verified cgroup v2 subtree.
 
 ## ADDED Requirements
 
-### Requirement: Browser execution requires enforced cgroup v2 memory containment
+### Requirement: Browser execution requires strict containment
 
-The hybrid browser adapter SHALL place every browser process in a dedicated cgroup
-with an enforced `memory.max` limit before any page load begins. If strict isolation
-cannot be established (cgroup v2 unavailable, limit not writable, containment setup
-fails), the system SHALL refuse to enable hybrid execution — it SHALL NOT silently
-downgrade to RSS-only monitoring in the supported path.
+The hybrid runtime SHALL require a delegated cgroup v2 root. It SHALL set and
+read back memory.max, memory.swap.max and memory.oom.group before launching the
+browser. It SHALL require cgroup.kill. The launcher SHALL join the cgroup before
+it executes the browser. The runtime SHALL refuse startup if the probe fails.
 
-#### Scenario: Browser process is contained before navigation
+#### Scenario: Isolation is unavailable
 
-- **WHEN** a browser attempt starts in the supported hybrid runtime
-- **THEN** the browser process runs inside a cgroup with a non-default `memory.max`
-  before any navigation request is issued
+- **WHEN** the root is unavailable or its controls cannot be verified
+- **THEN** hybrid startup fails and no browser is executed
 
-#### Scenario: Isolation unavailable fails closed
+#### Scenario: Memory is exhausted
 
-- **WHEN** cgroup v2 memory containment cannot be established on the host
-- **THEN** the browser gate refuses to enable, the hybrid entrypoint rejects startup,
-  and no browser process is spawned
+- **WHEN** the browser exceeds its memory limit
+- **THEN** the browser tree terminates, the service survives and the attempt
+  reports a resource-limit failure
 
-### Requirement: Memory exhaustion of the browser does not take down the Node service
+### Requirement: Teardown is confirmed
 
-When a browser process exhausts its cgroup `memory.max`, the system SHALL terminate
-only the browser process tree, release the per-attempt cgroup, report a structured
-per-URL result (`RESOURCE_LIMIT` or equivalent), and keep the Node.js service alive.
+The adapter SHALL retain its concurrency slot until the owned cgroup is empty
+and removed and the child has closed. It SHALL attempt cleanup on success,
+timeout, cancellation, launch failure, protocol failure and crash. A cleanup
+failure SHALL be reported and SHALL prevent further attempts in that process.
+Cleanup SHALL affect only the cgroup created for that attempt.
 
-#### Scenario: Browser OOM is isolated
+#### Scenario: Another instance is running
 
-- **WHEN** a browser page allocates beyond its `memory.max`
-- **THEN** the browser process tree is killed by the kernel or adapter, the cgroup is
-  cleaned up, the URL result reports the resource-limit outcome, and the Node.js
-  service continues serving subsequent requests
+- **WHEN** a new service probes its root
+- **THEN** it leaves the other instance's cgroups and processes untouched
 
-### Requirement: Browser process tree is cleaned up on every termination path
+#### Scenario: Cleanup fails
 
-The adapter SHALL terminate and reap the entire browser process group on normal
-completion, timeout, caller cancellation (abort), and crash, and SHALL remove the
-per-attempt cgroup after each path. No orphaned browser processes or cgroup
-directories may remain after an attempt finishes.
+- **WHEN** a cgroup cannot be removed or a child cannot be confirmed closed
+- **THEN** the attempt reports TEARDOWN_FAILED and further attempts are denied
 
-#### Scenario: Timeout kills descendants
+### Requirement: No silent downgrade
 
-- **WHEN** a browser attempt exceeds its deadline
-- **THEN** the whole process group is SIGKILLed, descendants are reaped, and the
-  per-attempt cgroup is removed
+Environment configuration SHALL NOT enable RSS-only or process-group-only
+execution. Hermetic unit tests MAY inject a process-group fixture directly.
 
-#### Scenario: Cancellation kills descendants
+#### Scenario: Strict delegation is unavailable
 
-- **WHEN** the caller aborts an in-flight browser attempt
-- **THEN** the whole process group is terminated, descendants are reaped, and the
-  per-attempt cgroup is removed
-
-#### Scenario: Crash cleanup
-
-- **WHEN** the browser process crashes or exits unexpectedly mid-attempt
-- **THEN** remaining descendants are killed, the cgroup is removed, and the attempt
-  resolves with a structured failure result
-
-#### Scenario: Normal exit cleanup
-
-- **WHEN** a browser attempt completes successfully
-- **THEN** the process group is reaped and the per-attempt cgroup is removed before
-  the result is returned
-
-### Requirement: RSS-only execution is restricted to experimental fixture tests
-
-RSS-only monitoring (no cgroup `memory.max`) SHALL be available only when explicitly
-configured for experimental fixture tests. The supported hybrid runtime SHALL never
-enable RSS-only mode implicitly or as a fallback when containment is unavailable.
-
-#### Scenario: Fixture test opts into RSS-only
-
-- **WHEN** an experimental fixture test explicitly sets the RSS-only environment gate
-  and the experimental marker
-- **THEN** the adapter runs with RSS monitoring only, and the mode is recorded as
-  experimental/non-production
-
-#### Scenario: Supported runtime never downgrades
-
-- **WHEN** the supported hybrid runtime cannot establish cgroup containment
-- **THEN** hybrid execution stays disabled rather than falling back to RSS-only
+- **WHEN** the hybrid entrypoint cannot establish strict containment
+- **THEN** it rejects startup

@@ -45,9 +45,9 @@ The static-release check SHALL continue to enforce this on every change.
 
 ### Requirement: Hybrid profile uses pinned and locked builds
 
-The hybrid profile SHALL pin its base images and dependency versions, and the Rust
-build SHALL use `--locked` against the committed `Cargo.lock`. No floating versions
-are allowed in the hybrid image build.
+The hybrid profile SHALL pin the Node.js 24 and Rust 1.96 base images by
+digest. The Rust build SHALL use `--locked` against the committed `Cargo.lock`.
+Scan the resulting image before hosted validation.
 
 #### Scenario: Rust build is locked
 
@@ -57,8 +57,8 @@ are allowed in the hybrid image build.
 #### Scenario: Dependencies are pinned
 
 - **WHEN** the hybrid image build resolves dependencies
-- **THEN** all base images and package versions come from pinned references
-  (digests or lockfiles)
+- **THEN** base image digests and application lockfiles identify the inputs.
+  Distribution packages are resolved during the build and scanned.
 
 ### Requirement: Both profiles run as non-root
 
@@ -88,3 +88,13 @@ consumption of the actual workload (Node + bridge) rather than assuming the stat
 - **WHEN** the hybrid profile memory policy is set or confirmed
 - **THEN** measured peak consumption for the supported workload is recorded and the
   limit is derived from it
+
+### Requirement: Hybrid Actor build selects the hybrid entrypoint
+
+The hybrid Actor configuration SHALL use the explicit hybrid Dockerfile. CI
+SHALL verify its default command and the static image's browser exclusion.
+
+#### Scenario: Hybrid default command
+
+- **WHEN** the hybrid Dockerfile is built without a target
+- **THEN** its command starts `dist/main-hybrid.js` as a non-root user

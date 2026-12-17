@@ -20,9 +20,9 @@
 //! strips credential headers on plain-http forwards, gates methods to
 //! GET/HEAD, and tunnels HTTPS via CONNECT with end-to-end TLS verification
 //! against the original hostname. Redirect hops and subresource/JS-fetch
-//! requests all traverse this proxy per hop. Fixture hosts (server-supplied
-//! allowlist, loopback in tests) bypass the classifier tier by explicit
-//! operator configuration; all other hosts get classifier+pinned dialing.
+//! requests all traverse this proxy per hop. Pinned mode requires an explicit
+//! allowlist and validates every address, including allowlisted hosts. Only
+//! direct, unpinned test fixtures can use loopback.
 //! JS WebSocket is disabled natively via the vendored S5.2 patch
 //! (vendor/oxibrowser-core: `disable_websocket` skips constructor
 //! registration and the bridge thread — no JS-level stub is relied upon).
@@ -31,7 +31,7 @@
 //! future upstream path that bypasses the HTTP client. Arbitrary-URL browser
 //! execution therefore remains **disabled by default and NO-GO**
 //! until those residuals are closed; fixture mode is for controlled hosts.
-//! No shell, no inherited secrets (adapter spawns a minimal env), no external
+//! No inherited secrets (adapter supplies a minimal env), no external
 //! listener (loopback proxy only), no daemon: one request, then exit.
 
 use std::io::{self, Read, Write};
@@ -65,16 +65,15 @@ struct Request {
     max_dom_nodes: usize,
     max_depth: usize,
     allowed_hosts: Vec<String>,
-    /// Pinned-enforcement mode: proxy classifier tier governs non-allowlisted
-    /// hosts with resolve-once/dial-IP. Absent/false keeps fixture-allowlist
-    /// pre-navigation refusal (S5 behavior).
+    /// Pinned mode validates all allowlisted destinations at connection time.
+    /// An unpinned mode exists for direct, controlled test fixtures.
     enforce_pinned: Option<bool>,
     /// OX cycle-5 (G5): bounded robots snapshot built by Node from the
-    /// shared robots engine. Absent = robots mediation inactive.
+    /// shared robots engine. Pinned mode requires this snapshot.
     robots_snapshot: Option<RobotsSnapshotIn>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RobotsOriginIn {
     origin: String,
@@ -82,7 +81,7 @@ struct RobotsOriginIn {
     disallow: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RobotsSnapshotIn {
     v: u32,
@@ -167,19 +166,26 @@ fn validate_request(req: &Request) -> Result<Url, String> {
             "destination host not allowlisted",
         ));
     }
-    if req.enforce_pinned != Some(true) {
-        let allowed = req
-            .allowed_hosts
-            .iter()
-            .any(|h| h.trim().to_ascii_lowercase() == host);
-        if !allowed {
-            return Err(error_json(
-                "POLICY_DENIED",
-                "destination host not allowlisted",
-            ));
-        }
+    // Every tier requires an explicit host. Pinned mode additionally
+    // validates every connection, including these hosts.
+    if !req.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&host)) {
+        return Err(error_json("POLICY_DENIED", "destination host not allowlisted"));
+    }
+    // Direct unpinned execution exists only for literal loopback fixtures.
+    // Never allow a public host or a DNS name into the unpinned proxy.
+    let fixture_host = |h: &str| matches!(h.trim(), "127.0.0.1" | "::1");
+    if req.enforce_pinned != Some(true)
+        && (!fixture_host(&host) || !req.allowed_hosts.iter().all(|h| fixture_host(h)))
+    {
+        return Err(error_json("POLICY_DENIED", "unpinned execution requires loopback fixtures"));
+    }
+    if req.enforce_pinned == Some(true) && req.robots_snapshot.is_none() {
+        return Err(error_json("POLICY_DENIED", "robots snapshot required"));
     }
     if let Some(snap) = &req.robots_snapshot {
+        if serde_json::to_vec(snap).map_or(true, |bytes| bytes.len() > 24 * 1024) {
+            return Err(error_json("RESOURCE_LIMIT_EXCEEDED", "robots snapshot too large"));
+        }
         if snap.v != 1 || snap.origins.len() > 8 {
             return Err(error_json("PROTOCOL_ERROR", "malformed robots snapshot"));
         }
@@ -439,38 +445,28 @@ impl oxibrowser_core::network::client::RequestPolicy for BridgeRequestPolicy {
         if host.is_empty() {
             return false;
         }
-        let fixture = self.allowed_hosts.iter().any(|h| h == &host);
-        if fixture {
-            // Operator-allowlisted tier (ephemeral fixture listeners):
-            // destination allowed on any port; robots gate below applies.
-            return self.robots_allows_url(url);
-        }
-        if !self.pinned {
+        if !self.allowed_hosts.iter().any(|h| h == &host) {
             return false;
         }
-        // Pinned tier: literal blocked IPs denied here as well as at the
-        // proxy; hostnames are resolved+classified by the proxy.
-        if let Ok(ip) = host.parse::<IpAddr>()
-            && is_blocked_ip(ip)
-        {
-            return false;
+        if self.pinned {
+            if let Ok(ip) = host.parse::<IpAddr>() && is_blocked_ip(ip) {
+                return false;
+            }
+            if !matches!(url.port(), None | Some(80) | Some(443)) {
+                return false;
+            }
         }
-        let port_ok = match url.port() {
-            None => true,
-            Some(80) | Some(443) => true,
-            _ => false,
-        };
-        port_ok && self.robots_allows_url(url)
+        self.robots_allows_url(url)
     }
 }
 
 impl BridgeRequestPolicy {
     /// G5 gate: with a snapshot installed, every request must match a
     /// snapshotted origin (fail closed on miss) and pass its rules.
-    /// Without a snapshot the gate is inactive (legacy/direct callers).
+    /// Only unpinned direct test fixtures may omit the snapshot.
     fn robots_allows_url(&self, url: &Url) -> bool {
         let Some(snap) = &self.robots else {
-            return true;
+            return !self.pinned;
         };
         let origin = origin_of(url);
         let Some(entry) = snap.origins.iter().find(|o| o.origin == origin) else {
@@ -509,18 +505,8 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
         return None;
     }
     let lower = host.to_ascii_lowercase();
-    let fixture_tier = policy
-        .allowed_hosts
-        .iter()
-        .any(|h| h.trim().to_ascii_lowercase() == lower);
-    // Port gate (F7): for non-allowlisted hosts (the pinned tier that can
-    // reach arbitrary public IPs) both CONNECT tunnels and plain-http
-    // proxying dial only allowlisted ports ([80, 443] in production).
-    // Previously any port on a public IP was dialable (CONNECT host:22).
-    // Operator-allowlisted fixture hosts are exempt: fixture servers bind
-    // ephemeral ports and the allowlist itself is operator-controlled env
-    // (gate defaults off; see browser-adapter.ts).
-    if !fixture_tier && !policy.allowed_ports.contains(&port) {
+    let allowed = policy.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&lower));
+    if !allowed || (policy.pinned && !policy.allowed_ports.contains(&port)) {
         return None;
     }
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -534,13 +520,7 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
     if ips.is_empty() {
         return None;
     }
-    if fixture_tier {
-        return ips.first().map(|ip| SocketAddr::new(*ip, port));
-    }
-    if !policy.pinned {
-        return None;
-    }
-    if ips.iter().any(|ip| is_blocked_ip(*ip)) {
+    if policy.pinned && ips.iter().any(|ip| is_blocked_ip(*ip)) {
         return None;
     }
     ips.first().map(|ip| SocketAddr::new(*ip, port))
@@ -1072,42 +1052,8 @@ async fn run(req: Request) -> String {
                 .unwrap_or_else(|| parsed.as_str().to_string());
             let final_parsed = Url::parse(&final_url).map_err(|_| "NAVIGATION_FAILED")?;
             let final_host = host_of(&final_parsed);
-            if pinned {
-                // Defense-in-depth post-check (the proxy is the boundary):
-                // non-allowlisted final hosts must classify public.
-                let allowlisted = req
-                    .allowed_hosts
-                    .iter()
-                    .any(|h| h.trim().to_ascii_lowercase() == final_host);
-                if !allowlisted {
-                    match final_host.parse::<IpAddr>() {
-                        Ok(ip) => {
-                            if is_blocked_ip(ip) {
-                                return Err("POLICY_DENIED");
-                            }
-                        }
-                        Err(_) => {
-                            let resolved =
-                                tokio::net::lookup_host((final_host.as_str(), 443)).await;
-                            match resolved {
-                                Ok(addrs) => {
-                                    if addrs.map(|a| a.ip()).any(is_blocked_ip) {
-                                        return Err("POLICY_DENIED");
-                                    }
-                                }
-                                Err(_) => return Err("POLICY_DENIED"),
-                            }
-                        }
-                    }
-                }
-            } else {
-                let allowed = req
-                    .allowed_hosts
-                    .iter()
-                    .any(|h| h.trim().to_ascii_lowercase() == final_host);
-                if !allowed {
-                    return Err("POLICY_DENIED");
-                }
+            if !req.allowed_hosts.iter().any(|h| h.trim().eq_ignore_ascii_case(&final_host)) {
+                return Err("POLICY_DENIED");
             }
             let snapshot = guard
                 .dom_snapshot()
@@ -1186,6 +1132,23 @@ mod tests {
     use super::*;
     use oxibrowser_core::js::dom_snapshot::DomNode;
     use std::collections::HashMap;
+
+    #[test]
+    fn unpinned_requests_are_limited_to_literal_loopback_fixtures() {
+        for (url, hosts) in [
+            ("https://example.com/", vec!["example.com"]),
+            ("http://127.0.0.1/", vec!["127.0.0.1", "example.com"]),
+            ("http://localhost/", vec!["localhost"]),
+        ] {
+            let req: Request = serde_json::from_value(serde_json::json!({
+                "version": 1, "url": url, "timeoutMs": 1000,
+                "maxResponseBytes": 1024, "maxSerializedBytes": 1024,
+                "maxDomNodes": 100, "maxDepth": 10, "allowedHosts": hosts
+            })).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&validate_request(&req).unwrap_err()).unwrap();
+            assert_eq!(response["error"]["code"], "POLICY_DENIED");
+        }
+    }
 
     fn elem(id: u32, tag: &str, attrs: Vec<(&str, &str)>, children: Vec<u32>) -> DomNode {
         DomNode {
@@ -1349,7 +1312,7 @@ mod tests {
             }
         });
         let policy = ProxyPolicy {
-            allowed_hosts: vec![],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![origin_port],
@@ -1433,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn port_gate_refuses_non_web_ports_for_pinned_hosts() {
         let policy = ProxyPolicy {
-            allowed_hosts: vec![],
+            allowed_hosts: vec!["93.184.216.34".to_string()],
             pinned: true,
             max_response_bytes: 1024 * 1024,
             allowed_ports: vec![80, 443],
@@ -1658,7 +1621,17 @@ mod tests {
     #[test]
     fn request_policy_truth_table() {
         use oxibrowser_core::network::client::RequestPolicy as _;
-        let pinned = BridgeRequestPolicy { pinned: true, allowed_hosts: vec![], robots: None };
+        let pinned = BridgeRequestPolicy {
+            pinned: true,
+            allowed_hosts: vec!["example.com".into(), "8.8.8.8".into(), "127.0.0.1".into(), "::1".into()],
+            robots: Some(serde_json::from_value(serde_json::json!({
+                "v": 1, "origins": [
+                    {"origin":"https://example.com","allow":[],"disallow":[]},
+                    {"origin":"http://example.com","allow":[],"disallow":[]},
+                    {"origin":"http://8.8.8.8","allow":[],"disallow":[]}
+                ]
+            })).unwrap()),
+        };
         let fixture = BridgeRequestPolicy {
             pinned: false,
             allowed_hosts: vec!["127.0.0.1".to_string()],
@@ -1673,6 +1646,7 @@ mod tests {
         assert!(!pinned.evaluate("GET", &u("http://127.0.0.1/"), &[]));
         assert!(!pinned.evaluate("GET", &u("http://[::1]/"), &[]));
         assert!(pinned.evaluate("GET", &u("http://8.8.8.8/"), &[]));
+        assert!(!pinned.evaluate("GET", &u("https://unknown.example/"), &[]));
         assert!(!pinned.evaluate("GET", &u("https://user:pass@example.com/"), &[]));
         assert!(!pinned.evaluate("GET", &u("ws://example.com/"), &[]));
         assert!(!pinned.evaluate("GET", &u("file:///etc/passwd"), &[]));

@@ -7,7 +7,7 @@
 # Layout created (owner: the invoking user, SUDO_UID):
 #
 #   <base>/                     process-free; subtree_control carries memory
-#   <base>/<label>/             per-test-file root (parallel-safe sweeps)
+#   <base>/<label>/             unique per-test-file root
 #   <base>/<label>/service/     <pid> is moved here — the delegation
 #                               precondition: migrating a process requires
 #                               write access to the SOURCE cgroup's
@@ -39,10 +39,11 @@ if ! grep -qw memory /sys/fs/cgroup/cgroup.controllers; then
   echo "prepare-test-cgroup.sh: memory controller unavailable" >&2
   exit 1
 fi
-case "$BASE" in
-  /sys/fs/cgroup|/sys/fs/cgroup/*) ;;
-  *) echo "prepare-test-cgroup.sh: base must live inside the cgroup2 mount" >&2; exit 1 ;;
-esac
+if [[ ! "$PID" =~ ^[1-9][0-9]*$ || ! "$LABEL" =~ ^[a-zA-Z0-9_-]+$ ||
+      ! "$BASE" =~ ^/sys/fs/cgroup/edgereader-tests[a-zA-Z0-9_-]*$ ]]; then
+  echo "prepare-test-cgroup.sh: invalid pid, label or base" >&2
+  exit 1
+fi
 
 mkdir -p "$BASE"
 if ! grep -qw memory "$BASE/cgroup.subtree_control" 2>/dev/null; then
@@ -58,7 +59,7 @@ mkdir -p "$BASE/$LABEL/service"
 # Ownership is the delegation: cgroup.procs of every directory in the
 # subtree becomes writable by the test user, enabling user->user migration
 # of spawned bridge processes.
-chown -R "$SUDO_UID:$SUDO_GID" "$BASE"
+chown -R "$SUDO_UID:$SUDO_GID" "$BASE/$LABEL"
 
 # Move the calling test process into its service cgroup (root performs the
 # cross-owner move from the default user slice on the first run).

@@ -29,7 +29,7 @@ SHALL remain unchanged and SHALL NOT start the browser under any configuration.
 ### Requirement: Browser configuration is validated at startup and invalid hybrid configuration is rejected
 
 The hybrid entrypoint SHALL validate browser configuration (gate enabled, isolation
-mode valid, allowlist or pinning configured, binary present when required) at startup,
+mode valid, explicit host allowlist configured, binary present when required) at startup,
 before processing any URL. Invalid hybrid configuration SHALL cause startup rejection
 with a clear error; the runtime SHALL NOT proceed with a partially-valid browser
 configuration or silently disable the browser mid-batch.
@@ -42,7 +42,7 @@ configuration or silently disable the browser mid-batch.
 #### Scenario: Invalid configuration rejects startup
 
 - **WHEN** hybrid configuration is invalid (e.g. gate enabled without any destination
-  policy, isolation unavailable, or required binary missing)
+  policy, strict isolation unavailable, or required binary missing)
 - **THEN** the entrypoint fails startup with an explicit configuration error before
   any URL is processed
 

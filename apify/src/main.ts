@@ -21,14 +21,14 @@ import { pathToFileURL } from "node:url";
 import { Actor } from "apify";
 import { createDefaultRouterDeps, runStaticBatch, ActorInputError, validateActorInput } from "./router";
 import { resolveExecutionMode } from "./server";
-import { runServerMode, sanitizedMessage } from "./server-lifecycle";
+import { runServerMode } from "./server-lifecycle";
 
 async function runBatch(): Promise<void> {
   let rawInput: unknown;
   try {
     rawInput = await Actor.getInput();
   } catch (err) {
-    const code = (err as { code?: unknown })?.code;
+    const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
     if (code === "NOT_FOUND") throw new ActorInputError("Actor input not found.");
     throw err;
   }
@@ -61,7 +61,7 @@ export async function main(): Promise<void> {
     }
 
   } catch (err) {
-    console.error(JSON.stringify({ event: "actor-run-failed", message: sanitizedMessage(err) }));
+    console.error(JSON.stringify({ event: "actor-run-failed", failure: err instanceof ActorInputError ? "invalid-input" : "internal" }));
     await Actor.fail("Actor run failed.");
   }
 }

@@ -88,12 +88,12 @@ function deps(
   };
 }
 
-// Explicit experimental RSS-only isolation: fixture tests are hermetic and
+// Explicit test process-group isolation: fixture tests are hermetic and
 // never touch cgroupfs; production gates resolve strict cgroup isolation.
 const makeGate = (): BrowserGateConfig => ({
   binaryPath: bridgeBin,
   allowedHosts: ["93.184.216.34"],
-  isolation: { mode: "experimental-rss-only" },
+  isolation: { mode: "test-process-group" },
 });
 
 describe("hybrid routing", () => {

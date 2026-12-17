@@ -104,6 +104,7 @@ export interface ActorResultItem {
 }
 
 export interface RouterDeps {
+  signal?: AbortSignal;
   transportFn?: TransportFn;
   decodeBody?: BodyDecoder;
   fetchFn?: typeof fetch;
@@ -274,6 +275,7 @@ export async function processUrl(
   const destinationPolicy = createDestinationPolicy(
     { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
     {
+      ...(deps.signal ? { signal: deps.signal } : {}),
       ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
       ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
       ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
@@ -286,6 +288,7 @@ export async function processUrl(
   const hostRateLimiter = deps.hostRateLimiter ?? defaultActorHostLimiter();
 
   const fetched = await fetchPage(canonical.url.toString(), {
+    ...(deps.signal ? { signal: deps.signal } : {}),
     method: "GET",
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),

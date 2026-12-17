@@ -20,8 +20,7 @@ cannot take the Node.js service down with it.
 - Gate 1: verify cgroup v2 `memory.max` enforcement in a real Linux environment,
   add browser-process descendant cleanup and cgroup lifecycle cleanup (exit, timeout,
   cancellation, crash), make hybrid execution fail closed when strict isolation is
-  unavailable, and restrict RSS-only execution to explicitly configured experimental
-  fixture tests.
+  unavailable, with process-group fixtures available only to hermetic tests.
 - Phase 3: a dedicated hybrid Actor entrypoint that runs `runHybridBatch` sequentially,
   keeps the static entrypoint unchanged, validates browser configuration at startup and
   rejects invalid hybrid configuration, and returns exactly one structured result per
@@ -55,7 +54,7 @@ cannot take the Node.js service down with it.
 
 - `browser-resource-isolation`: cgroup v2 memory containment for browser processes —
   enforced `memory.max`, descendant cleanup, lifecycle cleanup, fail-closed gating,
-  and RSS-only experimental fixture mode.
+  and hermetic process-group fixtures.
 - `hybrid-actor-runtime`: the supported hybrid Actor entrypoint — explicit static and
   hybrid execution profiles, startup configuration validation, sequential batch
   execution, one structured result per URL.

@@ -17,7 +17,6 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Actor } from "apify";
 import type { Env } from "../../src/config";
-import { ActorInputError } from "./router";
 import {
   buildNodeEnv,
   cleanupIntervalFromEnv,
@@ -27,16 +26,6 @@ import {
   startEdgeReaderServer,
 } from "./server";
 import { SqliteSnapshotStore } from "./sqlite-store";
-
-/** Actor failure message that never leaks internal error detail. */
-export function sanitizedMessage(err: unknown): string {
-  if (err instanceof ActorInputError) return err.message;
-  const name = (err as { name?: unknown })?.name;
-  const code = (err as { code?: unknown })?.code;
-  if (name === "ActorInputError" && code === "NOT_FOUND") return "Actor input not found.";
-  if (typeof code === "string" && code !== "") return `Actor run failed (${code}).`;
-  return "Actor run failed.";
-}
 
 export interface RunServerModeOptions {
   /**
