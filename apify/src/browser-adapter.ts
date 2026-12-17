@@ -304,7 +304,7 @@ export async function attemptBrowserRender(
       child = group
         ? spawnContained(group, gate.binaryPath)
         : spawn(gate.binaryPath, [], {
-            env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+            env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
             stdio: "pipe", shell: false, detached: true,
           });
     } catch {

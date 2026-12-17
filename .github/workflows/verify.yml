@@ -142,6 +142,7 @@ jobs:
           node scripts/sync-hybrid-dockerfile.mjs --check
           docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid:test .
           test "$(docker image inspect edgereader-hybrid:test --format '{{json .Config.Cmd}}')" = '["node","dist/main-hybrid.js"]'
+          docker run --rm --entrypoint sh edgereader-hybrid:test -c 'ldd /usr/local/bin/edgereader-browser > /tmp/bridge-ldd 2>&1; cat /tmp/bridge-ldd; ! grep -q "not found" /tmp/bridge-ldd'
           docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1)"
 
       - name: Default build is the static-only image (F8)

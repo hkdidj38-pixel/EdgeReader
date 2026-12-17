@@ -59,7 +59,7 @@ beforeAll(() => {
   writeFileSync(counterFile, "0");
   bridgeBin = join(dir, "bridge.cjs");
   const script = [
-    "#!/usr/bin/env node",
+    `#!${process.execPath}`,
     'const fs = require("fs");',
     `const counterFile = ${JSON.stringify(counterFile)};`,
     `const HYDRATED = ${JSON.stringify(HYDRATED)};`,

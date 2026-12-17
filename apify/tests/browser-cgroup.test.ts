@@ -44,7 +44,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
 
   function fakeBinary(name: string, body: string): string {
     const path = join(dir, name);
-    writeFileSync(path, `#!/usr/bin/env node\n${body}\n`);
+    writeFileSync(path, `#!${process.execPath}\n${body}\n`);
     chmodSync(path, 0o755);
     return path;
   }

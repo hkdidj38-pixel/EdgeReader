@@ -15,6 +15,15 @@ continue to flag validated dynamic paths. Such findings require review.
 | 33, clear-text logging | The Actor entrypoints log fixed event names and failure classes. Exception messages and environment values are not logged. | CodeQL on the updated PR head |
 | 31, incomplete sanitization | Inline and block code use a delimiter longer than any input backtick run. Link destinations and image labels are escaped. | Markdown delimiter and link regression tests, then CodeQL |
 
+The first stabilization scan also reported CodeQL alert 44, a medium-severity
+environment-dependent shell command. The launcher now uses a fixed search path
+and rejects relative executable paths. Its regression test passes shell
+metacharacters as data and verifies the inherited search path is ignored.
+
+GitHub showed no high-severity alerts for PR 49 after the first stabilization
+scan. Alerts 31 and 33 remained open on `main`, which this work does not modify.
+The next PR scan must confirm the launcher change.
+
 ## Codacy findings
 
 | Original issue ID | Location at reviewed head | Resolution |
@@ -67,3 +76,10 @@ The report-only static scan in [run 49965692609](https://github.com/hkdidj38-pix
 The findings were `CVE-2026-140118`, `CVE-2026-140119`, `CVE-2026-140229`, `CVE-2026-140230`, `CVE-2026-140231`, `CVE-2026-140234`, `CVE-2026-140235`, `CVE-2026-140236`, `CVE-2026-140238`, `CVE-2026-140239`, `CVE-2026-140240`, `CVE-2026-140241`, `CVE-2026-140242`, `CVE-2026-140244`, `CVE-2026-140245`, `CVE-2026-140246`, `CVE-2026-140247`, `CVE-2026-140248`, `CVE-2026-140249`, `CVE-2026-140250`, `CVE-2026-140251`, and `CVE-2026-140252`. No image exceptions are approved.
 
 The local locked Rust audit used cargo-audit 0.23.0 and found no vulnerabilities. It reported six unmaintained dependencies with no fixed upgrade in the advisory data. They are transitive dependencies of the experimental browser. Review upstream replacements before upgrading the lockfile. The audit warnings remain visible in CI. The static profile excludes the Rust browser.
+
+The first hybrid scan in [run 49974461022](https://github.com/hkdidj38-pixel/EdgeReader/actions/runs/49974461022)
+failed with 58 HIGH package findings across 20 unique advisories in the
+Debian runtime. Five package findings had fixed versions. The hybrid image now
+uses the same Alpine base as the static image and builds the bridge for musl
+with a pinned Rust image. The next image build, binary execution and scan must
+verify this change. No Debian findings were exempted.

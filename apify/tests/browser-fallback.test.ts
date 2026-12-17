@@ -87,7 +87,7 @@ beforeAll(() => {
   writeFileSync(counterFile, "0");
   bridgeBin = join(dir, "bridge.cjs");
   const script = [
-    "#!/usr/bin/env node",
+    `#!${process.execPath}`,
     'const fs = require("fs");',
     `const counterFile = ${JSON.stringify(counterFile)};`,
     `const HYDRATED = ${JSON.stringify(HYDRATED)};`,
@@ -106,7 +106,7 @@ beforeAll(() => {
   brokenBin = join(dir, "broken.cjs");
   writeFileSync(
     brokenBin,
-    ["#!/usr/bin/env node", "process.stdin.resume();", "process.stdin.on(\"end\", () => {", "  console.log(\"not-json\");", "});"].join("\n"),
+    [`#!${process.execPath}`, "process.stdin.resume();", "process.stdin.on(\"end\", () => {", "  console.log(\"not-json\");", "});"].join("\n"),
   );
   chmodSync(brokenBin, 0o755);
 });
@@ -221,7 +221,7 @@ describe("createBrowserFallback (REST/MCP openUrl contract)", () => {
     writeFileSync(
       echoBin,
       [
-        "#!/usr/bin/env node",
+        `#!${process.execPath}`,
         `const LOW = ${JSON.stringify(STATIC_LOW)};`,
         "let d = \"\";",
         "process.stdin.on(\"data\", (c) => (d += c)).on(\"end\", () => {",

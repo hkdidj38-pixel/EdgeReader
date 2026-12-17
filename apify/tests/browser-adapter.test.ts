@@ -14,7 +14,7 @@ let dir = "";
 
 function fakeBinary(name: string, body: string): string {
   const path = join(dir, name);
-  writeFileSync(path, `#!/usr/bin/env node\n${body}\n`);
+  writeFileSync(path, `#!${process.execPath}\n${body}\n`);
   chmodSync(path, 0o755);
   return path;
 }

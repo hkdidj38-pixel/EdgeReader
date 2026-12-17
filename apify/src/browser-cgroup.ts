@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import {
   accessSync, constants, mkdirSync, readFileSync, realpathSync, rmdirSync, statfsSync, writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export const DEFAULT_BROWSER_MEMORY_MAX_MIB = 256;
 export const DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup/edgereader-browser";
@@ -47,8 +47,9 @@ export function spawnContained(
   binary: string,
   args: string[] = [],
 ): ChildProcessWithoutNullStreams {
+  if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
   return spawn("/bin/sh", ["-c", LAUNCH, "edgereader-launch", group.dir, binary, ...args], {
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,
     shell: false,

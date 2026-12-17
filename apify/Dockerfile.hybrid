@@ -10,11 +10,12 @@
 # Rust bridge builder: pinned OxiBrowser rev via Cargo.lock (git dependency).
 # Build-only toolchain; nothing from this stage reaches the runtime except
 # the release binary and the upstream license notice.
-FROM rust:1.96-slim@sha256:31ee7fc65186be7e0e0ccb3f2ca305f14e4739e7642a1ae65753aa5d7b874523 AS rust-builder
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      gcc g++ make cmake ninja-build golang-go perl pkg-config \
-      libfontconfig1-dev libclang-dev clang python3 git \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1.96-alpine@sha256:a41f7740f8b45d45795624eec13a8b42263cc700f19f7e4e86e04d3dda08a479 AS rust-builder
+# Build against musl for the Alpine runtime. Bindgen and the native
+# dependencies need clang, headers, and the C/C++ and Go toolchains.
+RUN apk add --no-cache build-base cmake ninja go perl pkgconf \
+      fontconfig-dev freetype-dev libpng-dev brotli-dev clang clang-dev llvm-dev python3 git
+ENV RUSTFLAGS="-C target-feature=-crt-static"
 WORKDIR /build
 COPY apify/browser ./browser
 RUN cargo build --release --locked --manifest-path browser/Cargo.toml
@@ -58,17 +59,14 @@ CMD ["node", "dist/main.js"]
 
 # Hybrid runtime (opt-in only): Node 24 + Rust OxiBrowser bridge, running
 # the hybrid entrypoint (static-first with contained browser fallback).
-# Debian trixie-slim (glibc) matches the rust:1.96-slim builder: an
-# Alpine/musl runtime cannot execute the glibc-linked bridge (S5 CI
-# finding), and bookworm's older glibc/libpng names mismatch the builder.
+# The bridge and runtime both use musl. Keep the runtime on the same
+# Alpine base as the static image to reduce the operating-system surface.
 # Build with --target runtime-hybrid or with Dockerfile.hybrid.
-FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS runtime-hybrid
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime-hybrid
 LABEL org.opencontainers.image.licenses="Elastic-2.0"
-# Bridge binary's system libraries (ldd-verified locally): fontconfig/freetype
-# (render stack), libstdc++, png/brotli decoders. Build-only deps stay out.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      libfontconfig1 libfreetype6 libpng16-16t64 libbrotli1 libstdc++6 \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime libraries for the musl bridge. The image tests execute the binary
+# and verify its dynamic dependencies. Build-only tools stay out.
+RUN apk add --no-cache fontconfig freetype libpng brotli-libs libstdc++
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 # npm is needed only during image construction. Remove its bundled packages
