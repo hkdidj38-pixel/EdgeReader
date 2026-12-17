@@ -1731,11 +1731,8 @@ mod tests {
         let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let hits_clone = hits.clone();
         let origin_task = tokio::spawn(async move {
-            loop {
-                match origin.accept().await {
-                    Ok(_) => hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                    Err(_) => break,
-                };
+            while let Ok(_) = origin.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
         let policy = ProxyPolicy {
@@ -1877,11 +1874,8 @@ mod tests {
         let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let hits_clone = hits.clone();
         let origin_task = tokio::spawn(async move {
-            loop {
-                match origin.accept().await {
-                    Ok(_) => hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                    Err(_) => break,
-                };
+            while let Ok(_) = origin.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
         let policy = ProxyPolicy {
