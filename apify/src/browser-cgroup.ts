@@ -156,25 +156,44 @@ export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<
   let closed: Promise<void> = Promise.resolve();
   let contained = false;
   try {
-    child = spawnContained(group, process.execPath, ["-e", "process.stdout.write('ready'); setInterval(()=>{},1000)"]);
-    let ready = false;
-    child.on("error", () => {});
-    child.stdin.on("error", () => {});
-    child.stderr.on("data", () => {});
-    child.stdout.on("data", () => { ready = true; });
-    closed = new Promise((done) => child?.once("close", () => done()));
-    const until = Date.now() + 2_000;
-    while (!ready && child.exitCode === null && child.signalCode === null && Date.now() < until) {
-      await new Promise((done) => setTimeout(done, 10));
+    const spawned = spawnContained(group, process.execPath, ["-e", "process.stdout.write('ready'); setInterval(()=>{},1000)"]);
+    child = spawned;
+    closed = new Promise((done) => {
+      spawned.once("close", () => { done(); });
+    });
+    const ready = new Promise<boolean>((done) => {
+      spawned.once("error", () => { done(false); });
+      spawned.stdin.once("error", () => { done(false); });
+      spawned.stdout.once("error", () => { done(false); });
+      spawned.stderr.once("error", () => { done(false); });
+      spawned.stdout.once("data", () => { done(true); });
+      spawned.once("close", () => { done(false); });
+    });
+    spawned.stderr.resume();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<boolean>((done) => {
+        timer = setTimeout(() => { done(false); }, 2_000);
+      });
+      const started = await Promise.race([ready, timeout]);
+      contained = started && spawned.pid !== undefined && group.contains(spawned.pid);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    contained = ready && child.pid !== undefined && group.contains(child.pid);
   } catch {
     contained = false;
   } finally {
     try {
       await group.destroy();
-      await Promise.race([closed, new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Probe did not close.")), 2_000).unref())]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { reject(new Error("Probe did not close.")); }, 2_000);
+        });
+        await Promise.race([closed, deadline]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     } catch {
       contained = false;
       child?.kill("SIGKILL");

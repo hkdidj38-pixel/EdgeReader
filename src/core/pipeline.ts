@@ -127,7 +127,9 @@ export async function persistSignedSnapshot(input: {
 async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(new ApiError("TIMEOUT", "Request deadline exceeded."));
+    onAbort = () => {
+      reject(new ApiError("TIMEOUT", "Request deadline exceeded."));
+    };
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
   });

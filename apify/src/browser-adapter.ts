@@ -266,7 +266,7 @@ export async function attemptBrowserRender(
     const waitForClose = async (): Promise<void> => {
       if (closed || !child) return;
       await new Promise<void>((done, reject) => {
-        const deadline = setTimeout(() => reject(new Error("Browser did not close.")), 2_000);
+        const deadline = setTimeout(() => { reject(new Error("Browser did not close.")); }, 2_000);
         notifyClose = () => { clearTimeout(deadline); done(); };
       });
     };
@@ -312,11 +312,11 @@ export async function attemptBrowserRender(
       return;
     }
     const spawned = child;
-    spawned.on("error", () => finish(fail("INTERNAL")));
-    spawned.stdin?.on("error", () => finish(fail("INTERNAL")));
-    spawned.stderr?.on("error", () => finish(fail("INTERNAL")));
-    spawned.stderr?.on("data", () => {});
-    spawned.stdout?.on("error", () => finish(fail("INTERNAL")));
+    spawned.on("error", () => { finish(fail("INTERNAL")); });
+    spawned.stdin?.on("error", () => { finish(fail("INTERNAL")); });
+    spawned.stderr?.on("error", () => { finish(fail("INTERNAL")); });
+    spawned.stderr?.resume();
+    spawned.stdout?.on("error", () => { finish(fail("INTERNAL")); });
     spawned.stdout?.on("data", (chunk: Buffer) => {
       if (settled) return;
       stdoutBytes += chunk.length;
@@ -344,8 +344,12 @@ export async function attemptBrowserRender(
       let parsed: BridgeOk;
       try {
         const line = Buffer.concat(chunks).toString("utf8").trim().split("\n").filter(Boolean).pop() ?? "";
-        parsed = JSON.parse(line) as BridgeOk;
-        if (!parsed || parsed.version !== 1) { finish(fail("PROTOCOL_ERROR")); return; }
+        const value: unknown = JSON.parse(line);
+        if (typeof value !== "object" || value === null || !("version" in value) || value.version !== 1) {
+          finish(fail("PROTOCOL_ERROR"));
+          return;
+        }
+        parsed = value as BridgeOk;
       } catch {
         finish(fail("INTERNAL")); return;
       }
@@ -359,8 +363,8 @@ export async function attemptBrowserRender(
       }
     });
 
-    onAbort = () => finish(fail("TIMEOUT"));
-    timer = setTimeout(() => finish(fail("TIMEOUT")), limits.timeoutMs + 2_000);
+    onAbort = () => { finish(fail("TIMEOUT")); };
+    timer = setTimeout(() => { finish(fail("TIMEOUT")); }, limits.timeoutMs + 2_000);
     // All process and stream handlers are registered before cancellation.
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });

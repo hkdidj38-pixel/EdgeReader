@@ -305,7 +305,9 @@ export async function fetchPage(input: string, options: FetchOptions = {}): Prom
         : ssrfCheck(hostname, undefined, hop));
 
   const controller = new AbortController();
-  const onExternalAbort = (): void => controller.abort();
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   if (options.signal?.aborted) onExternalAbort();
   let timedOutBy: "perHop" | "total" | null = null;
