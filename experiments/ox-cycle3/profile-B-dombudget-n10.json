@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/B-dombudget",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 25,
+   "p95Ms": 29,
+   "maxMs": 29,
+   "peakMiBMax": 22,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 51,
+   "p95Ms": 55,
+   "maxMs": 55,
+   "peakMiBMax": 32,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 1493,
+   "p95Ms": 1517,
+   "maxMs": 1517,
+   "peakMiBMax": 73,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 78,
+   "p95Ms": 79,
+   "maxMs": 79,
+   "peakMiBMax": 32,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10010,
+   "p95Ms": 10011,
+   "maxMs": 10011,
+   "peakMiBMax": 22,
+   "sampleStderr": ""
+  }
+ }
+}

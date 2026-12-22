@@ -1,0 +1,216 @@
+diff --git a/src/security/destination-policy.ts b/src/security/destination-policy.ts
+index b37083b..eb1918f 100644
+--- a/src/security/destination-policy.ts
++++ b/src/security/destination-policy.ts
+@@ -42,6 +42,13 @@ export interface DestinationPolicyDeps {
+   fetchLimits?: Partial<FetchLimits>;
+   /** Threaded into the robots fetch so single-label hosts allowed by deployment config are not re-rejected there. */
+   allowSingleLabelHosts?: boolean;
++  /**
++   * OX cycle-3 candidate (G5): skip the robots cache for this evaluation
++   * (fresh bounded fetch, not written back). Used by the hybrid browser
++   * tier so escalation re-checks robots at attempt time instead of
++   * inheriting a possibly stale/evicted static-fetch verdict.
++   */
++  bypassRobotsCache?: boolean;
+ }
+ 
+ /** Build the shared destination policy consulted before every page request hop. */
+@@ -58,6 +65,7 @@ export function createDestinationPolicy(
+   }> => {
+     try {
+       const robots = await fetchRobots(canonicalUrl.origin, {
++        useCache: !(deps.bypassRobotsCache ?? false),
+         config: { robotsPolicy: config.robotsPolicy },
+         path: `${canonicalUrl.pathname}${canonicalUrl.search}`,
+         ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+diff --git a/apify/src/hybrid-router.ts b/apify/src/hybrid-router.ts
+index 3ddcf73..3be4ad0 100644
+--- a/apify/src/hybrid-router.ts
++++ b/apify/src/hybrid-router.ts
+@@ -7,6 +7,16 @@
+  * results carrying LOW_CONFIDENCE, only when the server-controlled browser
+  * gate is enabled, and never after security/policy/resource/content-type
+  * failures (those static errors pass through untouched with no attempt).
++ * OX cycle-3 (G5 candidate): immediately before any browser attempt the
++ * escalation target is re-checked against the shared destination policy
++ * (robots) with a cache-bypassed bounded fetch, reusing the server-side
++ * robotsPolicy/deps of the batch. A denial preserves the static result
++ * (fallbackError = ROBOTS_*). Scope limit, explicit: this covers the
++ * navigation target only. Redirects and subresource/frame requests made
++ * INSIDE the browser are not robots-checked (same observability boundary
++ * as G3); they remain destination-contained by the bridge proxy and the
++ * browser tier stays fixture/allowlist-gated until G3 closes.
++ *
+  * One bounded browser attempt (browser-adapter) produces serialized live DOM
+  * that goes through the same core/document processor; deterministic selection
+  * prefers the browser result only when it has no LOW_CONFIDENCE limitation
+@@ -17,6 +27,7 @@
+ import { processDocument } from "../../src/core/document";
+ import { ApiError } from "../../src/core/errors";
+ import type { Limitation } from "../../src/types/index";
++import { createDestinationPolicy } from "../../src/security/destination-policy";
+ import { attemptBrowserRender, type BrowserGateConfig } from "./browser-adapter";
+ import {
+   ACTOR_BATCH_TIME_BUDGET_MS,
+@@ -71,8 +82,37 @@ export async function processUrlHybrid(
+     return withExecution(staticItem);
+   }
+ 
+-  execution.fallbackAttempted = true;
+   const targetUrl = staticItem.finalUrl ?? requestedUrl;
++  // G5: fresh shared-policy (robots) re-check of the exact escalation
++  // target. Fail closed on any parse/policy error; preserve static.
++  {
++    const policy = createDestinationPolicy(
++      { robotsPolicy: deps.robotsPolicy ?? "fail_closed" },
++      {
++        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
++        ...(deps.ssrfCheckFn ? { ssrfCheckFn: deps.ssrfCheckFn } : {}),
++        ...(deps.transportFn ? { transportFn: deps.transportFn } : {}),
++        ...(deps.decodeBody ? { decodeBody: deps.decodeBody } : {}),
++        fetchLimits: deps.fetchLimits ?? ACTOR_FETCH_LIMITS,
++        bypassRobotsCache: true,
++      },
++    );
++    let verdict: { allowed: boolean; code?: string } = { allowed: false, code: "ROBOTS_UNREACHABLE" };
++    try {
++      verdict = await policy(new URL(targetUrl), 0, "page");
++    } catch {
++      verdict = { allowed: false, code: "ROBOTS_UNREACHABLE" };
++    }
++    if (!verdict.allowed) {
++      execution.fallbackError = verdict.code ?? "ROBOTS_DISALLOWED";
++      return withExecution({
++        ...staticItem,
++        limitations: [...staticItem.limitations, FALLBACK_LIMITATION],
++      });
++    }
++  }
++
++  execution.fallbackAttempted = true;
+   const attempt = await attemptBrowserRender(targetUrl, gate, {
+     timeoutMs: deps.browserTimeoutMs ?? 15_000,
+     maxResponseBytes: ACTOR_FETCH_LIMITS.maxCompressedBytes ?? 1024 * 1024,
+diff --git a/apify/src/browser-adapter.ts b/apify/src/browser-adapter.ts
+index fcb997c..648332a 100644
+--- a/apify/src/browser-adapter.ts
++++ b/apify/src/browser-adapter.ts
+@@ -53,6 +53,14 @@ const FIXED_MESSAGES: Record<string, string> = {
+   INTERNAL: "Browser bridge failed.",
+ };
+ 
++/// OX cycle-4 candidate (G6): hard cap on concurrently spawned bridge
++/// processes in this Node process. Hybrid batch execution is sequential,
++/// so this only bounds hypothetical parallel callers (and future server
++/// wiring); excess attempts fail fast with RESOURCE_LIMIT_EXCEEDED
++/// instead of queueing unbounded subprocess memory pressure.
++export const MAX_CONCURRENT_BROWSER_ATTEMPTS = 2;
++let browserAttemptsInFlight = 0;
++
+ function fail(code: string): BrowserRenderOutcome {
+   return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
+ }
+@@ -104,6 +112,10 @@ export async function attemptBrowserRender(
+     return fail("INVALID_URL");
+   }
+   if (!gate.pinned && !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
++  if (browserAttemptsInFlight >= MAX_CONCURRENT_BROWSER_ATTEMPTS) {
++    return fail("RESOURCE_LIMIT_EXCEEDED");
++  }
++  browserAttemptsInFlight++;
+ 
+   const request = {
+     version: 1,
+@@ -130,6 +142,7 @@ export async function attemptBrowserRender(
+     const finish = (outcome: BrowserRenderOutcome): void => {
+       if (settled) return;
+       settled = true;
++      browserAttemptsInFlight--;
+       cleanup();
+       resolve(outcome);
+     };
+diff --git a/apify/tests/hybrid-router.test.ts b/apify/tests/hybrid-router.test.ts
+index 8bd3966..1bb2657 100644
+--- a/apify/tests/hybrid-router.test.ts
++++ b/apify/tests/hybrid-router.test.ts
+@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { afterAll, beforeAll, describe, expect, it } from "vitest";
+ import type { TransportFn } from "../../src/core/fetcher";
++import { clearRobotsCache } from "../../src/security/robots";
+ import { processUrlHybrid, type HybridDeps } from "../src/hybrid-router";
+ import { OUTPUT_FIELDS } from "../src/router";
+ 
+@@ -130,6 +131,38 @@ describe("hybrid routing", () => {
+     expect(count()).toBe(before + 1);
+   });
+ 
++  it("G5: fresh robots re-check denying the target prevents browser spawn", async () => {
++    clearRobotsCache();
++    const before = count();
++    let robotsCalls = 0;
++    const base = responseTransport(new Map([[`${A}/low`, { status: 200, body: STATIC_LOW }]]));
++    const transport: TransportFn = async (url, init) => {
++      if (new URL(url).pathname.endsWith("/robots.txt")) {
++        robotsCalls++;
++        if (robotsCalls > 1) {
++          const res = new Response("User-agent: *\nDisallow: /\n", {
++            headers: { "content-type": "text/plain" },
++          });
++          let c = false;
++          return { status: res.status, headers: res.headers, body: res.body, async cancel() { if (c) return; c = true; try { await res.body?.cancel(); } catch {} } };
++        }
++      }
++      return base(url, init);
++    };
++    const item = await processUrlHybrid(`${A}/low`, 0, [...OUTPUT_FIELDS], "hybrid", {
++      transportFn: transport,
++      ssrfCheckFn: async () => ({ decision: "allow" as const, reason: "fixture", resolved: [] }),
++      now: () => NOW,
++      browserGate: makeGate(),
++    });
++    expect(item.status).toBe("ok");
++    expect(item.execution?.fallbackAttempted).toBe(false);
++    expect(item.execution?.fallbackError).toBe("ROBOTS_DISALLOWED");
++    expect(item.execution?.selectedSource).toBe("static");
++    expect(item.limitations.some((l) => l.code === "REQUIRES_JAVASCRIPT")).toBe(true);
++    expect(count()).toBe(before);
++  });
++
+   it("disabled gate records BROWSER_DISABLED and spawns nothing", async () => {
+     const before = count();
+     const item = await processUrlHybrid(`${A}/low`, 0, [...OUTPUT_FIELDS], "hybrid", deps(
+diff --git a/apify/tests/browser-adapter.test.ts b/apify/tests/browser-adapter.test.ts
+index 91b7533..cddef85 100644
+--- a/apify/tests/browser-adapter.test.ts
++++ b/apify/tests/browser-adapter.test.ts
+@@ -59,6 +59,28 @@ describe("browserGateFromEnv", () => {
+   });
+ });
+ 
++describe("attemptBrowserRender concurrency cap (G6)", () => {
++  it("fails fast beyond MAX_CONCURRENT_BROWSER_ATTEMPTS concurrent spawns", async () => {
++    const bin = fakeBinary("sleepy.mjs", `
++      let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
++        const req=JSON.parse(d);
++        setTimeout(()=>console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>hi</html>",elements:1})), 400);
++      });`);
++    const gate = { binaryPath: bin, allowedHosts: ["127.0.0.1"] };
++    const started = Date.now();
++    const results = await Promise.all([
++      attemptBrowserRender("http://127.0.0.1:9/a", gate, LIMITS),
++      attemptBrowserRender("http://127.0.0.1:9/b", gate, LIMITS),
++      attemptBrowserRender("http://127.0.0.1:9/c", gate, LIMITS),
++    ]);
++    const ok = results.filter((r) => r.ok);
++    const limited = results.filter((r) => !r.ok && r.code === "RESOURCE_LIMIT_EXCEEDED");
++    expect(ok).toHaveLength(2);
++    expect(limited).toHaveLength(1);
++    expect(Date.now() - started).toBeLessThan(900);
++  });
++});
++
+ describe("attemptBrowserRender", () => {
+   it("parses a well-formed bridge response", async () => {
+     const bin = fakeBinary("ok.mjs", `

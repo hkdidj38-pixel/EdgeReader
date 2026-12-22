@@ -1,0 +1,127 @@
+diff --git a/apify/browser/vendor/oxibrowser-core/src/session.rs b/apify/browser/vendor/oxibrowser-core/src/session.rs
+index f410120..4839801 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/session.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/session.rs
+@@ -957,7 +957,9 @@ impl Session {
+         let (idb_tx, idb_rx) = std::sync::mpsc::channel::<crate::js::runtime::IndexedDbMsg>();
+ 
+         // Create JS runtime and wire up fetch channels
++        let __t0 = std::time::Instant::now();
+         let mut js_runtime = JsRuntime::with_config(js_config);
++        eprintln!("OXPROFILE session jsruntime_spawned_us {}", __t0.elapsed().as_micros());
+         js_runtime.set_fetch_channel(fetch_tx, fetch_resp_rx);
+         js_runtime.set_local_storage_channel(ls_tx.clone());
+         js_runtime.set_indexed_db_channel(idb_tx.clone());
+@@ -1036,10 +1038,12 @@ impl Session {
+             handle_indexed_db_sync(idb_rx, idb_arc_clone);
+         });
+ 
++        eprintln!("OXPROFILE session channels_threads_us {}", __t0.elapsed().as_micros());
+         if let Err(e) = js_runtime.set_cookie_jar(cookie_jar.clone()) {
+             tracing::warn!("failed to set cookie jar: {}", e);
+         }
+ 
++        eprintln!("OXPROFILE session new_total_us {}", __t0.elapsed().as_micros());
+         Ok(Self {
+             id: SessionId::next(),
+             browser_id,
+diff --git a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+index eb4876f..98b9ac0 100644
+--- a/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
++++ b/apify/browser/vendor/oxibrowser-core/src/js/runtime.rs
+@@ -2433,6 +2433,7 @@ fn js_thread_loop(
+     // captured/queried via `Capture`/`Query`.
+     let render_doc_cell: Rc<RefCell<Option<RenderDocument>>> = Rc::new(RefCell::new(None));
+     set_active_ua(&effective_user_agent(&user_agent));
++    let __loop_t0 = std::time::Instant::now();
+     let (mut ctx, mut job_queue) = create_context(
+         &console_output,
+         &dom_snapshot,
+@@ -2447,6 +2448,7 @@ fn js_thread_loop(
+         telemetry,
+         disable_websocket,
+     );
++    eprintln!("OXPROFILE js create_context_us {}", __loop_t0.elapsed().as_micros());
+ 
+     // Per-iframe execution contexts (Phase 8). Keyed by context_id (≥ 2).
+     // The main frame (context_id=1) uses `ctx`/`render_doc_cell` above.
+@@ -4271,6 +4273,7 @@ fn create_context(
+     telemetry: bool,
+     disable_websocket: bool,
+ ) -> (Context, Rc<TokioJobQueue>) {
++    let __ctx_t0 = std::time::Instant::now();
+     let job_queue = Rc::new(TokioJobQueue::new());
+     let mut context = Context::builder()
+         .job_executor(job_queue.clone())
+@@ -4348,6 +4351,7 @@ fn create_context(
+     let log_fn = console_fn!(out_log, ConsoleLevel::Log);
+ 
+     // Register standalone `log(...)` function
++    eprintln!("OXPROFILE ctx builder_us {}", __ctx_t0.elapsed().as_micros());
+     let _ = context.register_global_callable(js_string!("log"), 1, log_fn.clone());
+ 
+     // Build console object
+@@ -5255,6 +5259,7 @@ fn create_context(
+ 
+     // --- Document object ---
+ 
++    eprintln!("OXPROFILE ctx pre_document_us {}", __ctx_t0.elapsed().as_micros());
+     register_document_object(
+         &mut context,
+         dom_snapshot,
+@@ -5281,6 +5286,7 @@ fn create_context(
+         let _ = context.register_global_callable(js_string!("__oxi_tel"), 1, tel_fn);
+     }
+ 
++    eprintln!("OXPROFILE ctx pre_window_us {}", __ctx_t0.elapsed().as_micros());
+     register_window_globals(
+         &mut context,
+         dom_snapshot,
+@@ -7041,10 +7047,12 @@ fn create_context(
+     // Registers the `WebAssembly` global namespace (compile, instantiate,
+     // validate, Module/Instance/Memory/Table). All WASM ops run synchronously
+     // on this JS thread (wasmi handles are not Send). See `js::wasm`.
++    eprintln!("OXPROFILE ctx pre_wasm_us {}", __ctx_t0.elapsed().as_micros());
+     if let Err(e) = crate::js::wasm::register_wasm_globals(&mut context) {
+         tracing::warn!(error = %e, "WebAssembly globals registration failed");
+     }
+ 
++    eprintln!("OXPROFILE ctx end_us {}", __ctx_t0.elapsed().as_micros());
+     (context, job_queue)
+ }
+ 
+@@ -12048,6 +12056,7 @@ fn register_window_globals(
+     render_doc_cell: &Rc<RefCell<Option<RenderDocument>>>,
+     telemetry: bool,
+ ) {
++    let __wg_t0 = std::time::Instant::now();
+     let _ = fetch_tx_arc; // suppress unused warning
+     let url_owned = page_url.to_string();
+     let ua_owned = user_agent.to_string();
+@@ -12804,6 +12813,7 @@ fn register_window_globals(
+             Ok(JsValue::from(obj))
+         })
+     };
++    eprintln!("OXPROFILE wg mid_domparser_us {}", __wg_t0.elapsed().as_micros());
+     let _ = ctx.register_global_callable(js_string!("DOMParser"), 0, dom_parser_ctor);
+ 
+     // Mirror idle-callback helpers + DOMParser onto `window`. globalThis and
+@@ -12954,14 +12964,17 @@ fn register_window_globals(
+         let _ = ctx.register_global_callable(js_string!("open"), 3, window_open_fn);
+         // Mirror onto `window` (a distinct object from globalThis here, and a
+         // counting Proxy when telemetry is on — assignment forwards).
+-        let _ = ctx.eval(Source::from_bytes(
++        eprintln!("OXPROFILE wg pre_eval1_us {}", __wg_t0.elapsed().as_micros());
++    let _ = ctx.eval(Source::from_bytes(
+             b"if (typeof window !== 'undefined') { window.open = globalThis.open; }",
+         ));
+     }
+     let bootstrap = HISTORY_LOCATION_BOOTSTRAP.replace("/*PAGE_URL*/", &page_url_json);
++    eprintln!("OXPROFILE wg pre_eval_bootstrap_us {}", __wg_t0.elapsed().as_micros());
+     if let Err(e) = ctx.eval(Source::from_bytes(&bootstrap)) {
+         tracing::warn!(error = %e, "history/location bootstrap failed");
+     }
++    eprintln!("OXPROFILE wg pre_eval_observer_us {}", __wg_t0.elapsed().as_micros());
+     if let Err(e) = ctx.eval(Source::from_bytes(OBSERVER_BOOTSTRAP)) {
+         tracing::warn!(error = %e, "observer bootstrap failed");
+     }

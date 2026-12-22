@@ -1,0 +1,62 @@
+diff --git a/apify/browser/src/main.rs b/apify/browser/src/main.rs
+index 76a0099..cb915bf 100644
+--- a/apify/browser/src/main.rs
++++ b/apify/browser/src/main.rs
+@@ -720,7 +720,14 @@ fn map_core_error(err: &CoreError) -> &'static str {
+     }
+ }
+ 
++// OX-PROFILE (scratch instrumentation only, not for production):
++// stderr timing marks relative to run() entry; bridge stdout stays clean.
++fn tmark(label: &str, t0: std::time::Instant) {
++    eprintln!("OXPROFILE {label} {}", t0.elapsed().as_millis());
++}
++
+ async fn run(req: Request) -> String {
++    let t0 = std::time::Instant::now();
+     let parsed = match validate_request(&req) {
+         Ok(u) => u,
+         Err(e) => return e,
+@@ -746,6 +753,7 @@ async fn run(req: Request) -> String {
+     let Some(proxy_port) = proxy_port else {
+         return error_json("INTERNAL", "browser bridge failed");
+     };
++    tmark("proxy_started", t0);
+ 
+     // Fixture tier (default): upstream precheck disabled (it would block
+     // loopback fixture hosts); the proxy allowlist tier is the boundary.
+@@ -776,16 +784,19 @@ async fn run(req: Request) -> String {
+         let browser = Browser::new(config)
+             .await
+             .map_err(|_| "NAVIGATION_FAILED")?;
++        tmark("browser_new", t0);
+         let session = browser
+             .new_session()
+             .await
+             .map_err(|_| "NAVIGATION_FAILED")?;
++        tmark("session_new", t0);
+         let result: Result<String, &'static str> = async {
+             let mut guard = session.write().await;
+             guard
+                 .navigate(parsed.as_str())
+                 .await
+                 .map_err(|e| map_core_error(&e))?;
++            tmark("navigated", t0);
+             let final_url = guard
+                 .current_url()
+                 .map(|u| u.as_str().to_string())
+@@ -838,12 +849,14 @@ async fn run(req: Request) -> String {
+                     _ => "SERIALIZE_FAILED",
+                 })?
+                 .ok_or("SERIALIZE_FAILED")?;
++            tmark("snapshot_done", t0);
+             let (html, elements) = serialize_bounded(
+                 &snapshot,
+                 req.max_serialized_bytes,
+                 req.max_dom_nodes,
+                 req.max_depth,
+             )?;
++            tmark("serialized", t0);
+             let _ = guard.close().await;
+             let line = serde_json::to_string(&OkResponse {
+                 version: 1,

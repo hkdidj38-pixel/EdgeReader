@@ -1,0 +1,56 @@
+{
+ "binary": "/tmp/kilo2/ox-scratch/bench/bin/E-hardened",
+ "nPerScenario": 10,
+ "scenarios": {
+  "denied-pinned": {
+   "outcomes": {
+    "NAVIGATION_FAILED": 10
+   },
+   "p50Ms": 13,
+   "p95Ms": 16,
+   "maxMs": 16,
+   "peakMiBMax": 21,
+   "sampleStderr": ""
+  },
+  "hydrated": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 40,
+   "p95Ms": 48,
+   "maxMs": 48,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "bigdom": {
+   "outcomes": {
+    "RESOURCE_LIMIT_EXCEEDED": 10
+   },
+   "p50Ms": 1506,
+   "p95Ms": 1534,
+   "maxMs": 1534,
+   "peakMiBMax": 72,
+   "sampleStderr": ""
+  },
+  "hang": {
+   "outcomes": {
+    "ok": 10
+   },
+   "p50Ms": 74,
+   "p95Ms": 91,
+   "maxMs": 91,
+   "peakMiBMax": 31,
+   "sampleStderr": ""
+  },
+  "no-response-timeout": {
+   "outcomes": {
+    "TIMEOUT": 10
+   },
+   "p50Ms": 10010,
+   "p95Ms": 10011,
+   "maxMs": 10011,
+   "peakMiBMax": 21,
+   "sampleStderr": ""
+  }
+ }
+}
