@@ -14,6 +14,7 @@
     "typecheck:transport": "tsc -p apify/tsconfig.transport.json",
     "test:transport": "node scripts/node-transport-check.mjs",
     "test:policy": "node scripts/node-policy-check.mjs",
+    "check:vendor": "node scripts/check-vendor-dependencies.mjs",
     "bench:memory": "node scripts/memory-benchmark.mjs",
     "test": "vitest run",
     "test:security": "vitest run tests/security",
@@ -22,9 +23,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
-    "cheerio": "^1.0.0",
+    "cheerio": "file:vendor/cheerio-1.2.0-patched.tgz",
     "hono": "^4.0.0",
     "zod": "^4.5.0"
+  },
+  "overrides": {
+    "domutils": "file:vendor/domutils-4.1.2-patched.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

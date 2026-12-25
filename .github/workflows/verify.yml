@@ -31,6 +31,7 @@ jobs:
       # mirroring the Actor lane (run 48938351308 failed TS2307/TS7006 here
       # when only the root lockfile was installed).
       - run: npm ci --prefix apify
+      - run: npm run check:vendor
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
@@ -125,6 +126,18 @@ jobs:
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
           EDGEREADER_REQUIRE_BROWSER_SECURITY: "1"
+      - name: Record tested bridge binary digest
+        if: always()
+        run: |
+          set -o pipefail
+          BINARY="apify/browser/target/release/edgereader-browser"
+          if [ ! -x "$BINARY" ]; then
+            echo "bridge binary absent; no digest recorded" | tee bridge-binary-digest.log
+            exit 1
+          fi
+          sha256sum "$BINARY" | tee bridge-binary-digest.log
+          DIGEST="$(sha256sum "$BINARY" | cut -d' ' -f1)"
+          echo "::notice title=CI-EVIDENCE bridge binary digest::edgereader-browser sha256:${DIGEST} (commit ${{ github.sha }})"
       - run: npm --prefix apify run build
       # Test logs as artifacts: raw job logs are not fetchable from every
       # sandbox (blob-storage redirect), but artifacts come via the API.
@@ -142,6 +155,7 @@ jobs:
             apify-test.log
             browser-security-test.log
             browser-security-results.json
+            bridge-binary-digest.log
           if-no-files-found: ignore
       # Annotations survive restricted sandboxes: job logs and artifact
       # downloads both redirect to blob hosts some sandboxes cannot reach,
@@ -173,6 +187,9 @@ jobs:
           fi
           if [ -f browser-security-results.json ]; then
             echo "::notice title=CI-EVIDENCE required browser-security counts::$(encode browser-security-results.json)"
+          fi
+          if [ -f bridge-binary-digest.log ]; then
+            echo "::notice title=CI-EVIDENCE bridge binary digest::$(cat bridge-binary-digest.log)"
           fi
 
   actor-image:

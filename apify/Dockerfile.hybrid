@@ -26,8 +26,10 @@ WORKDIR /repo
 # types) from /repo/node_modules; esbuild bundling in the apify package
 # depends on that resolution (S4.1 CI diagnosis: cheerio/slim unresolved).
 COPY package.json package-lock.json ./
+COPY vendor ./vendor
 RUN npm ci
 COPY apify/package.json apify/package-lock.json ./apify/
+COPY apify/vendor ./apify/vendor
 RUN npm --prefix apify ci
 COPY src ./src
 COPY apify/src ./apify/src
@@ -48,8 +50,9 @@ LABEL org.opencontainers.image.licenses="Elastic-2.0"
 RUN apk add --no-cache busybox busybox-binsh ssl_client
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
+COPY apify/vendor ./vendor
 RUN npm ci --omit=dev && npm cache clean --force \
-    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+    && rm -rf ./vendor /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # Only the static bundle crosses into this stage: the hybrid entrypoint
 # (dist/main-hybrid.js) and its gate env knobs must not exist in the
 # static release artifact at all.
@@ -80,10 +83,11 @@ RUN apk add --no-cache busybox busybox-binsh ssl_client \
       fontconfig freetype libpng brotli-libs libstdc++
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
+COPY apify/vendor ./vendor
 # npm is needed only during image construction. Remove its bundled packages
 # from the runtime filesystem after installing the locked application dependencies.
 RUN npm ci --omit=dev --ignore-scripts=false && npm cache clean --force \
-    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
+    && rm -rf ./vendor /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=builder /repo/apify/dist ./dist
 COPY --from=rust-builder /build/browser/target/release/edgereader-browser /usr/local/bin/edgereader-browser
 COPY apify/browser/UPSTREAM-LICENSE ./licenses/oxibrowser-LICENSE
