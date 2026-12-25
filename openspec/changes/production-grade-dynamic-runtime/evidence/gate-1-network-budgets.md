@@ -1,9 +1,10 @@
 # Gate 1 — K-02/K-03 network budget and body-limit verification record
 
-**Record date:** 2026-12-25 UTC (verification evidence below reflects run state recorded 2026-12-17 for the inspected head and the follow-up head pushed in this change)
+**Record date:** 2026-12-25 UTC (verification evidence below reflects run state recorded 2026-12-17 for the inspected head and the follow-up head pushed in this change; supply-chain stabilization for head `7c619ef` and its follow-up is recorded in `evidence/gate-1-supply-chain-stabilization.md`)
 **Repository:** `https://github.com/hkdidj38-pixel/EdgeReader`
 **Reference `main` SHA:** `e712c64d004e303839c1d958663bbc2406cc309e` (verified via commit listing on 2026-12-25)
 **Assigned findings:** K-02 (cumulative network resource accounting), K-03 (deterministic response body limit errors)
+**Stabilization pass (2026-12-25):** input head `7c619ef434e77103780fa95a4e0dae5e13ac45ef`; see section 7 for the corrected K-01..K-08 register and `evidence/gate-1-supply-chain-stabilization.md` for the supply-chain findings, remediations, and remaining owner decisions.
 **Pinned OxiBrowser revision:** `b6a591efb3f66eff0343dcb7bc460d0206a05388` (v0.28.0), resolved through the reviewed vendored `apify/browser/vendor/oxibrowser-core` (checked by `scripts/check-browser-vendor-patch.mjs`)
 **Rust toolchain (CI):** 1.96.0 (installed by `.github/workflows/verify.yml:80`)
 **Node.js runtime (CI and local):** 24.x (`setup-node` `node-version: 24`; local verification used v24.23.0)
@@ -90,11 +91,31 @@ This change adds two fixtures/tests (G1-10, G1-12) and raises the zero-skip floo
 - Deadline: 1.5 s attempt deadline produced `TIMEOUT` with >0 server-side cancelled responses; cleanup healthy.
 - Containment suites: OOM-killed bridge, surviving Node service, zero remaining descendants/cgroups, teardown latch behavior — all from `browser-cgroup.test.ts`/`browser-cleanup.test.ts` in the 148-test run.
 
-Measurement limitations: durations come from CI-runner annotations (GitHub-hosted ubuntu runner); they are not hosted Apify production measurements; the 73 MiB DOM figure from earlier experiments is not used or re-claimed here; no binary SHA-256 digest could be recorded from this execution environment (the binary is built and executed inside the same CI run for the exact commit, which is the accepted source-to-binary correspondence; artifact download was not available here).
+Measurement limitations: durations come from CI-runner annotations (GitHub-hosted ubuntu runner); they are not hosted Apify production measurements; the 73 MiB DOM figure from earlier experiments is not used or re-claimed here. The tested binary's SHA-256 digest is not yet recorded: the prepared verify-lane digest step could not be pushed (the GitHub integration refuses workflow-file writes without `workflows` permission; see `evidence/gate-1-supply-chain-stabilization.md` §3.4 for the prepared step). The binary is built and executed inside the same CI run for the exact commit, which remains the accepted source-to-binary correspondence.
 
 ## 6. Deviations and blockers
 
-1. **Reused-HTTPS-tunnel fixture:** not implementable without weakening TLS verification (self-signed fixtures are deliberately rejected at `browser-security.test.ts:503-512`; `accept_invalid_certs: false`). Tunnel accounting is verified by source (single shared budget Arc covers plain-HTTP forward and CONNECT tunnels) plus aggregate encoded-byte fixtures across sequential requests. No security control was weakened to produce a test.
-2. **Local Rust toolchain:** unavailable in this execution environment (no `cargo`/`rustc`, no cgroup v2 delegation); per the environment-stop rule, no simulated local results are claimed. The authorized CI environment is the verification authority; its results for the exact commits are recorded above.
+1. **Reused-HTTPS-tunnel fixture:** not implementable without weakening TLS verification as the tests stand (self-signed fixtures are deliberately rejected at `browser-security.test.ts:503-512`; `accept_invalid_certs: false`). Tunnel accounting is verified by source (single shared budget Arc covers plain-HTTP forward and CONNECT tunnels) plus aggregate encoded-byte fixtures across sequential requests. No security control was weakened to produce a test. The stabilization pass re-investigated a trusted-local-HTTPS path: the locked wreq 6.0.0-rc.29 exposes `tls_cert_store(CertStore)`, so a CA-based local fixture with verification fully enabled is feasible, but it requires a vendored-patch expansion and a new trust-store input — PROPOSED, owner approval required (details in `evidence/gate-1-supply-chain-stabilization.md` §4).
+2. **Local Rust toolchain:** unavailable in this execution environment (no `cargo`/`rustc`, no cgroup v2 delegation); per the environment-stop rule, no simulated local Rust results are claimed. The authorized CI environment is the verification authority; its results for the exact commits are recorded above.
 3. **Codacy `action_required`:** third-party quality gate state on the PR; owner disposition required. Not treated as a GitHub CI failure; recorded as a remaining merge-time item.
 4. **Task 1.1/1.2/1.3/1.5 and later gates:** untouched (K-01/K-04–K-08 are preserve-only for this assignment; hosted egress qualification is Gate 8).
+5. **Image-scan and Codacy gate failures at head `7c619ef`:** analyzed, reproduced, and dispositioned in `evidence/gate-1-supply-chain-stabilization.md`. The busybox-origin HIGH (CVE-2026-124747) was remediated in the Dockerfiles; the remaining domutils/parse5 HIGH findings require an owner decision (major upgrade chain or approved exception); the exact Codacy findings were remediated at the source level. The exceptions file remains empty — nothing was suppressed.
+
+## 7. Corrected K-01..K-08 finding register (2026-12-25 stabilization pass)
+
+Statuses reflect the input head `7c619ef` and the stabilization changes; final-head CI confirmation is recorded in the PR conversation.
+
+| Finding | Definition | Status | Evidence |
+|---|---|---|---|
+| K-01 | host allowlist, scheme/userinfo/credential policy, robots snapshot gate | PRESERVED — verified | allowlist/scheme/credential suites green (26/26 browser-security run); allowlist suites in the 150-test actor suite |
+| K-02 | cumulative per-attempt network resource accounting | IMPLEMENTED — verified (this change) | `main.rs:433-594` ledger; G1-02..G1-09, G1-17..G1-20 rows; `/budget-*` fixtures |
+| K-03 | deterministic response body limits | IMPLEMENTED — verified (this change) | `read_body_limited` typed errors; G1-10..G1-16 rows; oversized/bad-length fixtures |
+| K-04 | cgroup v2 containment and teardown latch | PRESERVED — verified | `browser-cgroup.test.ts` containment suites green |
+| K-05 | process isolation and descendant cleanup | PRESERVED — verified | `browser-cleanup.test.ts` green; zero-descendant assertions |
+| K-06 | serialized output caps | PRESERVED — verified | `/bigdom` structured-error test green |
+| K-07 | static fallback contract (regression-only) | PRESERVED — verified | `browser-fallback.test.ts` green |
+| K-08 | public response schema and typed errors | PRESERVED — verified | adapter fixed-message and OOM/stdout-cap mapping tests green |
+| S-01 | CVE-2026-124747 busybox trio in the pinned runtime base | REMEDIATED (stabilization pass) | Dockerfile apk refresh; `evidence/gate-1-supply-chain-stabilization.md` §2.1/§3 |
+| S-02/S-03/S-04 | CVE-2026-145164 / CVE-2026-145165 (domutils 3.2.2) and CVE-2026-133245 (parse5 7.3.0) in the runtime npm tree | OPEN — owner decision required | reachable findings with no same-major fix; `evidence/gate-1-supply-chain-stabilization.md` §5 |
+| S-05 | Codacy findings on the change set (redirect fixture taint; dynamic-path read) | REMEDIATED (stabilization pass; Codacy re-run pending) | fixture table + path validation; §3 of the stabilization record |
+| S-06 | tested-binary digest availability | BLOCKED — integration cannot write workflow files | prepared verify-lane step recorded verbatim in `evidence/gate-1-supply-chain-stabilization.md` §3.4 for the owner to apply |
