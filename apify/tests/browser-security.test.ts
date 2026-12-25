@@ -40,6 +40,13 @@ const PLAIN_WHITESPACE = Buffer.alloc(900_000, 0x20);
 
 const LOW_STATIC = "<html><body><p>shell only</p></body></html>";
 
+// Redirect-chain fixture targets (Codacy Routes remediation): a fixed table
+// so the 302 Location header never interpolates request-derived data.
+const REDIRECT_BUDGET_CHAIN: readonly string[] = Array.from(
+  { length: 30 },
+  (_, hop) => `/redirect-budget/${hop + 1}`,
+);
+
 let server: Server;
 let port = 0;
 let hits: string[] = [];
@@ -87,8 +94,9 @@ beforeAll(async () => {
     }
     if (path.startsWith("/redirect-budget/")) {
       const hop = Number(path.split("/").at(-1));
-      if (hop < 30) {
-        res.writeHead(302, { location: `/redirect-budget/${hop + 1}` });
+      const location = Number.isInteger(hop) && hop >= 0 ? REDIRECT_BUDGET_CHAIN[hop] : undefined;
+      if (location) {
+        res.writeHead(302, { location });
         res.end();
       } else {
         send("<html><body>redirect-limit-not-enforced</body></html>");
