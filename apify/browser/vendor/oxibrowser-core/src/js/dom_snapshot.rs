@@ -1323,8 +1323,8 @@ impl DomSnapshot {
             let Some(kind) = classify_script_type(type_attr) else {
                 continue; // non-JS type → data block, skip
             };
-            // `nomodule` is honored only by non-module browsers; we support
-            // modules, so skip these like real Chrome does.
+            // Preserve the existing script-selection behavior while module
+            // loading remains unsupported by this bridge.
             if node.attributes.contains_key("nomodule") {
                 continue;
             }
@@ -1361,7 +1361,10 @@ fn classify_script_type(type_attr: &str) -> Option<ScriptKind> {
     {
         Some(ScriptKind::Classic)
     } else if t == "module" {
-        Some(ScriptKind::Module)
+        // Module execution requires a mediated module loader. This bridge has
+        // no such loader, so reject module scripts (and their src fetches)
+        // rather than treating them as classic scripts or enabling imports.
+        None
     } else {
         None
     }
@@ -2514,9 +2517,8 @@ mod tests {
 
     #[test]
     fn test_extract_scripts_order_and_flags() {
-        // Eight <script> elements in document order; the JSON-typed data block
-        // and the `nomodule` script must be skipped (this engine supports
-        // modules), leaving six executable scripts.
+        // Unsupported module scripts are rejected before source fetching;
+        // JSON data blocks and nomodule scripts are also skipped.
         let html = r#"<html><head>
             <script>window.__first = 1;</script>
             <script type="application/json" id="data">{"x":1}</script>
@@ -2531,33 +2533,21 @@ mod tests {
         let snapshot = DomSnapshot::from_frame(&frame);
         let scripts = snapshot.extract_scripts();
 
-        assert_eq!(scripts.len(), 6, "6 executable scripts, got: {scripts:?}");
-
-        // [0] inline classic
+        assert_eq!(
+            scripts.len(),
+            4,
+            "4 executable classic scripts, got: {scripts:?}"
+        );
         assert_eq!(scripts[0].source.trim(), "window.__first = 1;");
         assert!(scripts[0].src_url.is_none());
         assert_eq!(scripts[0].kind, ScriptKind::Classic);
-
-        // [1] external classic
         assert_eq!(scripts[1].src_url.as_deref(), Some("/ext-a.js"));
         assert_eq!(scripts[1].source, "", "external source filled by caller");
         assert_eq!(scripts[1].kind, ScriptKind::Classic);
-
-        // [2] inline module
-        assert_eq!(scripts[2].kind, ScriptKind::Module);
-        assert!(scripts[2].src_url.is_none());
-
-        // [3] external defer
-        assert_eq!(scripts[3].src_url.as_deref(), Some("/ext-b.js"));
-        assert_eq!(scripts[3].execute, ExecuteTiming::Defer);
-
-        // [4] external async
-        assert_eq!(scripts[4].src_url.as_deref(), Some("/ext-c.js"));
-        assert_eq!(scripts[4].execute, ExecuteTiming::Async);
-
-        // [5] external module
-        assert_eq!(scripts[5].src_url.as_deref(), Some("/mod.js"));
-        assert_eq!(scripts[5].kind, ScriptKind::Module);
+        assert_eq!(scripts[2].src_url.as_deref(), Some("/ext-b.js"));
+        assert_eq!(scripts[2].execute, ExecuteTiming::Defer);
+        assert_eq!(scripts[3].src_url.as_deref(), Some("/ext-c.js"));
+        assert_eq!(scripts[3].execute, ExecuteTiming::Async);
     }
 
     #[test]
