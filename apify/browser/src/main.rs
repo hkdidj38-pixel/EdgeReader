@@ -727,7 +727,17 @@ struct ProxyPolicy {
 }
 
 /// Resolve once, classify every address (pinned tier), dial the first validated.
-async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<SocketAddr> {
+type DestinationResolver = Arc<dyn Fn(&str, u16) -> Vec<IpAddr> + Send + Sync>;
+
+/// Resolve once, classify every address (pinned tier), dial the first validated.
+/// The optional resolver is a test seam for controlled DNS-answer sequences;
+/// production always uses the system resolver via `lookup_host`.
+async fn resolve_and_pin_with(
+    host: &str,
+    port: u16,
+    policy: &ProxyPolicy,
+    resolver: Option<&DestinationResolver>,
+) -> Option<SocketAddr> {
     if host.contains('%') {
         return None;
     }
@@ -741,6 +751,8 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
     }
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
+    } else if let Some(resolver) = resolver {
+        resolver(host, port)
     } else {
         let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
         let mut v: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
@@ -756,10 +768,16 @@ async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<
     ips.first().map(|ip| SocketAddr::new(*ip, port))
 }
 
-async fn resolve_proxy_destination(
+#[cfg(test)]
+async fn resolve_and_pin(host: &str, port: u16, policy: &ProxyPolicy) -> Option<SocketAddr> {
+    resolve_and_pin_with(host, port, policy, None).await
+}
+
+async fn resolve_proxy_destination_with(
     host: &str,
     port: u16,
     policy: &ProxyPolicy,
+    resolver: Option<&DestinationResolver>,
 ) -> Option<SocketAddr> {
     if let Some(budget) = &policy.budget {
         let remaining = budget.remaining();
@@ -767,11 +785,14 @@ async fn resolve_proxy_destination(
             budget.check_deadline();
             return None;
         }
-        tokio::time::timeout(remaining, resolve_and_pin(host, port, policy))
-            .await
-            .ok()?
+        tokio::time::timeout(
+            remaining,
+            resolve_and_pin_with(host, port, policy, resolver),
+        )
+        .await
+        .ok()?
     } else {
-        resolve_and_pin(host, port, policy).await
+        resolve_and_pin_with(host, port, policy, resolver).await
     }
 }
 
@@ -872,7 +893,11 @@ async fn tunnel_capped(
     }
 }
 
-async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
+async fn handle_proxy_conn(
+    mut client: TcpStream,
+    policy: Arc<ProxyPolicy>,
+    resolver: Option<DestinationResolver>,
+) {
     if policy.budget.as_ref().is_some_and(|b| !b.check_deadline()) {
         return;
     }
@@ -943,7 +968,9 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
             write_forbidden(&mut client).await;
             return;
         };
-        let Some(addr) = resolve_proxy_destination(&host, port, &policy).await else {
+        let Some(addr) =
+            resolve_proxy_destination_with(&host, port, &policy, resolver.as_ref()).await
+        else {
             write_forbidden(&mut client).await;
             return;
         };
@@ -1025,7 +1052,8 @@ async fn handle_proxy_conn(mut client: TcpStream, policy: Arc<ProxyPolicy>) {
     }
     let host = host_of(&url);
     let port = url.port().unwrap_or(80);
-    let Some(addr) = resolve_proxy_destination(&host, port, &policy).await else {
+    let Some(addr) = resolve_proxy_destination_with(&host, port, &policy, resolver.as_ref()).await
+    else {
         write_forbidden(&mut client).await;
         return;
     };
@@ -1115,7 +1143,10 @@ impl Drop for ProxyServer {
     }
 }
 
-async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
+async fn start_proxy_with(
+    policy: ProxyPolicy,
+    resolver: Option<DestinationResolver>,
+) -> Option<ProxyServer> {
     let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
     let port = listener.local_addr().ok()?.port();
     let policy = Arc::new(policy);
@@ -1126,7 +1157,8 @@ async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
                         let p = policy.clone();
-                        connections.spawn(async move { handle_proxy_conn(stream, p).await; });
+                        let r = resolver.clone();
+                        connections.spawn(async move { handle_proxy_conn(stream, p, r).await; });
                     }
                     Err(_) => break,
                 },
@@ -1139,6 +1171,10 @@ async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
         port,
         task: Some(task),
     })
+}
+
+async fn start_proxy(policy: ProxyPolicy) -> Option<ProxyServer> {
+    start_proxy_with(policy, None).await
 }
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -1791,6 +1827,328 @@ mod tests {
         assert!(text.contains("403"), "expected 403, got: {text}");
         origin_task.abort();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // Gate 2 (K-01): the proxy resolves exactly once per connection and
+    // classifies every answer. A DNS change between connections (rebinding)
+    // must be rejected on the new connection; mixed public/private answers
+    // must not be partially dialed. The resolver seam feeds controlled answer
+    // sequences; production passes None and uses lookup_host.
+    #[tokio::test]
+    async fn resolver_sequence_blocks_rebound_private_answer() {
+        let policy = ProxyPolicy {
+            allowed_hosts: vec!["rebind.test".to_string()],
+            pinned: true,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![443],
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver: DestinationResolver = Arc::new({
+            let calls = calls.clone();
+            move |_host: &str, _port: u16| match calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            {
+                0 => vec![ip("8.8.8.8")],
+                1 => vec![ip("127.0.0.1")],
+                _ => vec![ip("8.8.8.8"), ip("127.0.0.1")],
+            }
+        });
+        assert_eq!(
+            resolve_and_pin_with("rebind.test", 443, &policy, Some(&resolver)).await,
+            Some("8.8.8.8:443".parse().unwrap())
+        );
+        assert!(
+            resolve_and_pin_with("rebind.test", 443, &policy, Some(&resolver))
+                .await
+                .is_none(),
+            "private answer after public answer must be blocked"
+        );
+        assert!(
+            resolve_and_pin_with("rebind.test", 443, &policy, Some(&resolver))
+                .await
+                .is_none(),
+            "mixed public/private answer must be blocked as a whole"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    // Gate 2 (K-01): end-to-end rebinding through the real proxy handler.
+    // The first connection observes a public answer; the next connection to
+    // the same hostname observes loopback and must be refused before dialing
+    // the loopback origin. The public dial is intentionally not awaited; it
+    // cannot produce a loopback hit, and the proxy server teardown aborts it.
+    #[tokio::test]
+    async fn proxy_rebind_second_connection_is_blocked_without_dialing() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_clone = hits.clone();
+        let origin_task = tokio::spawn(async move {
+            while origin.accept().await.is_ok() {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let first_resolved = Arc::new(tokio::sync::Notify::new());
+        let notify_for_resolver = first_resolved.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver: DestinationResolver = Arc::new({
+            move |_host: &str, _port: u16| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    notify_for_resolver.notify_one();
+                    vec![ip("8.8.8.8")]
+                } else {
+                    vec![ip("127.0.0.1")]
+                }
+            }
+        });
+
+        let policy = ProxyPolicy {
+            allowed_hosts: vec!["rebind.test".to_string()],
+            pinned: true,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![origin_port],
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: Some(Arc::new(AttemptNetworkBudget::new(
+                Duration::from_secs(5),
+                1024 * 1024,
+            ))),
+        };
+        let proxy_server = start_proxy_with(policy, Some(resolver)).await.unwrap();
+        let port = proxy_server.port;
+
+        let first_wait = first_resolved.notified();
+        let mut first = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        first
+            .write_all(
+                format!(
+                    "CONNECT rebind.test:{origin_port} HTTP/1.1\r\nHost: rebind.test:{origin_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), first_wait)
+            .await
+            .expect("first resolution");
+
+        // Same hostname, new connection: DNS now returns loopback. The proxy
+        // must classify the new answer and refuse before dialing the origin.
+        let mut second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        second
+            .write_all(
+                format!(
+                    "CONNECT rebind.test:{origin_port} HTTP/1.1\r\nHost: rebind.test:{origin_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), second.read(&mut resp))
+            .await
+            .expect("second response")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+        assert!(text.contains("403"), "expected rebind denial, got: {text}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "loopback origin must not be dialed after DNS rebind"
+        );
+
+        drop(first);
+        drop(second);
+        origin_task.abort();
+    }
+
+    // Gate 2 (K-01): the plain-HTTP absolute-form path uses the same
+    // resolve-once/classify/dial-IP seam as CONNECT, so a rebinding answer on
+    // a new proxy connection is denied without dialing the loopback origin.
+    #[tokio::test]
+    async fn proxy_plain_http_rebind_second_request_is_blocked_without_dialing() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_clone = hits.clone();
+        let origin_task = tokio::spawn(async move {
+            while origin.accept().await.is_ok() {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let first_resolved = Arc::new(tokio::sync::Notify::new());
+        let notify_for_resolver = first_resolved.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver: DestinationResolver = Arc::new({
+            move |_host: &str, _port: u16| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    notify_for_resolver.notify_one();
+                    vec![ip("8.8.8.8")]
+                } else {
+                    vec![ip("127.0.0.1")]
+                }
+            }
+        });
+
+        let policy = ProxyPolicy {
+            allowed_hosts: vec!["plain.test".to_string()],
+            pinned: true,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![origin_port],
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: Some(Arc::new(AttemptNetworkBudget::new(
+                Duration::from_secs(5),
+                1024 * 1024,
+            ))),
+        };
+        let proxy_server = start_proxy_with(policy, Some(resolver)).await.unwrap();
+        let port = proxy_server.port;
+
+        let first_wait = first_resolved.notified();
+        let mut first = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        first
+            .write_all(
+                format!(
+                    "GET http://plain.test:{origin_port}/ HTTP/1.1\r\nHost: plain.test:{origin_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), first_wait)
+            .await
+            .expect("first resolution");
+
+        let mut second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        second
+            .write_all(
+                format!(
+                    "GET http://plain.test:{origin_port}/ HTTP/1.1\r\nHost: plain.test:{origin_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), second.read(&mut resp))
+            .await
+            .expect("second response")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+        assert!(
+            text.contains("403"),
+            "expected plain-HTTP rebind denial, got: {text}"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "loopback origin must not be dialed after DNS rebind"
+        );
+
+        drop(first);
+        drop(second);
+        origin_task.abort();
+    }
+
+    async fn counting_origin() -> (u16, Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_clone = hits.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_clone.clone();
+                let _ = tokio::spawn(async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, hits, task)
+    }
+
+    async fn get_through_proxy(proxy_port: u16, host: &str, target_port: u16) -> String {
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{host}:{target_port}/ HTTP/1.1\r\nHost: {host}:{target_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    resp.extend_from_slice(&buf[..n]);
+                    if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    // Gate 2 (K-01): the proxy opens a separate upstream connection per
+    // destination; a plain request to b.test must not reuse a.test's socket.
+    #[tokio::test]
+    async fn proxy_plain_http_uses_separate_upstreams_per_destination() {
+        let (port_a, hits_a, task_a) = counting_origin().await;
+        let (port_b, hits_b, task_b) = counting_origin().await;
+        let resolver: DestinationResolver =
+            Arc::new(move |_host: &str, _port: u16| vec![ip("127.0.0.1")]);
+        let policy = ProxyPolicy {
+            allowed_hosts: vec!["a.test".to_string(), "b.test".to_string()],
+            pinned: false,
+            max_response_bytes: 1024 * 1024,
+            allowed_ports: vec![port_a, port_b],
+            max_connections: 256,
+            connection_count: Arc::new(AtomicUsize::new(0)),
+            budget: None,
+        };
+        let proxy_server = start_proxy_with(policy, Some(resolver)).await.unwrap();
+        let port = proxy_server.port;
+
+        let a = get_through_proxy(port, "a.test", port_a).await;
+        let b = get_through_proxy(port, "b.test", port_b).await;
+        assert!(a.contains("200"), "a: {a}");
+        assert!(b.contains("200"), "b: {b}");
+        assert_eq!(
+            hits_a.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a upstream reused or misrouted: {a}"
+        );
+        assert_eq!(
+            hits_b.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "b upstream reused or misrouted: {b}"
+        );
+
+        task_a.abort();
+        task_b.abort();
     }
 
     #[tokio::test]
