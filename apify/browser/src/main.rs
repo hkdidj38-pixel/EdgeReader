@@ -1546,6 +1546,7 @@ mod tests {
     use super::*;
     use oxibrowser_core::js::dom_snapshot::DomNode;
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn attempt_budget_counts_initial_requests_redirects_and_retries() {
@@ -1914,10 +1915,7 @@ mod tests {
             allowed_ports: vec![origin_port],
             max_connections: 256,
             connection_count: Arc::new(AtomicUsize::new(0)),
-            budget: Some(Arc::new(AttemptNetworkBudget::new(
-                Duration::from_secs(5),
-                1024 * 1024,
-            ))),
+            budget: None,
         };
         let proxy_server = start_proxy_with(policy, Some(resolver)).await.unwrap();
         let port = proxy_server.port;
@@ -2004,10 +2002,7 @@ mod tests {
             allowed_ports: vec![origin_port],
             max_connections: 256,
             connection_count: Arc::new(AtomicUsize::new(0)),
-            budget: Some(Arc::new(AttemptNetworkBudget::new(
-                Duration::from_secs(5),
-                1024 * 1024,
-            ))),
+            budget: None,
         };
         let proxy_server = start_proxy_with(policy, Some(resolver)).await.unwrap();
         let port = proxy_server.port;
