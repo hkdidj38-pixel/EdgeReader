@@ -11,8 +11,8 @@ const total = Number(report.numTotalTests ?? report.numTests ?? 0);
 const passed = Number(report.numPassedTests ?? report.numPassed ?? 0);
 const failed = Number(report.numFailedTests ?? report.numFailed ?? 0);
 const pending = Number(report.numPendingTests ?? report.numSkippedTests ?? report.numPending ?? 0);
-if (total < 24) throw new Error(`expected at least 24 browser-security assertions, found ${total}`);
-if (passed < 24 || failed !== 0 || pending !== 0) {
-  throw new Error(`browser-security must execute at least 24 tests with no failures/skips (total=${total}, passed=${passed}, failed=${failed}, skipped=${pending})`);
+if (total < 26) throw new Error(`expected at least 26 browser-security assertions, found ${total}`);
+if (passed < 26 || failed !== 0 || pending !== 0) {
+  throw new Error(`browser-security must execute at least 26 tests with no failures/skips (total=${total}, passed=${passed}, failed=${failed}, skipped=${pending})`);
 }
 console.log(JSON.stringify({ status: "ok", suite: "browser-security.test.ts", total, passed, failed, skipped: pending }));

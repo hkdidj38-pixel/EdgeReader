@@ -114,6 +114,28 @@ beforeAll(async () => {
     if (path === "/frame-target") {
       return send("<html><body>frame</body></html>");
     }
+    if (path === "/oversized-claim") {
+      // Oversized response WITH an explicit, honest Content-Length: the
+      // reader must still fail at the per-response cap, not truncate.
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "content-length": 2 * 1024 * 1024,
+      });
+      res.end("<html><body>" + "x".repeat(2 * 1024 * 1024) + "</body></html>");
+      return;
+    }
+    if (path === "/bad-length") {
+      // Incorrect (over-declared) Content-Length: 2 MiB promised, a
+      // fragment delivered, connection closed mid-body. The reader must
+      // fail deterministically; a partial body is never a success.
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "content-length": 2 * 1024 * 1024,
+      });
+      res.write("<html><body>incomplete-oversized");
+      res.socket?.end();
+      return;
+    }
     switch (path) {
       case "/hydrated":
         // Short script source (loop-built text) so the static shell itself
@@ -427,6 +449,22 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: attempt-scoped network budgets", 
       maxResponseBytes: 64 * 1024,
     });
     expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    expect(browserContainmentHealthy()).toBe(true);
+  }, 30_000);
+
+  it("rejects an oversized response with an explicit Content-Length at the byte cap", async () => {
+    const out = await attemptBrowserRender(local("/oversized-claim"), gate(), {
+      ...LIMITS,
+      maxResponseBytes: 64 * 1024,
+    });
+    expect(out).toMatchObject({ ok: false, code: "RESOURCE_LIMIT_EXCEEDED" });
+    expect(browserContainmentHealthy()).toBe(true);
+  }, 30_000);
+
+  it("fails deterministically when Content-Length over-declares the delivered body", async () => {
+    const out = await attemptBrowserRender(local("/bad-length"), gate(), LIMITS);
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.code).toBe("NAVIGATION_FAILED");
     expect(browserContainmentHealthy()).toBe(true);
   }, 30_000);
 
