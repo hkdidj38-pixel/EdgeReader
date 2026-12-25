@@ -40,12 +40,9 @@ const PLAIN_WHITESPACE = Buffer.alloc(900_000, 0x20);
 
 const LOW_STATIC = "<html><body><p>shell only</p></body></html>";
 
-// Redirect-chain fixture targets (Codacy Routes remediation): a fixed table
-// so the 302 Location header never interpolates request-derived data.
-const REDIRECT_BUDGET_CHAIN: readonly string[] = Array.from(
-  { length: 30 },
-  (_, hop) => `/redirect-budget/${hop + 1}`,
-);
+// Redirect-chain fixture targets (Codacy Routes remediation): each valid hop
+// uses a literal Location in the switch below, so no request-derived value
+// reaches the 302 header.
 
 let server: Server;
 let port = 0;
@@ -94,14 +91,41 @@ beforeAll(async () => {
     }
     if (path.startsWith("/redirect-budget/")) {
       const hop = Number(path.split("/").at(-1));
-      const location = Number.isInteger(hop) && hop >= 0 ? REDIRECT_BUDGET_CHAIN[hop] : undefined;
-      if (location) {
-        res.writeHead(302, { location });
-        res.end();
-      } else {
-        send("<html><body>redirect-limit-not-enforced</body></html>");
+      switch (hop) {
+        case 0: res.writeHead(302, { location: "/redirect-budget/1" }); res.end(); return;
+        case 1: res.writeHead(302, { location: "/redirect-budget/2" }); res.end(); return;
+        case 2: res.writeHead(302, { location: "/redirect-budget/3" }); res.end(); return;
+        case 3: res.writeHead(302, { location: "/redirect-budget/4" }); res.end(); return;
+        case 4: res.writeHead(302, { location: "/redirect-budget/5" }); res.end(); return;
+        case 5: res.writeHead(302, { location: "/redirect-budget/6" }); res.end(); return;
+        case 6: res.writeHead(302, { location: "/redirect-budget/7" }); res.end(); return;
+        case 7: res.writeHead(302, { location: "/redirect-budget/8" }); res.end(); return;
+        case 8: res.writeHead(302, { location: "/redirect-budget/9" }); res.end(); return;
+        case 9: res.writeHead(302, { location: "/redirect-budget/10" }); res.end(); return;
+        case 10: res.writeHead(302, { location: "/redirect-budget/11" }); res.end(); return;
+        case 11: res.writeHead(302, { location: "/redirect-budget/12" }); res.end(); return;
+        case 12: res.writeHead(302, { location: "/redirect-budget/13" }); res.end(); return;
+        case 13: res.writeHead(302, { location: "/redirect-budget/14" }); res.end(); return;
+        case 14: res.writeHead(302, { location: "/redirect-budget/15" }); res.end(); return;
+        case 15: res.writeHead(302, { location: "/redirect-budget/16" }); res.end(); return;
+        case 16: res.writeHead(302, { location: "/redirect-budget/17" }); res.end(); return;
+        case 17: res.writeHead(302, { location: "/redirect-budget/18" }); res.end(); return;
+        case 18: res.writeHead(302, { location: "/redirect-budget/19" }); res.end(); return;
+        case 19: res.writeHead(302, { location: "/redirect-budget/20" }); res.end(); return;
+        case 20: res.writeHead(302, { location: "/redirect-budget/21" }); res.end(); return;
+        case 21: res.writeHead(302, { location: "/redirect-budget/22" }); res.end(); return;
+        case 22: res.writeHead(302, { location: "/redirect-budget/23" }); res.end(); return;
+        case 23: res.writeHead(302, { location: "/redirect-budget/24" }); res.end(); return;
+        case 24: res.writeHead(302, { location: "/redirect-budget/25" }); res.end(); return;
+        case 25: res.writeHead(302, { location: "/redirect-budget/26" }); res.end(); return;
+        case 26: res.writeHead(302, { location: "/redirect-budget/27" }); res.end(); return;
+        case 27: res.writeHead(302, { location: "/redirect-budget/28" }); res.end(); return;
+        case 28: res.writeHead(302, { location: "/redirect-budget/29" }); res.end(); return;
+        case 29: res.writeHead(302, { location: "/redirect-budget/30" }); res.end(); return;
+        default:
+          send("<html><body>redirect-limit-not-enforced</body></html>");
+          return;
       }
-      return;
     }
     if (path === "/slow") {
       setTimeout(() => send("ok", "text/plain"), 1_000);

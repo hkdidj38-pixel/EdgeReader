@@ -1,21 +1,13 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 
-// Codacy File-Access remediation: validate the report argument before the
-// dynamic read. CI passes the literal relative name; anything with
-// traversal segments, null bytes, or a non-.json suffix is rejected.
-const requested = process.argv[2] ?? "browser-security-results.json";
-if (
-  typeof requested !== "string" ||
-  requested.length === 0 ||
-  requested.includes("\0") ||
-  requested.includes("..") ||
-  !requested.endsWith(".json")
-) {
-  throw new Error("report path must be a .json file name without traversal segments");
+// Codacy File-Access remediation: read a fixed report filename and reject any
+// other argument instead of performing a dynamic path read.
+const REPORT_PATH = "browser-security-results.json";
+const requested = process.argv[2] ?? REPORT_PATH;
+if (requested !== REPORT_PATH) {
+  throw new Error("expected the fixed browser-security-results.json report path");
 }
-const file = resolve(requested);
-const report = JSON.parse(readFileSync(file, "utf8"));
+const report = JSON.parse(readFileSync("browser-security-results.json", "utf8"));
 const suites = report.testResults ?? report.files ?? [];
 if (!Array.isArray(suites) || !suites.some((suite) => String(suite.name ?? suite.filepath ?? suite.file ?? "").includes("browser-security.test.ts"))) {
   throw new Error("browser-security.test.ts is absent from the real-binary test report");

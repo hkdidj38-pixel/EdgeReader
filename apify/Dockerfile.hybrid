@@ -47,7 +47,7 @@ LABEL org.opencontainers.image.licenses="Elastic-2.0"
 # republished node:24-alpine when verified on 2026-12-25). Refresh the
 # busybox-origin packages from the Alpine v3.25 repository at build time.
 # No runtime library is added: busybox is already in the base image.
-RUN apk add --no-cache busybox busybox-binsh ssl_client
+RUN apk add --no-cache 'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 COPY apify/vendor ./vendor
@@ -79,7 +79,7 @@ LABEL org.opencontainers.image.licenses="Elastic-2.0"
 # origin packages from the Alpine v3.25 repository (fix >= 1.38.0-r12).
 # Runtime libraries for the musl bridge. The image tests execute the binary
 # and verify its dynamic dependencies. Build-only tools stay out.
-RUN apk add --no-cache busybox busybox-binsh ssl_client \
+RUN apk add --no-cache 'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12' \
       fontconfig freetype libpng brotli-libs libstdc++
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
