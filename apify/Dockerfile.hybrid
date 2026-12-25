@@ -40,6 +40,12 @@ RUN npm --prefix apify run build && npm --prefix apify run build:hybrid
 # browser (S5.2 isolation).
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime-static
 LABEL org.opencontainers.image.licenses="Elastic-2.0"
+# CVE-2026-124747 (HIGH, busybox wget FTP-resume heap overflow): the pinned
+# base digest ships busybox 1.38.0-r9 (fix >= 1.38.0-r12; upstream had not
+# republished node:24-alpine when verified on 2026-12-25). Refresh the
+# busybox-origin packages from the Alpine v3.25 repository at build time.
+# No runtime library is added: busybox is already in the base image.
+RUN apk add --no-cache busybox busybox-binsh ssl_client
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force \
@@ -64,9 +70,14 @@ CMD ["node", "dist/main.js"]
 # Build with --target runtime-hybrid or with Dockerfile.hybrid.
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime-hybrid
 LABEL org.opencontainers.image.licenses="Elastic-2.0"
+# CVE-2026-124747 (HIGH, busybox wget FTP-resume heap overflow): the pinned
+# node:24-alpine digest still ships busybox 1.38.0-r9 and upstream had not
+# republished the tag when verified (2026-12-25), so refresh the busybox-
+# origin packages from the Alpine v3.25 repository (fix >= 1.38.0-r12).
 # Runtime libraries for the musl bridge. The image tests execute the binary
 # and verify its dynamic dependencies. Build-only tools stay out.
-RUN apk add --no-cache fontconfig freetype libpng brotli-libs libstdc++
+RUN apk add --no-cache busybox busybox-binsh ssl_client \
+      fontconfig freetype libpng brotli-libs libstdc++
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 # npm is needed only during image construction. Remove its bundled packages
