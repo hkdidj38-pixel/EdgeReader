@@ -14,14 +14,17 @@
  * Arbitrary-destination browser execution remains disabled.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import {
   createAttemptCgroup,
   spawnContained,
+  spawnHardened,
   DEFAULT_BROWSER_MEMORY_MAX_MIB,
   DEFAULT_CGROUP_ROOT,
+  DEFAULT_MAX_PIDS,
+  DEFAULT_MAX_FDS,
   type AttemptCgroup,
 } from "./browser-cgroup";
 
@@ -33,8 +36,8 @@ import {
  * browserGateFromEnv.
  */
 export type BrowserIsolation =
-  | { mode: "cgroup"; root: string; maxMemoryBytes: number }
-  | { mode: "test-process-group" };
+  | { mode: "cgroup"; root: string; maxMemoryBytes: number; maxPids: number; maxFds: number; useNamespaces: boolean }
+  | { mode: "test-process-group"; useNamespaces: boolean };
 
 export interface BrowserGateConfig {
   binaryPath: string;
@@ -109,10 +112,18 @@ function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | nul
   if (env.EDGEREADER_BROWSER_ISOLATION && env.EDGEREADER_BROWSER_ISOLATION !== "cgroup") return null;
   const mib = Number(env.EDGEREADER_BROWSER_MEMORY_MAX_MIB ?? DEFAULT_BROWSER_MEMORY_MAX_MIB);
   if (!Number.isInteger(mib) || mib < 16 || mib > 16_384) return null;
+  const maxPids = Number(env.EDGEREADER_BROWSER_MAX_PIDS ?? DEFAULT_MAX_PIDS);
+  if (!Number.isInteger(maxPids) || maxPids < 1 || maxPids > 4096) return null;
+  const maxFds = Number(env.EDGEREADER_BROWSER_MAX_FDS ?? DEFAULT_MAX_FDS);
+  if (!Number.isInteger(maxFds) || maxFds < 1 || maxFds > 65536) return null;
+  const useNamespaces = env.EDGEREADER_BROWSER_USE_NAMESPACES !== "0";
   return {
     mode: "cgroup",
     root: env.EDGEREADER_CGROUP_ROOT ?? DEFAULT_CGROUP_ROOT,
     maxMemoryBytes: mib * 1024 * 1024,
+    maxPids,
+    maxFds,
+    useNamespaces,
   };
 }
 
@@ -244,7 +255,7 @@ export async function attemptBrowserRender(
     let settled = false;
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let child: ReturnType<typeof spawn> | undefined;
+    let child: ChildProcessWithoutNullStreams | undefined;
     let notifyClose: (() => void) | undefined;
     let onAbort: (() => void) | undefined;
     const chunks: Buffer[] = [];
@@ -301,12 +312,29 @@ export async function attemptBrowserRender(
     };
 
     try {
-      child = group
-        ? spawnContained(group, gate.binaryPath)
-        : spawn(gate.binaryPath, [], {
-            env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
-            stdio: "pipe", shell: false, detached: true,
-          });
+      let spawnResult: ChildProcessWithoutNullStreams | null = null;
+      if (group) {
+        // group is only created for cgroup isolation mode
+        const cfg = gate.isolation as { mode: "cgroup"; maxFds: number; useNamespaces: boolean };
+        spawnResult = spawnContained(group, gate.binaryPath, [], {
+          maxFds: cfg.maxFds,
+          useNamespaces: cfg.useNamespaces,
+        });
+      } else {
+        // test-process-group mode: still apply NNP + capability + FD hardening
+        spawnResult = spawnHardened(gate.binaryPath, [], {
+          maxFds: DEFAULT_MAX_FDS,
+          useNamespaces: gate.isolation.useNamespaces,
+        });
+      }
+      if (!spawnResult) {
+        // setpriv unavailable: cannot safely apply NNP / capability drop. Fail closed.
+        containmentHealthy = false;
+        browserAttemptsInFlight--;
+        console.error(JSON.stringify({ event: "browser-teardown-failed", reason: "setpriv-unavailable" }));
+        return fail("ISOLATION_UNAVAILABLE");
+      }
+      child = spawnResult;
     } catch {
       finish(fail("INTERNAL"));
       return;

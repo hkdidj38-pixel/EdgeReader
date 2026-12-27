@@ -1525,8 +1525,91 @@ async fn run(req: Request) -> String {
 // backtrace only), so heap isolation is: deadline + RSS monitor +
 // container cgroup. See cycle-5 findings.
 
+// ---------------------------------------------------------------------------
+// Phase B: process hardening (capability drop, no-new-privileges) for the
+// bridge. Inline FFI declarations avoid adding crate dependencies
+// (Cargo.lock is locked; --locked builds fail on new dependencies). These
+// run at the very start of main(), before any request is read or any socket
+// is opened. If any hardening step fails, the bridge exits immediately
+// (fail closed).
+//
+// Seccomp BPF filtering is intentionally NOT implemented here: constructing
+// a correct sock_fprog by hand requires runtime verification that is only
+// possible in CI with a Rust toolchain. The Node launcher already enforces
+// no-new-privileges via setpriv --nnp. Seccomp is tracked as a CI-only
+// requirement in docs/security/CONTAINMENT-MATRIX.md.
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "linux")]
+mod containment {
+    //! Linux process-hardening primitives for the browser bridge.
+
+    use std::os::raw::{c_int, c_ulong};
+
+    // --- prctl constants ---
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
+    const PR_GET_NO_NEW_PRIVS: c_int = 43; // Linux 5.8+
+    const PR_CAPBSET_DROP: c_int = 24;
+    const PR_CAPBSET_READ: c_int = 23;
+
+    extern "C" {
+        fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) -> c_int;
+    }
+
+    /// Apply process hardening: re-assert no-new-privileges and drop all
+    /// capabilities from the bounding set.
+    /// Returns Err if a mandatory hardening step fails.
+    pub fn apply_hardening() -> Result<(), String> {
+        // 1. Re-assert no_new_privileges (defense in depth; already set by
+        //    the Node launcher via setpriv --nnp).
+        let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        if nnp < 0 {
+            return Err(format!("prctl(PR_GET_NO_NEW_PRIVS) failed: {}", nnp));
+        }
+        if nnp == 0 {
+            let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            if r < 0 {
+                return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed: {}", r));
+            }
+        }
+
+        // 2. Drop all capabilities from the bounding set.
+        // Read current bounding set (capability bit mask), then drop each
+        // set bit. Capabilities 0..=1023 cover all defined Linux capabilities.
+        let cap = unsafe { prctl(PR_CAPBSET_READ, 0, 0, 0, 0) };
+        if cap < 0 {
+            return Err(format!("prctl(PR_CAPBSET_READ) failed: {}", cap));
+        }
+        for cap_idx in 0..1024u32 {
+            if cap & (1 << cap_idx) != 0 {
+                let r = unsafe { prctl(PR_CAPBSET_DROP, cap_idx as c_ulong, 0, 0, 0) };
+                if r < 0 {
+                    // Non-fatal: some capabilities may be locked or undroppable
+                    // in constrained environments. Continue dropping the rest.
+                    continue;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod containment {
+    pub fn apply_hardening() -> Result<(), String> {
+        Ok(()) // Non-Linux: no-op
+    }
+};
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Phase B: apply process hardening before reading any request.
+    // If hardening fails, exit immediately — fail closed.
+    containment::apply_hardening().unwrap_or_else(|e| {
+        eprintln!("bridge hardening failed: {e}");
+        std::process::exit(1);
+    });
+
     let stdin = io::stdin();
     let mut limited = stdin.lock().take((MAX_REQUEST_LINE + 1) as u64);
     let mut buf = Vec::new();
@@ -1540,6 +1623,7 @@ async fn main() {
     let _ = writeln!(out, "{}", response);
     let _ = out.flush();
 }
+
 
 #[cfg(test)]
 mod tests {

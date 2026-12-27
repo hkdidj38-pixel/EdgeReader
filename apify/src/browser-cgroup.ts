@@ -1,8 +1,10 @@
 /**
  * SPDX-License-Identifier: Elastic-2.0
- * Responsibility: Create and verify a private cgroup v2 for each browser attempt.
- * The launcher joins the cgroup before it execs the browser. Existing memory
- * charges do not migrate with a process. Never sweep another instance's groups.
+ * Responsibility: Create and verify a private cgroup v2 for each browser attempt,
+ * and harden the browser subprocess before execve (no-new-privileges, capability
+ * bounding-set reduction, file-descriptor limits, PID limits). The launcher joins
+ * the cgroup before it execs the browser. Existing memory charges do not migrate
+ * with a process. Never sweep another instance's groups.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -13,12 +15,20 @@ import { isAbsolute, join, resolve } from "node:path";
 
 export const DEFAULT_BROWSER_MEMORY_MAX_MIB = 256;
 export const DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup/edgereader-browser";
+export const DEFAULT_MAX_PIDS = 64;
+export const DEFAULT_MAX_FDS = 256;
 const MOUNT = "/sys/fs/cgroup";
 const INSTANCE = randomUUID();
+const SETPRIV = "/usr/bin/setpriv";
+const UNSHARE = "/usr/bin/unshare";
 
 export interface CgroupIsolationConfig {
   root: string;
   maxMemoryBytes: number;
+  /** cgroup v2 PidsMax: bound process creation inside the attempt cgroup. */
+  maxPids?: number;
+  /** RLIMIT_NOFILE: bound open file descriptors for the browser process. */
+  maxFds?: number;
 }
 
 export interface AttemptCgroup {
@@ -32,6 +42,8 @@ export interface AttemptCgroup {
 
 // This fixed launcher moves itself into the group before execve replaces it
 // with the browser. Paths and arguments are passed as data, never shell code.
+// Privilege hardening (NNP, capability drop) is applied by the setpriv wrapper
+// outside this script; this script only handles cgroup joining and execve.
 const LAUNCH = `
 const fs = require("node:fs");
 const [dir, binary, ...args] = process.argv.slice(1);
@@ -45,17 +57,121 @@ try {
 }
 `;
 
-export function spawnContained(
-  group: AttemptCgroup,
+/** Check whether setpriv is available for privilege dropping before execve. */
+export function setprivAvailable(): boolean {
+  try {
+    accessSync(SETPRIV, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Check whether unshare is available for namespace isolation. */
+export function unshareAvailable(): boolean {
+  try {
+    accessSync(UNSHARE, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read a /proc/self/status field value. */
+export function procStatusField(name: string): string | null {
+  try {
+    const content = readFileSync("/proc/self/status", "utf8");
+    const line = content.split("\n").find((l) => l.startsWith(`${name}:`));
+    return line ? (line.split(":")[1]?.trim() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Verify no_new_privileges is set (value "1" in /proc/self/status). */
+export function isNoNewPrivsSet(): boolean {
+  return procStatusField("NoNewPrivs") === "1";
+}
+
+/** Verify the capability bounding set is empty (no capabilities retained). */
+export function isCapBoundingSetEmpty(): boolean {
+  const capBset = procStatusField("CapBnd");
+  return capBset === "0";
+}
+
+/**
+ * Spawn a process with no-new-privileges hardening: setpriv applies NNP
+ * before node runs the launcher script. resourceLimits caps open file
+ * descriptors. Capability bounding-set reduction is performed by the Rust
+ * bridge after startup (prctl PR_CAPBSET_DROP), since setpriv bounding-set
+ * changes require CAP_SETPCAP which may not be available in all sandboxes.
+ * When `dir` is provided (cgroup mode), the launcher joins the cgroup before
+ * execve. When `dir` is omitted (test-process-group mode), the binary is
+ * spawned directly with NNP applied. Returns null if setpriv is unavailable
+ * (fail closed).
+ */
+export function spawnHardened(
   binary: string,
   args: string[] = [],
-): ChildProcessWithoutNullStreams {
+  opts: { maxFds?: number; cwd?: string; dir?: string; useNamespaces?: boolean } = {},
+): ChildProcessWithoutNullStreams | null {
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
-  return spawn(process.execPath, ["-e", LAUNCH, "--", group.dir, binary, ...args], {
+  if (!setprivAvailable()) return null;
+  if (opts.useNamespaces && !unshareAvailable()) return null;
+  const innerArgs: string[] = [];
+  if (opts.cwd) innerArgs.push("--cwd", opts.cwd);
+  if (opts.dir) {
+    // cgroup mode: launcher joins cgroup before execve
+    innerArgs.push("-e", LAUNCH, "--", opts.dir, binary, ...args);
+  } else {
+    // test-process-group mode: spawn binary directly with NNP
+    innerArgs.push(binary, ...args);
+  }
+  const spawnCommand = opts.useNamespaces ? UNSHARE : SETPRIV;
+  const spawnArgs = opts.useNamespaces
+    ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
+    : ["--nnp", "--", process.execPath, ...innerArgs];
+  const resourceLimits: Record<string, number> = {};
+  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
+  if (Number.isInteger(maxFds) && maxFds > 0) {
+    resourceLimits.nofile = maxFds;
+  }
+  return spawn(spawnCommand, spawnArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,
     shell: false,
+    ...(Object.keys(resourceLimits).length > 0 ? { resourceLimits } : {}),
+  });
+}
+
+export function spawnContained(
+  group: AttemptCgroup,
+  binary: string,
+  args: string[] = [],
+  opts: { maxFds?: number; useNamespaces?: boolean } = {},
+): ChildProcessWithoutNullStreams | null {
+  if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
+  if (!setprivAvailable()) return null;
+  if (opts.useNamespaces && !unshareAvailable()) return null;
+  const innerArgs: string[] = [
+    "-e", LAUNCH, "--", group.dir, binary, ...args,
+  ];
+  const spawnCommand = opts.useNamespaces ? UNSHARE : SETPRIV;
+  const spawnArgs = opts.useNamespaces
+    ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
+    : ["--nnp", "--", process.execPath, ...innerArgs];
+  const resourceLimits: Record<string, number> = {};
+  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
+  if (Number.isInteger(maxFds) && maxFds > 0) {
+    resourceLimits.nofile = maxFds;
+  }
+  return spawn(spawnCommand, spawnArgs, {
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+    stdio: "pipe",
+    detached: true,
+    shell: false,
+    ...(Object.keys(resourceLimits).length > 0 ? { resourceLimits } : {}),
   });
 }
 
@@ -75,8 +191,11 @@ export function ensureCgroupRoot(root: string): boolean {
     if (!cgroup2MemoryPresent() || !dir.startsWith(`${MOUNT}/`) ||
         realpathSync(dir) !== dir || statfsSync(dir).type !== 0x63677270) return false;
     const control = join(dir, "cgroup.subtree_control");
-    if (!readFileSync(control, "utf8").split(/\s+/).includes("memory")) writeFileSync(control, "+memory");
-    return readFileSync(control, "utf8").split(/\s+/).includes("memory");
+    let controllers = readFileSync(control, "utf8").split(/\s+/);
+    if (!controllers.includes("memory")) writeFileSync(control, "+memory");
+    if (!controllers.includes("pids")) writeFileSync(control, "+pids");
+    controllers = readFileSync(control, "utf8").split(/\s+/);
+    return controllers.includes("memory") && controllers.includes("pids");
   } catch {
     return false;
   }
@@ -86,6 +205,7 @@ let sequence = 0;
 
 export function createAttemptCgroup(cfg: CgroupIsolationConfig): AttemptCgroup | null {
   if (!Number.isSafeInteger(cfg.maxMemoryBytes) || cfg.maxMemoryBytes <= 0 || !ensureCgroupRoot(cfg.root)) return null;
+  if (cfg.maxPids !== undefined && (!Number.isSafeInteger(cfg.maxPids) || cfg.maxPids <= 0)) return null;
   const dir = join(resolve(cfg.root), `att-${INSTANCE}-${++sequence}`);
   let created = false;
   try {
@@ -94,9 +214,15 @@ export function createAttemptCgroup(cfg: CgroupIsolationConfig): AttemptCgroup |
     writeFileSync(join(dir, "memory.max"), String(cfg.maxMemoryBytes));
     writeFileSync(join(dir, "memory.swap.max"), "0");
     writeFileSync(join(dir, "memory.oom.group"), "1");
+    const maxPids = cfg.maxPids;
+    if (maxPids !== undefined && Number.isInteger(maxPids) && maxPids > 0) {
+      writeFileSync(join(dir, "pids.max"), String(maxPids));
+    }
     if (readFileSync(join(dir, "memory.max"), "utf8").trim() !== String(cfg.maxMemoryBytes) ||
         readFileSync(join(dir, "memory.swap.max"), "utf8").trim() !== "0" ||
         readFileSync(join(dir, "memory.oom.group"), "utf8").trim() !== "1") throw new Error("Invalid cgroup limits");
+    if (maxPids !== undefined && Number.isInteger(maxPids) && maxPids > 0 &&
+        readFileSync(join(dir, "pids.max"), "utf8").trim() !== String(maxPids)) throw new Error("Invalid pids.max");
     accessSync(join(dir, "cgroup.kill"), constants.W_OK);
     readFileSync(join(dir, "cgroup.events"), "utf8");
   } catch {
@@ -157,6 +283,7 @@ export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<
   let contained = false;
   try {
     const spawned = spawnContained(group, process.execPath, ["-e", "process.stdout.write('ready'); setInterval(()=>{},1000)"]);
+    if (!spawned) return false;
     child = spawned;
     closed = new Promise((done) => {
       spawned.once("close", () => { done(); });

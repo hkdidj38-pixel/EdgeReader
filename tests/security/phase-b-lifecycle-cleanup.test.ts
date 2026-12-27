@@ -38,7 +38,7 @@ function processGroupGate(binaryPath: string): BrowserGateConfig {
   return {
     binaryPath,
     allowedHosts: ["127.0.0.1"],
-    isolation: { mode: "test-process-group" as const },
+    isolation: { mode: "test-process-group" as const, useNamespaces: false },
   };
 }
 

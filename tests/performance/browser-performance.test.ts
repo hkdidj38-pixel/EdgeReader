@@ -57,7 +57,7 @@ function gate(binaryPath: string): BrowserGateConfig {
   return {
     binaryPath,
     allowedHosts: ["127.0.0.1"],
-    isolation: { mode: "test-process-group" },
+    isolation: { mode: "test-process-group", useNamespaces: false },
   };
 }
 

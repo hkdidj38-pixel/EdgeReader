@@ -63,6 +63,9 @@ describe("browserGateFromEnv", () => {
         mode: "cgroup",
         root: "/sys/fs/cgroup/edgereader-browser",
         maxMemoryBytes: 256 * 1024 * 1024,
+        maxPids: 64,
+        maxFds: 256,
+        useNamespaces: true,
       },
     });
   });
@@ -150,6 +153,7 @@ describe("attemptBrowserRender", () => {
       EDGEREADER_BROWSER_ALLOWED_HOSTS: "example.com" };
     expect(browserGateFromEnv(env)?.isolation).toEqual({
       mode: "cgroup", root: "/sys/fs/cgroup/edgereader-browser", maxMemoryBytes: 256 * 1024 * 1024,
+      maxPids: 64, maxFds: 256, useNamespaces: true,
     });
     expect(browserGateFromEnv({ ...env, EDGEREADER_BROWSER_MEMORY_MAX_MIB: "banana" })).toBeNull();
   });
