@@ -1547,7 +1547,7 @@ mod containment {
 
     // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
-    const PR_GET_NO_NEW_PRIVS: c_int = 43; // Linux 4.10+
+    const PR_GET_NO_NEW_PRIVS: c_int = 39; // Linux 4.10+
     const PR_CAPBSET_DROP: c_int = 24;
     const PR_CAPBSET_READ: c_int = 23;
 

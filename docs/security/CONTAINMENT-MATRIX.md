@@ -17,7 +17,7 @@
 | 6 | Filesystem isolation (Landlock/chroot) | **NOT IMPLEMENTED** | — | No | No Landlock rules or chroot applied. Minimal environment (PATH only) prevents secret inheritance but does not restrict filesystem access. |
 | 7 | cgroup v2 `memory.max` | IMPLEMENTED | Node adapter (`browser-cgroup.ts`) | No | cgroup present but not delegatable without `sudo`. Fail closed: ISOLATION_UNAVAILABLE if delegation unavailable. |
 | 8 | cgroup v2 `pids.max` (PID limits) | IMPLEMENTED | Node adapter (`browser-cgroup.ts`) | No | cgroup present but not delegatable without `sudo`. |
-| 9 | `RLIMIT_NOFILE` (FD limits) | IMPLEMENTED | Node launcher (`process.rlimit('nofile')` in launcher script) | Yes | Set before `execve` in the launcher, inherited by browser process. |
+| 9 | `RLIMIT_NOFILE` (FD limits) | IMPLEMENTED | Node launcher (`prlimit --nofile=<max>:<max>` wrapper chain + `setpriv --nnp`) | Yes | Enforced via prlimit command before setpriv→node execve chain, inherited by browser process. |
 | 10 | Minimal environment (PATH only) | IMPLEMENTED | Node adapter spawn `env` | Yes | Verified by test: only PATH present, no secrets. |
 | 11 | Deterministic subprocess teardown | IMPLEMENTED + TESTED | Node adapter (`killGroup`, `confirmGroupGone`, `group.destroy`) | Yes | 100-attempt cycling, crash cleanup, FD leak tests pass. |
 | 12 | Concurrent session isolation | IMPLEMENTED | `MAX_CONCURRENT_BROWSER_ATTEMPTS = 1` | Yes | Enforced at adapter level. |
