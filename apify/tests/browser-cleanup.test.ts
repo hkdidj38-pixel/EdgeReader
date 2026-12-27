@@ -39,7 +39,7 @@ describe("browser containment cleanup", () => {
   it("handles asynchronous stdin errors and discards later stdout", async () => {
     const gate: BrowserGateConfig = {
       binaryPath: "/unused", allowedHosts: ["example.com"],
-      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024 },
+      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024, maxPids: 64, maxFds: 256, useNamespaces: false },
     };
     const limits = { timeoutMs: 2000, maxResponseBytes: 1024, maxSerializedBytes: 1024,
       robotsSnapshot: { v: 1 as const, origins: [{ origin: "https://example.com", allow: [], disallow: [] }] } };
@@ -58,7 +58,7 @@ describe("browser containment cleanup", () => {
   it("reports memory allocation errors as a resource limit after cleanup", async () => {
     const gate: BrowserGateConfig = {
       binaryPath: "/unused", allowedHosts: ["example.com"],
-      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024 },
+      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024, maxPids: 64, maxFds: 256, useNamespaces: false },
     };
     const limits = { timeoutMs: 2000, maxResponseBytes: 1024, maxSerializedBytes: 1024,
       robotsSnapshot: { v: 1 as const, origins: [{ origin: "https://example.com", allow: [], disallow: [] }] } };
@@ -76,7 +76,7 @@ describe("browser containment cleanup", () => {
   it("holds the slot until teardown completes and latches on failure", async () => {
     const gate: BrowserGateConfig = {
       binaryPath: "/unused", allowedHosts: ["example.com"],
-      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024 },
+      isolation: { mode: "cgroup", root: "/unused", maxMemoryBytes: 128 * 1024 * 1024, maxPids: 64, maxFds: 256, useNamespaces: false },
     };
     const limits = { timeoutMs: 2000, maxResponseBytes: 1024, maxSerializedBytes: 1024,
       robotsSnapshot: { v: 1 as const, origins: [{ origin: "https://example.com", allow: [], disallow: [] }] } };

@@ -52,7 +52,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
   const cgroupGate = (binaryPath: string, maxMib = 128): BrowserGateConfig => ({
     binaryPath,
     allowedHosts: ["127.0.0.1"],
-    isolation: { mode: "cgroup", root, maxMemoryBytes: maxMib * MIB },
+    isolation: { mode: "cgroup", root, maxMemoryBytes: maxMib * MIB, maxPids: 64, maxFds: 256, useNamespaces: false },
   });
 
   function attemptDirs(): string[] {
@@ -234,7 +234,7 @@ describe.skipIf(!PRESENT)("Gate 1: cgroup v2 memory containment", () => {
     const gate: BrowserGateConfig = {
       binaryPath: bin,
       allowedHosts: ["127.0.0.1"],
-      isolation: { mode: "cgroup", root: "/tmp/edgereader-not-a-cgroup", maxMemoryBytes: 128 * MIB },
+      isolation: { mode: "cgroup", root: "/tmp/edgereader-not-a-cgroup", maxMemoryBytes: 128 * MIB, maxPids: 64, maxFds: 256, useNamespaces: false },
     };
     const out = await attemptBrowserRender("http://127.0.0.1/x", gate, LIMITS);
     expect(out.ok).toBe(false);

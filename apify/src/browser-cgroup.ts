@@ -21,6 +21,7 @@ const MOUNT = "/sys/fs/cgroup";
 const INSTANCE = randomUUID();
 const SETPRIV = "/usr/bin/setpriv";
 const UNSHARE = "/usr/bin/unshare";
+const PRLIMIT = "/usr/bin/prlimit";
 
 export interface CgroupIsolationConfig {
   root: string;
@@ -42,24 +43,18 @@ export interface AttemptCgroup {
 
 // This fixed launcher moves itself into the group before execve replaces it
 // with the browser. Paths and arguments are passed as data, never shell code.
-// Privilege hardening (NNP) is applied by the setpriv wrapper outside this
-// script. RLIMIT_NOFILE is set via process.rlimit before execve so the
-// browser inherits the file-descriptor cap. Capability bounding-set reduction
-// is performed by the Rust bridge after startup (prctl PR_CAPBSET_DROP).
-function makeLaunch(maxFds: number): string {
+// Privilege hardening (NNP, RLIMIT_NOFILE) is applied by the prlimit + setpriv
+// wrapper chain outside this script; this script only handles cgroup joining
+// and execve. Capability bounding-set reduction is performed by the Rust
+// bridge after startup (prctl PR_CAPBSET_DROP).
+function makeLaunch(): string {
   return `
 const fs = require("node:fs");
 const [dir, binary, ...args] = process.argv.slice(1);
-try {
-  // Enforce RLIMIT_NOFILE before execve so the browser inherits the cap.
-  try { process.rlimit("nofile", [${maxFds}, ${maxFds}]); } catch {}
-  const procs = dir + "/cgroup.procs";
-  fs.writeFileSync(procs, String(process.pid));
-  if (!fs.readFileSync(procs, "utf8").split("\\n").includes(String(process.pid))) process.exit(125);
-  process.execve(binary, [binary, ...args], { PATH: "/usr/local/bin:/usr/bin:/bin" });
-} catch {
-  process.exit(125);
-}
+const procs = dir + "/cgroup.procs";
+fs.writeFileSync(procs, String(process.pid));
+if (!fs.readFileSync(procs, "utf8").split("\\n").includes(String(process.pid))) process.exit(125);
+process.execve(binary, [binary, ...args], { PATH: "/usr/local/bin:/usr/bin:/bin" });
 `;
 }
 
@@ -67,6 +62,16 @@ try {
 export function setprivAvailable(): boolean {
   try {
     accessSync(SETPRIV, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Check whether prlimit is available for RLIMIT_NOFILE enforcement. */
+export function prlimitAvailable(): boolean {
+  try {
+    accessSync(PRLIMIT, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -106,15 +111,11 @@ export function isCapBoundingSetEmpty(): boolean {
 }
 
 /**
- * Spawn a process with no-new-privileges hardening: setpriv applies NNP
- * before node runs the launcher script. resourceLimits caps open file
- * descriptors. Capability bounding-set reduction is performed by the Rust
- * bridge after startup (prctl PR_CAPBSET_DROP), since setpriv bounding-set
- * changes require CAP_SETPCAP which may not be available in all sandboxes.
- * When `dir` is provided (cgroup mode), the launcher joins the cgroup before
- * execve. When `dir` is omitted (test-process-group mode), the binary is
- * spawned directly with NNP applied. Returns null if setpriv is unavailable
- * (fail closed).
+ * Spawn a process with no-new-privileges hardening: the prlimit + setpriv
+ * wrapper chain applies RLIMIT_NOFILE and NNP before node runs the launcher
+ * script. Capability bounding-set reduction is performed by the Rust bridge
+ * after startup (prctl PR_CAPBSET_DROP). Returns null if setpriv or prlimit
+ * is unavailable (fail closed).
  */
 export function spawnHardened(
   binary: string,
@@ -123,22 +124,43 @@ export function spawnHardened(
 ): ChildProcessWithoutNullStreams | null {
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
   if (!setprivAvailable()) return null;
+  if (!prlimitAvailable()) return null;
   if (opts.useNamespaces && !unshareAvailable()) return null;
   const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
   const innerArgs: string[] = [];
   if (opts.cwd) innerArgs.push("--cwd", opts.cwd);
   if (opts.dir) {
     // cgroup mode: launcher joins cgroup before execve
-    innerArgs.push("-e", makeLaunch(maxFds), "--", opts.dir, binary, ...args);
+    innerArgs.push("-e", makeLaunch(), "--", opts.dir, binary, ...args);
   } else {
     // test-process-group mode: spawn binary directly with NNP
     innerArgs.push(binary, ...args);
   }
-  const spawnCommand = opts.useNamespaces ? UNSHARE : SETPRIV;
-  const spawnArgs = opts.useNamespaces
-    ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
-    : ["--nnp", "--", process.execPath, ...innerArgs];
-  return spawn(spawnCommand, spawnArgs, {
+  // Command chain: prlimit --nofile=<max>:<max> [unshare --pid --fork --]
+  //   setpriv --nnp -- node <launcher-or-binary>
+  // No "--" shell separator: spawn() executes directly, not through a shell.
+  const prlimitArgs = opts.useNamespaces
+    ? [
+        `--nofile=${maxFds}:${maxFds}`,
+        UNSHARE,
+        "--pid",
+        "--fork",
+        "--",
+        SETPRIV,
+        "--nnp",
+        "--",
+        process.execPath,
+        ...innerArgs,
+      ]
+    : [
+        `--nofile=${maxFds}:${maxFds}`,
+        SETPRIV,
+        "--nnp",
+        "--",
+        process.execPath,
+        ...innerArgs,
+      ];
+  return spawn(PRLIMIT, prlimitArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,
@@ -154,16 +176,37 @@ export function spawnContained(
 ): ChildProcessWithoutNullStreams | null {
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
   if (!setprivAvailable()) return null;
+  if (!prlimitAvailable()) return null;
   if (opts.useNamespaces && !unshareAvailable()) return null;
   const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
   const innerArgs: string[] = [
-    "-e", makeLaunch(maxFds), "--", group.dir, binary, ...args,
+    "-e", makeLaunch(), "--", group.dir, binary, ...args,
   ];
-  const spawnCommand = opts.useNamespaces ? UNSHARE : SETPRIV;
-  const spawnArgs = opts.useNamespaces
-    ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
-    : ["--nnp", "--", process.execPath, ...innerArgs];
-  return spawn(spawnCommand, spawnArgs, {
+  // Command chain: prlimit --nofile=<max>:<max> [unshare --pid --fork --]
+  //   setpriv --nnp -- node <launcher-or-binary>
+  // No "--" shell separator: spawn() executes directly, not through a shell.
+  const prlimitArgs = opts.useNamespaces
+    ? [
+        `--nofile=${maxFds}:${maxFds}`,
+        UNSHARE,
+        "--pid",
+        "--fork",
+        "--",
+        SETPRIV,
+        "--nnp",
+        "--",
+        process.execPath,
+        ...innerArgs,
+      ]
+    : [
+        `--nofile=${maxFds}:${maxFds}`,
+        SETPRIV,
+        "--nnp",
+        "--",
+        process.execPath,
+        ...innerArgs,
+      ];
+  return spawn(PRLIMIT, prlimitArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,

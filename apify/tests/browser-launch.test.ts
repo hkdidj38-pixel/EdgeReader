@@ -33,6 +33,7 @@ describe("contained launcher", () => {
         "-e", "process.stdout.write(JSON.stringify([process.env.PATH, process.argv[1]]))",
         argument,
       ]);
+      if (!child) throw new Error("spawnContained returned null");
       let output = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => { output += chunk; });

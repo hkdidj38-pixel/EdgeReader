@@ -1545,62 +1545,98 @@ mod containment {
 
     use std::os::raw::{c_int, c_ulong};
 
-    // --- prctl constants ---
+    // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
-    const PR_GET_NO_NEW_PRIVS: c_int = 43; // Linux 5.8+
+    const PR_GET_NO_NEW_PRIVS: c_int = 43; // Linux 4.10+
     const PR_CAPBSET_DROP: c_int = 24;
     const PR_CAPBSET_READ: c_int = 23;
 
-    extern "C" {
+    // --- Linux capability constants (uapi/linux/capability.h) ---
+    // All defined Linux capabilities, for bounding-set iteration.
+    const ALL_CAPABILITIES: &[c_ulong] = &[
+        0,  // CAP_CHOWN
+        1,  // CAP_DAC_OVERRIDE
+        2,  // CAP_DAC_READ_SEARCH
+        3,  // CAP_FOWNER
+        4,  // CAP_FSETID
+        5,  // CAP_KILL
+        6,  // CAP_SETGID
+        7,  // CAP_SETUID
+        8,  // CAP_SETPCAP
+        9,  // CAP_LINUX_IMMUTABLE
+        10, // CAP_NET_BIND_SERVICE
+        11, // CAP_NET_BROADCAST
+        12, // CAP_NET_ADMIN
+        13, // CAP_NET_RAW
+        14, // CAP_IPC_LOCK
+        15, // CAP_IPC_OWNER
+        16, // CAP_SYS_MODULE
+        17, // CAP_SYS_RAWIO
+        18, // CAP_SYS_CHROOT
+        19, // CAP_SYS_PTRACE
+        20, // CAP_SYS_PACCT
+        21, // CAP_SYS_ADMIN
+        22, // CAP_SYS_BOOT
+        23, // CAP_SYS_NICE
+        24, // CAP_SYS_RESOURCE
+        25, // CAP_SYS_TIME
+        26, // CAP_SYS_TTY_CONFIG
+        27, // CAP_MKNOD
+        28, // CAP_LEASE
+        29, // CAP_AUDIT_WRITE
+        30, // CAP_AUDIT_CONTROL
+        31, // CAP_SETFCAP
+        32, // CAP_MAC_OVERRIDE
+        33, // CAP_MAC_ADMIN
+        34, // CAP_SYSLOG
+        35, // CAP_WAKE_ALARM
+        36, // CAP_BLOCK_SUSPEND
+        37, // CAP_AUDIT_READ
+        38, // CAP_PERFMON
+        39, // CAP_BPF
+        40, // CAP_CHECKPOINT_RESTORE
+    ];
+
+    unsafe extern "C" {
         fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) -> c_int;
     }
 
     /// Apply process hardening: re-assert no-new-privileges and drop all
     /// capabilities from the bounding set.
-    /// Returns Err if a mandatory hardening step fails.
+    /// Returns Err if a mandatory hardening step fails. All failures are
+    /// fatal — there are no silent catch blocks.
     pub fn apply_hardening() -> Result<(), String> {
-        use std::os::raw::c_int;
-
         // 1. Re-assert no_new_privileges (defense in depth; already set by
         //    the Node launcher via setpriv --nnp).
         // PR_GET_NO_NEW_PRIVS returns 1 if NNP is set, 0 if not, -1 on error.
         let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
         if nnp < 0 {
-            return Err(format!("prctl(PR_GET_NO_NEW_PRIVS) failed: {}", nnp));
+            return Err(format!("prctl(PR_GET_NO_NEW_PRIVS) failed with code {}", nnp));
         }
         if nnp == 0 {
             let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if r < 0 {
-                return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed: {}", r));
+                return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed with code {}", r));
             }
         }
 
         // 2. Drop all capabilities from the bounding set.
-        // PR_CAPBSET_READ(cap_idx) returns 1 if capability cap_idx is in the
-        // bounding set, 0 if not, -1 on error. PR_CAPBSET_DROP(cap_idx)
-        // removes capability cap_idx from the bounding set.
-        // Capabilities 0..=1023 cover all defined Linux capabilities.
-        let mut dropped_any = false;
-        for cap_idx in 0..1024u32 {
-            let present = unsafe { prctl(PR_CAPBSET_READ, cap_idx as c_ulong, 0, 0, 0) };
+        // Iterate over all defined Linux capabilities and drop each one
+        // from the bounding set using PR_CAPBSET_DROP. Any failure to drop
+        // a capability is fatal — the bridge must not run with retained
+        // capabilities.
+        for &cap in ALL_CAPABILITIES.iter() {
+            let present = unsafe { prctl(PR_CAPBSET_READ, cap, 0, 0, 0) };
             if present < 0 {
-                return Err(format!("prctl(PR_CAPBSET_READ, {}) failed: {}", cap_idx, present));
+                return Err(format!("prctl(PR_CAPBSET_READ, cap {}) failed with code {}", cap, present));
             }
             if present == 1 {
-                let r = unsafe { prctl(PR_CAPBSET_DROP, cap_idx as c_ulong, 0, 0, 0) };
+                let r = unsafe { prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) };
                 if r < 0 {
-                    return Err(format!(
-                        "prctl(PR_CAPBSET_DROP, {}) failed: {}",
-                        cap_idx, r
-                    ));
+                    return Err(format!("prctl(PR_CAPBSET_DROP, cap {}) failed with code {}", cap, r));
                 }
-                dropped_any = true;
             }
         }
-
-        // If no capabilities were present, the bounding set is already empty
-        // (hardening is a no-op but not a failure).
-        let _ = dropped_any;
 
         Ok(())
     }

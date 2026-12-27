@@ -121,7 +121,7 @@ function gate(binaryPath = bridgeBin): BrowserGateConfig {
   return {
     binaryPath,
     allowedHosts: ["93.184.216.34"],
-    isolation: { mode: "test-process-group" },
+    isolation: { mode: "test-process-group", useNamespaces: false },
   };
 }
 
@@ -161,7 +161,7 @@ describe("createBrowserFallback (REST/MCP openUrl contract)", () => {
       await fb({ url: `${A}/low`, staticOutputs: stubOutputs(), staticFinalUrl: `${A}/low` }),
     ).toBeNull();
     const noDest = createBrowserFallback({
-      browserGate: { binaryPath: bridgeBin, allowedHosts: [], isolation: { mode: "test-process-group" } },
+      browserGate: { binaryPath: bridgeBin, allowedHosts: [], isolation: { mode: "test-process-group", useNamespaces: false } },
     });
     expect(
       await noDest({ url: `${A}/low`, staticOutputs: stubOutputs(), staticFinalUrl: `${A}/low` }),
