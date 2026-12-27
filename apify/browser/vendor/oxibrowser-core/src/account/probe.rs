@@ -98,7 +98,22 @@ impl ValidationProbe {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = response.text().await.unwrap_or_default();
+        let body = match client
+            .read_body_limited(response, client.max_response_body_bytes())
+            .await
+        {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                return ProbeOutcome {
+                    verdict: ProbeVerdict::Unreachable {
+                        reason: e.to_string(),
+                    },
+                    http_status: Some(status),
+                    marker_found: None,
+                    login_form_present: None,
+                };
+            }
+        };
 
         // A bot-management challenge is not evidence of a dead session.
         if let Some(challenge) = challenge::detect(status, &headers, &body) {
