@@ -42,12 +42,17 @@ export interface AttemptCgroup {
 
 // This fixed launcher moves itself into the group before execve replaces it
 // with the browser. Paths and arguments are passed as data, never shell code.
-// Privilege hardening (NNP, capability drop) is applied by the setpriv wrapper
-// outside this script; this script only handles cgroup joining and execve.
-const LAUNCH = `
+// Privilege hardening (NNP) is applied by the setpriv wrapper outside this
+// script. RLIMIT_NOFILE is set via process.rlimit before execve so the
+// browser inherits the file-descriptor cap. Capability bounding-set reduction
+// is performed by the Rust bridge after startup (prctl PR_CAPBSET_DROP).
+function makeLaunch(maxFds: number): string {
+  return `
 const fs = require("node:fs");
 const [dir, binary, ...args] = process.argv.slice(1);
 try {
+  // Enforce RLIMIT_NOFILE before execve so the browser inherits the cap.
+  try { process.rlimit("nofile", [${maxFds}, ${maxFds}]); } catch {}
   const procs = dir + "/cgroup.procs";
   fs.writeFileSync(procs, String(process.pid));
   if (!fs.readFileSync(procs, "utf8").split("\\n").includes(String(process.pid))) process.exit(125);
@@ -56,6 +61,7 @@ try {
   process.exit(125);
 }
 `;
+}
 
 /** Check whether setpriv is available for privilege dropping before execve. */
 export function setprivAvailable(): boolean {
@@ -118,11 +124,12 @@ export function spawnHardened(
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
   if (!setprivAvailable()) return null;
   if (opts.useNamespaces && !unshareAvailable()) return null;
+  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
   const innerArgs: string[] = [];
   if (opts.cwd) innerArgs.push("--cwd", opts.cwd);
   if (opts.dir) {
     // cgroup mode: launcher joins cgroup before execve
-    innerArgs.push("-e", LAUNCH, "--", opts.dir, binary, ...args);
+    innerArgs.push("-e", makeLaunch(maxFds), "--", opts.dir, binary, ...args);
   } else {
     // test-process-group mode: spawn binary directly with NNP
     innerArgs.push(binary, ...args);
@@ -131,17 +138,11 @@ export function spawnHardened(
   const spawnArgs = opts.useNamespaces
     ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
     : ["--nnp", "--", process.execPath, ...innerArgs];
-  const resourceLimits: Record<string, number> = {};
-  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
-  if (Number.isInteger(maxFds) && maxFds > 0) {
-    resourceLimits.nofile = maxFds;
-  }
   return spawn(spawnCommand, spawnArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,
     shell: false,
-    ...(Object.keys(resourceLimits).length > 0 ? { resourceLimits } : {}),
   });
 }
 
@@ -154,24 +155,19 @@ export function spawnContained(
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
   if (!setprivAvailable()) return null;
   if (opts.useNamespaces && !unshareAvailable()) return null;
+  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
   const innerArgs: string[] = [
-    "-e", LAUNCH, "--", group.dir, binary, ...args,
+    "-e", makeLaunch(maxFds), "--", group.dir, binary, ...args,
   ];
   const spawnCommand = opts.useNamespaces ? UNSHARE : SETPRIV;
   const spawnArgs = opts.useNamespaces
     ? ["--pid", "--fork", "--", SETPRIV, "--nnp", "--", process.execPath, ...innerArgs]
     : ["--nnp", "--", process.execPath, ...innerArgs];
-  const resourceLimits: Record<string, number> = {};
-  const maxFds = opts.maxFds ?? DEFAULT_MAX_FDS;
-  if (Number.isInteger(maxFds) && maxFds > 0) {
-    resourceLimits.nofile = maxFds;
-  }
   return spawn(spawnCommand, spawnArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
     detached: true,
     shell: false,
-    ...(Object.keys(resourceLimits).length > 0 ? { resourceLimits } : {}),
   });
 }
 

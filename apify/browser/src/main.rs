@@ -1559,8 +1559,11 @@ mod containment {
     /// capabilities from the bounding set.
     /// Returns Err if a mandatory hardening step fails.
     pub fn apply_hardening() -> Result<(), String> {
+        use std::os::raw::c_int;
+
         // 1. Re-assert no_new_privileges (defense in depth; already set by
         //    the Node launcher via setpriv --nnp).
+        // PR_GET_NO_NEW_PRIVS returns 1 if NNP is set, 0 if not, -1 on error.
         let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
         if nnp < 0 {
             return Err(format!("prctl(PR_GET_NO_NEW_PRIVS) failed: {}", nnp));
@@ -1573,22 +1576,31 @@ mod containment {
         }
 
         // 2. Drop all capabilities from the bounding set.
-        // Read current bounding set (capability bit mask), then drop each
-        // set bit. Capabilities 0..=1023 cover all defined Linux capabilities.
-        let cap = unsafe { prctl(PR_CAPBSET_READ, 0, 0, 0, 0) };
-        if cap < 0 {
-            return Err(format!("prctl(PR_CAPBSET_READ) failed: {}", cap));
-        }
+        // PR_CAPBSET_READ(cap_idx) returns 1 if capability cap_idx is in the
+        // bounding set, 0 if not, -1 on error. PR_CAPBSET_DROP(cap_idx)
+        // removes capability cap_idx from the bounding set.
+        // Capabilities 0..=1023 cover all defined Linux capabilities.
+        let mut dropped_any = false;
         for cap_idx in 0..1024u32 {
-            if cap & (1 << cap_idx) != 0 {
+            let present = unsafe { prctl(PR_CAPBSET_READ, cap_idx as c_ulong, 0, 0, 0) };
+            if present < 0 {
+                return Err(format!("prctl(PR_CAPBSET_READ, {}) failed: {}", cap_idx, present));
+            }
+            if present == 1 {
                 let r = unsafe { prctl(PR_CAPBSET_DROP, cap_idx as c_ulong, 0, 0, 0) };
                 if r < 0 {
-                    // Non-fatal: some capabilities may be locked or undroppable
-                    // in constrained environments. Continue dropping the rest.
-                    continue;
+                    return Err(format!(
+                        "prctl(PR_CAPBSET_DROP, {}) failed: {}",
+                        cap_idx, r
+                    ));
                 }
+                dropped_any = true;
             }
         }
+
+        // If no capabilities were present, the bounding set is already empty
+        // (hardening is a no-op but not a failure).
+        let _ = dropped_any;
 
         Ok(())
     }
@@ -1599,7 +1611,7 @@ mod containment {
     pub fn apply_hardening() -> Result<(), String> {
         Ok(()) // Non-Linux: no-op
     }
-};
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
