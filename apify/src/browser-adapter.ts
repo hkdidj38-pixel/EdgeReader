@@ -116,7 +116,7 @@ function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | nul
   if (!Number.isInteger(maxPids) || maxPids < 1 || maxPids > 4096) return null;
   const maxFds = Number(env.EDGEREADER_BROWSER_MAX_FDS ?? DEFAULT_MAX_FDS);
   if (!Number.isInteger(maxFds) || maxFds < 1 || maxFds > 65536) return null;
-  const useNamespaces = env.EDGEREADER_BROWSER_USE_NAMESPACES !== "0";
+  const useNamespaces = env.EDGEREADER_BROWSER_USE_NAMESPACES === "1";
   return {
     mode: "cgroup",
     root: env.EDGEREADER_CGROUP_ROOT ?? DEFAULT_CGROUP_ROOT,
