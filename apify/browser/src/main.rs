@@ -2064,7 +2064,7 @@ mod tests {
                     break;
                 };
                 let hits = hits_clone.clone();
-                let _ = tokio::spawn(async move {
+                std::mem::drop(tokio::spawn(async move {
                     hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf).await;
@@ -2073,7 +2073,7 @@ mod tests {
                             b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                         )
                         .await;
-                });
+                }));
             }
         });
         (port, hits, task)
