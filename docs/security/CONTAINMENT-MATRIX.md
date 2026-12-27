@@ -10,7 +10,7 @@
 | # | Control | Classification | Enforced By | Verified Locally | Notes |
 |---|---------|---------------|-------------|-----------------|-------|
 | 1 | Seccomp syscall filtering | **NOT IMPLEMENTED** | — | No | Deferred to CI (Rust toolchain required). Node launcher enforces NNP via setpriv --nnp. Tracked as CI-only requirement. |
-| 2 | Linux capability bounding-set drop | IMPLEMENTED | Rust bridge (`prctl PR_CAPBSET_DROP`) at `main()` entry | No | CI-only; CAP_SETPCAP required. Mandatory failure = bridge exits (fail closed). |
+| 2 | Linux capability bounding-set drop | IMPLEMENTED (launcher) / VERIFIED (bridge) | Node launcher (`setpriv --bounding-set none` when `EDGEREADER_BROWSER_ENFORCE_CAPS=1`) + Rust bridge (`prctl PR_CAPBSET_READ` verification) | Partially | Capability restrictions established at launcher boundary when env var set; bridge verifies CapBnd == 0. Locally unverifiable (no CAP_SETPCAP in sandbox). CI enforces via env var. |
 | 3 | no-new-privileges (NNP) | IMPLEMENTED | Node launcher (`setpriv --nnp`) + Rust bridge (`prctl PR_SET_NO_NEW_PRIVS`) | Yes | `setpriv --nnp` works in sandbox. Re-asserted by Rust bridge at startup. |
 | 4 | Process namespace isolation (CLONE_NEWPID) | IMPLEMENTED (opt-in) | Node launcher (`unshare --pid --fork`) | No | `unshare` binary exists but `unshare --pid` fails with EPERM in this sandbox. Opt-in via `EDGEREADER_BROWSER_USE_NAMESPACES=1`. Default: false. |
 | 5 | Network namespace isolation (CLONE_NEWNET) | **NOT IMPLEMENTED** | — | No | App-level proxy mediation (connection-time IP pinning) is the primary network control. Independent network namespace deferred to CI (requires CAP_NET_ADMIN + veth setup). |
@@ -25,7 +25,7 @@
 | 14 | Snapshot token replay prevention | IMPLEMENTED + TESTED | SQLite store + HMAC tokens | Yes | Verified by phase-b tests. |
 | 15 | POST forms disabled by default | IMPLEMENTED + TESTED | Capabilities route + authorization | Yes | Verified by phase-b tests. |
 
-## Test Results (Local, commit `11eb241`)
+## Test Results (Local, commit `e59ba17`)
 
 | Suite | Files | Passed | Failed | Skipped |
 |-------|-------|--------|--------|---------|
@@ -48,7 +48,8 @@
 | No `CAP_NET_ADMIN` | Cannot test iptables/nftables or network namespaces | OS-level egress tests are CI-only; app-level proxy mediation is primary control |
 | `unshare --pid` fails (EPERM) | Namespace isolation unavailable by default | Namespace isolation is opt-in (`EDGEREADER_BROWSER_USE_NAMESPACES=1`); default off. If opt-in and unshare fails, spawn returns null → ISOLATION_UNAVAILABLE (fail closed) |
 | cgroup v2 present but not writable | Cannot test cgroup PID/memory limits locally | cgroup tests skip or fail closed; CI validates with delegated cgroup |
-| `setpriv --bounding-set` fails | Cannot drop capabilities in sandbox | Capability drop implemented in Rust bridge via prctl; NNP via setpriv works locally |
+| `setpriv --bounding-set` fails (EPERM) | Cannot clear capability bounding set locally | Capability verification in Rust bridge via prctl PR_CAPBSET_READ; launcher applies `--bounding-set none` when `EDGEREADER_BROWSER_ENFORCE_CAPS=1` (CI). Locally, enforcement is off by default; bridge would fail if CapBnd non-empty. |
+| No `CAP_SETPCAP` in sandbox | Cannot modify capability bounding set | `EDGEREADER_BROWSER_ENFORCE_CAPS=1` required for CI enforcement; without it, only NNP + RLIMIT_NOFILE applied locally |
 
 ## CI Evidence Locations (GitHub Actions)
 

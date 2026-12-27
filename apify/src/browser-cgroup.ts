@@ -23,6 +23,19 @@ const SETPRIV = "/usr/bin/setpriv";
 const UNSHARE = "/usr/bin/unshare";
 const PRLIMIT = "/usr/bin/prlimit";
 
+/** When set to "1", the launcher clears the capability bounding set via
+ * `setpriv --bounding-set none` before execve. Requires CAP_SETPCAP.
+ * Defaults to off for local development; CI must set this to enforce
+ * capability restrictions at the launcher boundary. */
+const ENFORCE_CAPS_ENV = "EDGEREADER_BROWSER_ENFORCE_CAPS";
+
+/** True when capability bounding-set enforcement is required at the
+ * launcher boundary. When false (default), only NNP and RLIMIT_NOFILE are
+ * applied; the Rust bridge still verifies CapBnd == 0 at startup. */
+function enforceCaps(): boolean {
+  return process.env[ENFORCE_CAPS_ENV] === "1";
+}
+
 export interface CgroupIsolationConfig {
   root: string;
   maxMemoryBytes: number;
@@ -45,8 +58,9 @@ export interface AttemptCgroup {
 // with the browser. Paths and arguments are passed as data, never shell code.
 // Privilege hardening (NNP, RLIMIT_NOFILE) is applied by the prlimit + setpriv
 // wrapper chain outside this script; this script only handles cgroup joining
-// and execve. Capability bounding-set reduction is performed by the Rust
-// bridge after startup (prctl PR_CAPBSET_DROP).
+// and execve. Capability bounding-set reduction is performed at the launcher
+// boundary (setpriv --bounding-set none) when EDGEREADER_BROWSER_ENFORCE_CAPS=1;
+// the Rust bridge verifies the bounding set is empty at startup.
 function makeLaunch(): string {
   return `
 const fs = require("node:fs");
@@ -113,9 +127,11 @@ export function isCapBoundingSetEmpty(): boolean {
 /**
  * Spawn a process with no-new-privileges hardening: the prlimit + setpriv
  * wrapper chain applies RLIMIT_NOFILE and NNP before node runs the launcher
- * script. Capability bounding-set reduction is performed by the Rust bridge
- * after startup (prctl PR_CAPBSET_DROP). Returns null if setpriv or prlimit
- * is unavailable (fail closed).
+ * script. When EDGEREADER_BROWSER_ENFORCE_CAPS=1, also clears the capability
+ * bounding set via setpriv --bounding-set none. Capability bounding-set
+ * reduction is performed at the launcher boundary before execve; the Rust
+ * bridge verifies the bounding set is empty at startup. Returns null if
+ * setpriv or prlimit is unavailable (fail closed).
  */
 export function spawnHardened(
   binary: string,
@@ -137,29 +153,20 @@ export function spawnHardened(
     innerArgs.push(binary, ...args);
   }
   // Command chain: prlimit --nofile=<max>:<max> [unshare --pid --fork --]
-  //   setpriv --nnp -- node <launcher-or-binary>
+  //   setpriv [--bounding-set none] --nnp -- node <launcher-or-binary>
   // No "--" shell separator: spawn() executes directly, not through a shell.
+  // --bounding-set none clears all Linux capabilities from the bounding set
+  // before execve; requires CAP_SETPCAP and EDGEREADER_BROWSER_ENFORCE_CAPS=1.
+  // Fails closed if setpriv cannot clear the bounding set when enforcement is
+  // required.
+  const setprivArgs: string[] = [];
+  if (enforceCaps()) {
+    setprivArgs.push("--bounding-set", "none");
+  }
+  setprivArgs.push("--nnp", "--", process.execPath, ...innerArgs);
   const prlimitArgs = opts.useNamespaces
-    ? [
-        `--nofile=${maxFds}:${maxFds}`,
-        UNSHARE,
-        "--pid",
-        "--fork",
-        "--",
-        SETPRIV,
-        "--nnp",
-        "--",
-        process.execPath,
-        ...innerArgs,
-      ]
-    : [
-        `--nofile=${maxFds}:${maxFds}`,
-        SETPRIV,
-        "--nnp",
-        "--",
-        process.execPath,
-        ...innerArgs,
-      ];
+    ? [`--nofile=${maxFds}:${maxFds}`, UNSHARE, "--pid", "--fork", "--", SETPRIV, ...setprivArgs]
+    : [`--nofile=${maxFds}:${maxFds}`, SETPRIV, ...setprivArgs];
   return spawn(PRLIMIT, prlimitArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",
@@ -183,29 +190,20 @@ export function spawnContained(
     "-e", makeLaunch(), "--", group.dir, binary, ...args,
   ];
   // Command chain: prlimit --nofile=<max>:<max> [unshare --pid --fork --]
-  //   setpriv --nnp -- node <launcher-or-binary>
+  //   setpriv [--bounding-set none] --nnp -- node <launcher-or-binary>
   // No "--" shell separator: spawn() executes directly, not through a shell.
+  // --bounding-set none clears all Linux capabilities from the bounding set
+  // before execve; requires CAP_SETPCAP and EDGEREADER_BROWSER_ENFORCE_CAPS=1.
+  // Fails closed if setpriv cannot clear the bounding set when enforcement is
+  // required.
+  const setprivArgs: string[] = [];
+  if (enforceCaps()) {
+    setprivArgs.push("--bounding-set", "none");
+  }
+  setprivArgs.push("--nnp", "--", process.execPath, ...innerArgs);
   const prlimitArgs = opts.useNamespaces
-    ? [
-        `--nofile=${maxFds}:${maxFds}`,
-        UNSHARE,
-        "--pid",
-        "--fork",
-        "--",
-        SETPRIV,
-        "--nnp",
-        "--",
-        process.execPath,
-        ...innerArgs,
-      ]
-    : [
-        `--nofile=${maxFds}:${maxFds}`,
-        SETPRIV,
-        "--nnp",
-        "--",
-        process.execPath,
-        ...innerArgs,
-      ];
+    ? [`--nofile=${maxFds}:${maxFds}`, UNSHARE, "--pid", "--fork", "--", SETPRIV, ...setprivArgs]
+    : [`--nofile=${maxFds}:${maxFds}`, SETPRIV, ...setprivArgs];
   return spawn(PRLIMIT, prlimitArgs, {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
     stdio: "pipe",

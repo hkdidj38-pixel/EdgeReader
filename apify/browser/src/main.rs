@@ -1548,7 +1548,6 @@ mod containment {
     // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
     const PR_GET_NO_NEW_PRIVS: c_int = 39; // Linux 4.10+
-    const PR_CAPBSET_DROP: c_int = 24;
     const PR_CAPBSET_READ: c_int = 23;
 
     // --- Linux capability constants (uapi/linux/capability.h) ---
@@ -1601,40 +1600,56 @@ mod containment {
         fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) -> c_int;
     }
 
-    /// Apply process hardening: re-assert no-new-privileges and drop all
-    /// capabilities from the bounding set.
-    /// Returns Err if a mandatory hardening step fails. All failures are
-    /// fatal — there are no silent catch blocks.
+    /// Apply process hardening: re-assert no-new-privileges and verify that
+    /// no capabilities are retained in the bounding set.
+    /// Capability restrictions are established at the launcher boundary via
+    /// `setpriv --bounding-set none --nnp --` before execve. This bridge
+    /// process verifies the bounding set is empty; if any capability is
+    /// present, hardening fails and the bridge exits (fail closed).
+    /// All failures are fatal — there are no silent catch blocks.
     pub fn apply_hardening() -> Result<(), String> {
+        use std::os::raw::c_int;
+
         // 1. Re-assert no_new_privileges (defense in depth; already set by
         //    the Node launcher via setpriv --nnp).
         // PR_GET_NO_NEW_PRIVS returns 1 if NNP is set, 0 if not, -1 on error.
         let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
         if nnp < 0 {
-            return Err(format!("prctl(PR_GET_NO_NEW_PRIVS) failed with code {}", nnp));
+            return Err(format!(
+                "prctl(PR_GET_NO_NEW_PRIVS) failed with errno {}",
+                nnp.abs()
+            ));
         }
         if nnp == 0 {
             let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if r < 0 {
-                return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed with code {}", r));
+                return Err(format!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed with errno {}",
+                    r.abs()
+                ));
             }
         }
 
-        // 2. Drop all capabilities from the bounding set.
-        // Iterate over all defined Linux capabilities and drop each one
-        // from the bounding set using PR_CAPBSET_DROP. Any failure to drop
-        // a capability is fatal — the bridge must not run with retained
-        // capabilities.
+        // 2. Verify all capabilities are dropped from the bounding set.
+        // The launcher (setpriv --bounding-set none) is responsible for
+        // dropping capabilities before execve. This bridge process must not
+        // have any capabilities retained. If any capability is present,
+        // fail closed — the launcher did not establish the required
+        // capability restrictions.
         for &cap in ALL_CAPABILITIES.iter() {
             let present = unsafe { prctl(PR_CAPBSET_READ, cap, 0, 0, 0) };
             if present < 0 {
-                return Err(format!("prctl(PR_CAPBSET_READ, cap {}) failed with code {}", cap, present));
+                return Err(format!(
+                    "prctl(PR_CAPBSET_READ, cap {}) failed with errno {}",
+                    cap,
+                    present.abs()
+                ));
             }
             if present == 1 {
-                let r = unsafe { prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) };
-                if r < 0 {
-                    return Err(format!("prctl(PR_CAPBSET_DROP, cap {}) failed with code {}", cap, r));
-                }
+                return Err(format!(
+                    "capability {} retained in bounding set; bridge must not have capabilities",
+                    cap
+                ));
             }
         }
 
