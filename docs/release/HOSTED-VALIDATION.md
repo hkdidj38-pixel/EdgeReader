@@ -6,12 +6,19 @@ only with explicit owner authorization, in a private test workspace first.
 **STOP boundary:** everything below the authorization line requires a
 separate explicit owner go-ahead naming the exact operations in §C.3.
 
-Canonical candidate: merged PR #27 @ `819d121` on `main` — Node.js 24 +
+Candidate for this validation: `3b2989263ca800ecb44fe0555298631a7c6ae04d` (merge of PR #36) — Node.js 24 +
 Apify, single-instance local SQLite, static-only production execution.
 OxiBrowser remains isolated experimental research (production Actor
 rejects `hybrid`/browser modes; default image has no bridge binary).
 
-## Preconditions (local gates green at the merged head)
+## Candidate evidence
+
+[Verify](https://github.com/hkdidj38-pixel/EdgeReader/actions/runs/49198489241) and
+[CodeQL](https://github.com/hkdidj38-pixel/EdgeReader/actions/runs/49198489226)
+passed on this candidate. Record the resolved commit and private build ID before
+testing. If a different commit is selected, refresh the CI evidence first.
+
+## Historical evidence for PR #27
 
 - [x] All GitHub Actions pass at merged head (Verify push + pull_request,
       CodeQL, SonarCloud) — runs 49053998405 / 49053998413 / 49053996158.
@@ -94,7 +101,7 @@ units, pricing) and the installed SDK 4.0.0 type surface:
 
 | Item | Proposed value |
 |---|---|
-| Actor | Private (not Store-listed), owner account, from this repo at merge commit `819d121` (or prep-branch head) |
+| Actor | Private (not Store-listed), owner account, built from the exact candidate SHA above |
 | Image | Default last Dockerfile stage `runtime-static` (Node 24 Alpine, no browser binary/libs) |
 | Memory | 256 MiB (actor.json lock min=default=max; set same in Server settings) |
 | Tenancy | Single-tenant (own account runs; owner pays platform usage) |
@@ -120,6 +127,19 @@ Compute unit = 1 GB × 1 h; $0.20/CU on Free and Starter
   (no PPE configured); data transfer/storage within these volumes is
   negligible. Actuals must be read from Console billing after runs and
   reported separately from this estimate.
+
+### Initial hosted smoke test
+
+Before launching the private build, verify that the account can enforce a maximum
+of **$1 additional total usage**, including the build, batch, storage and standby
+idle time. If the cap cannot be verified, leave the run pending.
+
+Run one static batch against the permitted example page and check the Dataset
+row for the expected URL and nonempty Markdown. Using the same build in Standby,
+check authenticated REST capabilities, initialize MCP, list tools and call
+`edge_open` on the example page. Record the run IDs, HTTP and MCP outcomes,
+then stop Standby and record the actual usage. The wider checklist above covers
+release qualification beyond this smoke test.
 
 ### C.3 Exact operations requiring explicit owner authorization
 
