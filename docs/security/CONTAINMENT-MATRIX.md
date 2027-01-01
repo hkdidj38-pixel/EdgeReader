@@ -1,61 +1,64 @@
 # EdgeReader — Phase B Containment Matrix
 
-**Verified against commit:** `11eb241` (branch `security/phase-b-containment-kernel`)
-**Draft PR:** #60
-**Platform:** Linux x86_64, Node.js v24.24.0, cgroup v2 (memory+pids controllers)
-**Sandbox constraints:** No `sudo`, no `cargo`/`rustc`, no `docker`, no `CAP_NET_ADMIN`, `unshare --pid` fails with EPERM
+**Verified against commit:** `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c` (branch `security/phase-b-containment-kernel`) + targeted `ws@8.23.4` fix (PR #67)
+**Draft PR:** #60 (independent `ws` fix PR: #67)
+**Platform:** Linux x86_64, Node.js 24 (CI & container images; local devbox Node v22.23.5), Rust 1.96.0 (CI; local devbox 1.100.0), cgroup v2 (`memory` + `pids` controllers)
+**Sandbox constraints (no-privilege baseline):** Hosted Apify cgroup v2 delegation remains unverified; seccomp BPF, `CLONE_NEWNET`, and Landlock/chroot remain unimplemented.
 
 ## Control Classification Summary
 
 | # | Control | Classification | Enforced By | Verified Locally | Notes |
 |---|---------|---------------|-------------|-----------------|-------|
-| 1 | Seccomp syscall filtering | **NOT IMPLEMENTED** | — | No | Deferred to CI (Rust toolchain required). Node launcher enforces NNP via setpriv --nnp. Tracked as CI-only requirement. |
+| 1 | Seccomp syscall filtering | **NOT IMPLEMENTED** | — | No | Deferred (Rust BPF `sock_fprog` not yet built/verified). Node launcher enforces NNP via `setpriv --nnp`. |
 | 2 | Linux capability minimization | IMPLEMENTED (launcher) / VERIFIED (bridge) | Node launcher (`setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all` when `EDGEREADER_BROWSER_ENFORCE_CAPS=1` and caps non-zero) + Rust bridge (`/proc/self/status` hex checks for `CapInh`/`CapPrm`/`CapEff`/`CapAmb`/`CapBnd` + `prctl PR_CAPBSET_READ`) | Yes (under cap-dropped runner / `--cap-drop=ALL`) | Bridge fails closed if any of the five capability sets is non-zero. Unprivileged containers must be launched with `--cap-drop=ALL` or via a privileged launcher dropping capabilities before execve. |
-| 3 | no-new-privileges (NNP) | IMPLEMENTED | Node launcher (`setpriv --nnp`) + Rust bridge (`prctl PR_SET_NO_NEW_PRIVS`) | Yes | `setpriv --nnp` works in sandbox. Re-asserted by Rust bridge at startup. |
-| 4 | Process namespace isolation (CLONE_NEWPID) | IMPLEMENTED (opt-in) | Node launcher (`unshare --pid --fork`) | No | `unshare` binary exists but `unshare --pid` fails with EPERM in this sandbox. Opt-in via `EDGEREADER_BROWSER_USE_NAMESPACES=1`. Default: false. |
-| 5 | Network namespace isolation (CLONE_NEWNET) | **NOT IMPLEMENTED** | — | No | App-level proxy mediation (connection-time IP pinning) is the primary network control. Independent network namespace deferred to CI (requires CAP_NET_ADMIN + veth setup). |
-| 6 | Filesystem isolation (Landlock/chroot) | **NOT IMPLEMENTED** | — | No | No Landlock rules or chroot applied. Minimal environment (PATH only) prevents secret inheritance but does not restrict filesystem access. |
-| 7 | cgroup v2 `memory.max` | IMPLEMENTED | Node adapter (`browser-cgroup.ts`) | No | cgroup present but not delegatable without `sudo`. Fail closed: ISOLATION_UNAVAILABLE if delegation unavailable. |
-| 8 | cgroup v2 `pids.max` (PID limits) | IMPLEMENTED | Node adapter (`browser-cgroup.ts`) | No | cgroup present but not delegatable without `sudo`. |
-| 9 | `RLIMIT_NOFILE` (FD limits) | IMPLEMENTED | Node launcher (`prlimit --nofile=<max>:<max>` wrapper chain + `setpriv --nnp`) | Yes | Enforced via prlimit command before setpriv→node execve chain, inherited by browser process. |
-| 10 | Minimal environment (PATH only) | IMPLEMENTED | Node adapter spawn `env` | Yes | Verified by test: only PATH present, no secrets. |
-| 11 | Deterministic subprocess teardown | IMPLEMENTED + TESTED | Node adapter (`killGroup`, `confirmGroupGone`, `group.destroy`) | Yes | 100-attempt cycling, crash cleanup, FD leak tests pass. |
-| 12 | Concurrent session isolation | IMPLEMENTED | `MAX_CONCURRENT_BROWSER_ATTEMPTS = 1` | Yes | Enforced at adapter level. |
-| 13 | App-level network mediation (proxy) | IMPLEMENTED + TESTED | Rust bridge enforcing proxy | Yes | Allowlist, IP pinning, robots, budgets tested. DNS rebinding protection (PR #53). |
+| 3 | no-new-privileges (NNP) | IMPLEMENTED | Node launcher (`setpriv --nnp`) + Rust bridge (`prctl PR_SET_NO_NEW_PRIVS`) | Yes | Re-asserted by Rust bridge at startup; verified `NoNewPrivs: 1` on live Rust process. |
+| 4 | Process namespace isolation (CLONE_NEWPID) | IMPLEMENTED (opt-in) | Node launcher (`unshare --pid --fork`) | No | Non-busybox `unshare` installed in `runtime-hybrid`. Opt-in via `EDGEREADER_BROWSER_USE_NAMESPACES=1`. Default: `false`. |
+| 5 | Network namespace isolation (CLONE_NEWNET) | **NOT IMPLEMENTED** | — | No | App-level proxy mediation (connection-time IP pinning) is the primary network control. Independent network namespace not yet implemented. |
+| 6 | Filesystem isolation (Landlock/chroot) | **NOT IMPLEMENTED** | — | No | No Landlock rules or chroot applied. Minimal environment (`PATH` only) prevents secret inheritance but does not restrict filesystem access. |
+| 7 | cgroup v2 `memory.max` | IMPLEMENTED + TESTED | Node adapter (`browser-cgroup.ts`) | Yes (with delegated cgroup) | Verified `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, and OOM teardown in CI and locally. Fail closed: `ISOLATION_UNAVAILABLE` if unavailable. |
+| 8 | cgroup v2 `pids.max` (PID limits) | IMPLEMENTED + TESTED | Node adapter (`browser-cgroup.ts`) | Yes (with delegated cgroup) | Enabled alongside `memory` in `scripts/prepare-test-cgroup.sh`; verified in CI and locally. |
+| 9 | `RLIMIT_NOFILE` (FD limits) | IMPLEMENTED + TESTED | Node launcher (`prlimit --nofile=<max>:<max>`) | Yes | Verified `Max open files 256 256` on live Rust process and `192 192` in `browser-launch.test.ts`. |
+| 10 | Minimal environment (PATH only) | IMPLEMENTED + TESTED | Node adapter spawn `env` | Yes | Verified by test: only `PATH` present, no secrets. |
+| 11 | Deterministic subprocess teardown | IMPLEMENTED + TESTED | Node adapter (`finish()`, `killGroup`, `confirmGroupGone`, `group.destroy`) | Yes | Single cleanup path covers spawn failure/null, cancellation, timeout, crash, OOM, and normal exit. |
+| 12 | Concurrent session isolation | IMPLEMENTED + TESTED | `MAX_CONCURRENT_BROWSER_ATTEMPTS = 1` | Yes | Enforced at adapter level. |
+| 13 | App-level network mediation (proxy) | IMPLEMENTED + TESTED | Rust bridge enforcing proxy | Yes | Allowlist, IP pinning, robots snapshot, budgets, and WebSocket disable patch verified (26/26 in CI). |
 | 14 | Snapshot token replay prevention | IMPLEMENTED + TESTED | SQLite store + HMAC tokens | Yes | Verified by phase-b tests. |
-| 15 | POST forms disabled by default | IMPLEMENTED + TESTED | Capabilities route + authorization | Yes | Verified by phase-b tests. |
+| 15 | POST forms disabled by default | IMPLEMENTED + TESTED | Capabilities route + authorization | Yes | Verified by phase-b tests and container server check. |
 
-## Test Results (Local, commit `e59ba17`)
+## Test Results (Verified CI baseline on `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c`)
 
-| Suite | Files | Passed | Failed | Skipped |
-|-------|-------|--------|--------|---------|
-| Root tests (`npm test`) | 39 | 427 | 0 | 3 |
-| Security tests (`npm run test:security`) | 15 | 173 | 0 | 3 |
-| Apify tests (`npm --prefix apify test`) | 11 | 116 | 0 | 41 |
-| Apify cgroup suites | 2 | 0 | 2 | — |
+| Suite | Files / Scope | Passed | Failed | Skipped | Source |
+|-------|---------------|--------|--------|---------|--------|
+| Root tests (`npm test`) | 39 | 427 | 0 | 3 | Verify `#53134475781` / `#53134472799` |
+| Security tests (`npm run test:security`) | 15 | 173 | 0 | 3 | Verify `#53134475781` / `#53134472799` |
+| Rust bridge tests (`cargo test --release --locked`) | unit + integration | 29 | 0 | 0 | Verify `#53134475781` / `#53134472799` |
+| Apify tests (`npm --prefix apify test`) | 14 | 160 | 0 | 0 | Verify `#53134475781` / `#53134472799` |
+| Real-binary `browser-security.test.ts` | 7 suites | 26 | 0 | 0 | Verify `#53134475781` / `#53134472799` |
+| CodeQL Advanced | JS/TS | pass | 0 | 0 | PR #60 baseline |
 
-**Apify cgroup suite failures** are expected: `browser-cgroup.test.ts` and `hybrid-entry.test.ts` require `sudo` for cgroup delegation (`spawnSync sudo ENOENT`). They fail closed (throw, never skip silently) per the fail-closed policy.
+- **CI bridge binary SHA-256 (`415d299e5b6113ba385cdf2b8e6c1a70aa8d158c`):** `7de5255a15fcecaefc3aa46b5790e90a67219ecdc7e1e8edcb1f00ab15b980ba`
+- **Local GNU release bridge binary SHA-256:** `6fd33b97ff22ace557912cf8e631fda8642d1a2d26805e2d705c0ac7ebe3a1df`
+- **Local timing-sensitive tests note:** 3 budget tests in `browser-security.test.ts` timed out/raced only on the slower local devbox CPU (`budget-encoded` and `budget-decoded` fetch 10 × 900 KB sequentially against `HARD_MAX_AGGREGATE_BYTES = 8 MiB`, taking `12,791 ms` / `12,719 ms` on CI vs `>15,000 ms` locally; `budget-retry` hit the 128 cap cleanly in standalone `nofile-256` diagnostic and once exited early at 126 due to the 250 ms `quiet_since` settle loop in `apify/browser/src/main.rs`). No budgets or assertions were weakened.
 
-**3 skipped tests** in root/security suites are cgroup v2 tests that require `sudo` delegation — honestly skipped, never reported as pass.
+## Supply-Chain Remediation (`Security supply chain` run `53134475791`)
+
+- **Findings:** `CVE-2026-162250` (`GHSA-8862-65x6-997w`, HIGH) and `CVE-2026-162251` (`GHSA-25qv-j4h4-x525`, HIGH) in transitive `ws@8.23.2` (via `apify@4.0.0`, range `^8.23.1`) on both `static` and `hybrid` image scans.
+- **Root cause:** `origin/main` was also affected in both `apify/package-lock.json` and `docs/engineering/experiments/package-lock.json` (root `package-lock.json` has no `ws` dependency).
+- **Remediation:** Upgraded `ws` from `8.23.2` to `8.23.4` (no exceptions added; `security/vulnerability-exceptions.json` remains `[]`) via independent draft PR #67 (`security/bump-ws-8.23.4`) and reconciled into PR #60.
 
 ## Platform Limitations
 
 | Limitation | Impact | Mitigation |
 |------------|--------|------------|
-| No `sudo` in sandbox | Cannot delegate cgroup v2 subtree | cgroup tests fail closed (throw); CI runs with `sudo -n true` |
-| No `cargo`/`rustc` | Cannot build/test Rust bridge locally | Rust changes verified in CI actor lane (`cargo fmt --check`, `cargo clippy --locked --all-targets -D warnings`, `cargo build --release --locked`, `cargo test --release --locked`) |
-| No `docker` | Cannot build/test container images | Container tests run in CI actor-image lane |
-| No `CAP_NET_ADMIN` | Cannot test iptables/nftables or network namespaces | OS-level egress tests are CI-only; app-level proxy mediation is primary control |
-| `unshare --pid` fails (EPERM) | Namespace isolation unavailable by default | Namespace isolation is opt-in (`EDGEREADER_BROWSER_USE_NAMESPACES=1`); default off. If opt-in and unshare fails, spawn returns null → ISOLATION_UNAVAILABLE (fail closed) |
-| cgroup v2 present but not writable | Cannot test cgroup PID/memory limits locally | cgroup tests skip or fail closed; CI validates with delegated cgroup |
-| `setpriv --bounding-set=-all` fails (EPERM) | Cannot clear capability bounding set without `CAP_SETPCAP` | Bridge verifies all 5 capability sets (`CapInh`, `CapPrm`, `CapEff`, `CapAmb`, `CapBnd`) are `0x0000000000000000` and `NoNewPrivs == 1`; launcher passes `--bounding-set=-all --inh-caps=-all --ambient-caps=-all` when `EDGEREADER_BROWSER_ENFORCE_CAPS=1` and caps are non-zero (CI drops caps via `sudo setpriv` / Docker `--cap-drop=ALL`). |
-| No `CAP_SETPCAP` in sandbox | Cannot modify capability bounding set | `EDGEREADER_BROWSER_ENFORCE_CAPS=1` required for CI enforcement; without it, only NNP + RLIMIT_NOFILE applied locally |
+| Unprivileged host runner without `CAP_SETPCAP` | Cannot drop non-zero `CapBnd` inside unprivileged child | CI runs `actor` tests under `sudo setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --reuid/--regid/--init-groups --nnp`, and container bridge tests run with `--cap-drop=ALL --security-opt no-new-privileges`. |
+| `unshare --pid` requires privileges in restricted sandboxes | Namespace isolation unavailable by default | Namespace isolation is opt-in (`EDGEREADER_BROWSER_USE_NAMESPACES=1`); default off. If opt-in and unavailable, spawn returns `null` → `ISOLATION_UNAVAILABLE` (fail closed). |
+| Hosted Apify cgroup v2 delegation | Unverified in hosted production | Hybrid execution stays disabled in hosted production until owner-reviewed hosted evidence exists. |
 
 ## CI Evidence Locations (GitHub Actions)
 
 - **verify.yml `node` job**: lint, typecheck, root tests, security tests
-- **verify.yml `actor` job**: Rust bridge build (`cargo build --release --locked`), clippy (`-D warnings`), rustfmt, Rust tests, Apify tests with real bridge binary, cgroup containment, bridge binary SHA-256 digest
-- **verify.yml `actor-image` job**: Docker image builds (static + hybrid), container adversarial tests, non-root verification, fail-closed hybrid startup
+- **verify.yml `actor` job**: Rust bridge build (`cargo build --release --locked`), clippy (`-D warnings`), rustfmt, Rust tests, Apify tests with real bridge binary, cgroup containment (`memory` + `pids`), cap-dropped `setpriv`, bridge binary SHA-256 digest
+- **verify.yml `actor-image` job**: Docker image builds (static + hybrid), non-busybox launcher facility check, fail-closed without `--cap-drop=ALL`, `POLICY_DENIED` with `--cap-drop=ALL --security-opt no-new-privileges`, container adversarial tests, non-root verification, static-only verification
 - **security-supply-chain.yml**: dependency review (fail on high), Trivy image scans (static + hybrid), `cargo audit`, CycloneDX SBOMs
 
 ## Remaining Security Limitations

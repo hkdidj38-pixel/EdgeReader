@@ -55,3 +55,9 @@
 - [ ] Root tests: `npm test` (all pass)
 - [ ] Security tests: `npm run test:security` (all pass)
 - [ ] Open draft PRs for each workstream branch targeting main
+
+## Verification Evidence (PR #60)
+- **Verified Verify baseline (`415d299e5b6113ba385cdf2b8e6c1a70aa8d158c`):** runs `53134472799` (push) and `53134475781` (PR) — Rust `29/29`, Apify `160/160` (`0` skipped), real-browser security `26/26` (`0` skipped), root `427 passed / 3 skipped`, security `173 passed / 3 skipped`, static and hybrid container checks passing.
+- **Bridge binary SHA-256 (CI, `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c`):** `7de5255a15fcecaefc3aa46b5790e90a67219ecdc7e1e8edcb1f00ab15b980ba`.
+- **Supply-chain remediation:** `CVE-2026-162250` (`GHSA-8862-65x6-997w`) and `CVE-2026-162251` (`GHSA-25qv-j4h4-x525`) resolved by upgrading transitive `ws` (`apify@4.0.0`, range `^8.23.1`) from `8.23.2` to `8.23.4` in `apify/package-lock.json` and `docs/engineering/experiments/package-lock.json` (independent draft PR #67 reconciled into PR #60). Zero vulnerability exceptions added.
+- **Remaining unimplemented controls:** seccomp BPF filtering, `CLONE_NEWNET` network namespace isolation, Landlock/chroot filesystem isolation, and hosted Apify cgroup v2 delegation verification. Do not claim complete OS sandbox qualification.
