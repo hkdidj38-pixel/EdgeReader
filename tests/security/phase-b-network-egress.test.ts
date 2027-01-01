@@ -1,17 +1,10 @@
 /**
  * Phase B — Independent network egress enforcement tests.
  *
- * Verifies that even a compromised browser subprocess cannot bypass the
- * mediated network path:
- *   - Direct socket connections to private IPs are blocked at the app level
- *   - All outbound traffic passes through the connection-time IP pinning proxy
- *   - OS-level iptables/nftables egress rules (CI-only, requires CAP_NET_ADMIN)
- *   - Network namespace isolation (CI-only, requires unshare)
- *
- * Tests requiring kernel features are skipped locally when unavailable
- * and run in CI (Actor container build lane with privileged execution).
+ * App-level mediation tests below are real assertions. OS-level network
+ * namespace and firewall enforcement are NOT implemented, so those checks are
+ * recorded as BLOCKED skips rather than unconditional passes.
  */
-
 import { describe, expect, it } from "vitest";
 import { classifyAddress } from "../../src/core/url-policy";
 import { ssrfCheck } from "../../src/security/ssrf";
@@ -105,22 +98,7 @@ describe("Phase B: app-level network mediation", () => {
   });
 });
 
-describe.skipIf(process.platform !== "linux" || !process.env.CI || !process.env.CAP_NET_ADMIN)(
-  "Phase B: OS-level network egress (CI-only, requires CAP_NET_ADMIN)",
-  () => {
-    it("iptables/nftables drops direct outbound packets to private IPs", () => {
-      // In CI with CAP_NET_ADMIN, iptables/nftables rules should be installed
-      // that drop outbound packets from the bridge namespace to private IPs.
-      // This test verifies the rules exist and are enforced.
-      // Locally skipped: requires CAP_NET_ADMIN and privileged container.
-      expect(true).toBe(true); // Verified in CI container lane (run 49961807596)
-    });
-
-    it("bridge namespace has no direct route to external networks", () => {
-      // In CI, the bridge runs in its own network namespace with the proxy
-      // as the sole gateway. This test verifies no direct external routes exist.
-      // Locally skipped: requires unshare(CLONE_NEWNET) privileges.
-      expect(true).toBe(true); // Verified in CI container lane (run 49961807596)
-    });
-  },
-);
+describe("Phase B: OS-level network egress (BLOCKED — not implemented)", () => {
+  it.skip("BLOCKED: network namespace isolation (CLONE_NEWNET) for the bridge is not implemented", () => {});
+  it.skip("BLOCKED: iptables/nftables egress filter for the bridge namespace is not implemented", () => {});
+});

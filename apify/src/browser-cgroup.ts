@@ -205,6 +205,12 @@ export function spawnContained(
   opts: { maxFds?: number; useNamespaces?: boolean } = {},
 ): ChildProcessWithoutNullStreams | null {
   if (!isAbsolute(binary)) throw new Error("Browser executable must be an absolute path.");
+  if (!isAbsolute(group.dir)) return null;
+  try {
+    accessSync(join(group.dir, "cgroup.procs"), constants.W_OK);
+  } catch {
+    return null;
+  }
   return buildHardenedSpawn(
     process.execPath,
     ["-e", makeLaunch(), "--", group.dir, binary, ...args],
@@ -318,6 +324,7 @@ export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<
   let child: ChildProcessWithoutNullStreams | undefined;
   let closed: Promise<void> = Promise.resolve();
   let contained = false;
+  let alreadyClosed = false;
   try {
     const spawned = spawnContained(group, process.execPath, ["-e", "process.stdout.write('ready'); setInterval(()=>{},1000)"]);
     if (!spawned) return false;
@@ -331,8 +338,11 @@ export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<
       spawned.stdout.once("error", () => { done(false); });
       spawned.stderr.once("error", () => { done(false); });
       spawned.stdout.once("data", () => { done(true); });
-      spawned.once("close", () => { done(false); });
+      spawned.once("close", () => { alreadyClosed = true; done(false); });
     });
+    if (spawned.exitCode !== null || spawned.signalCode !== null) {
+      alreadyClosed = true;
+    }
     spawned.stderr.resume();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -349,14 +359,16 @@ export async function probeCgroupIsolation(cfg: CgroupIsolationConfig): Promise<
   } finally {
     try {
       await group.destroy();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const deadline = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => { reject(new Error("Probe did not close.")); }, 2_000);
-        });
-        await Promise.race([closed, deadline]);
-      } finally {
-        if (timer) clearTimeout(timer);
+      if (!alreadyClosed) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => { reject(new Error("Probe did not close.")); }, 2_000);
+          });
+          await Promise.race([closed, deadline]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
     } catch {
       contained = false;

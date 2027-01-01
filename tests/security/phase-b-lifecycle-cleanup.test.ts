@@ -4,13 +4,9 @@
  * Verifies deterministic browser subprocess lifecycle:
  * - Every attempt terminates cleanly with no orphan processes
  * - No file descriptor leakage across sequential attempts
- * - Zombie processes are reaped promptly
  * - Crash cleanup under hostile IPC still completes teardown
  * - Rapid cycling (100 sequential attempts) is stable
- *
- * Uses test-process-group isolation mode (no cgroup required).
  */
-
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,11 +40,7 @@ function processGroupGate(binaryPath: string): BrowserGateConfig {
 
 /** Count open file descriptors of the current process. */
 function fdCount(): number {
-  try {
-    return fs.readdirSync("/proc/self/fd").length;
-  } catch {
-    return -1;
-  }
+  return fs.readdirSync("/proc/self/fd").length;
 }
 
 describe("Phase B: deterministic shutdown", () => {
@@ -118,28 +110,24 @@ describe("Phase B: no file descriptor leakage", () => {
 
       const gate = processGroupGate(bin);
       const before = fdCount();
-      expect(before).toBeGreaterThanOrEqual(0);
+      expect(before).toBeGreaterThan(2);
 
       for (let i = 0; i < 20; i++) {
         const out = await attemptBrowserRender(`http://127.0.0.1/${i}`, gate, LIMITS);
         expect(out.ok).toBe(true);
       }
 
-      // Force garbage collection of closed handles
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await new Promise((resolve) => setTimeout(resolve, 100));
       const after = fdCount();
-      expect(after).toBeGreaterThanOrEqual(0);
-      // FD count should not grow unboundedly (allow small variance for
-      // internal Node.js bookkeeping, but not a leak per attempt)
-      expect(after - before).toBeLessThan(50);
+      expect(after - before).toBeLessThanOrEqual(2);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
 
 describe("Phase B: crash cleanup under hostile IPC", () => {
-  it("bridge crash still completes teardown and allows next attempt", async () => {
+  it("recovers after a crashed browser attempt", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "edgereader-phase-b-"));
     try {
       const bin = fakeBinary(
@@ -154,11 +142,9 @@ describe("Phase B: crash cleanup under hostile IPC", () => {
       );
 
       const gate = processGroupGate(bin);
-      // First attempt crashes
       const out1 = await attemptBrowserRender("http://127.0.0.1/x", gate, LIMITS);
       expect(out1.ok).toBe(false);
 
-      // Second attempt with a working binary should still succeed
       const bin2 = fakeBinary(
         tmpDir,
         "ok2.cjs",
@@ -177,7 +163,7 @@ describe("Phase B: crash cleanup under hostile IPC", () => {
     }
   });
 
-  it("hostile IPC (oversized payload) does not cause silent fail-open", async () => {
+  it("rejects a hostile oversized payload with RESOURCE_LIMIT_EXCEEDED", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "edgereader-phase-b-"));
     try {
       const bin = fakeBinary(
@@ -187,7 +173,6 @@ describe("Phase B: crash cleanup under hostile IPC", () => {
         let d = "";
         process.stdin.on("data", c => { d += c; });
         process.stdin.on("end", () => {
-          // Echo back a huge response
           const html = "<html>" + "A".repeat(10 * 1024 * 1024) + "</html>";
           console.log(JSON.stringify({ version: 1, status: "ok", finalUrl: "http://127.0.0.1/", html, elements: 0 }));
         });
@@ -196,13 +181,8 @@ describe("Phase B: crash cleanup under hostile IPC", () => {
 
       const gate = processGroupGate(bin);
       const out = await attemptBrowserRender("http://127.0.0.1/x", gate, LIMITS);
-      // Fail-closed: either the output is capped or the attempt fails
-      if (out.ok) {
-        const bytes = new TextEncoder().encode(out.html).byteLength;
-        expect(bytes).toBeLessThanOrEqual(LIMITS.maxSerializedBytes + 256 * 1024);
-      } else {
-        expect(["RESOURCE_LIMIT_EXCEEDED", "INTERNAL"]).toContain(out.code);
-      }
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.code).toBe("RESOURCE_LIMIT_EXCEEDED");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

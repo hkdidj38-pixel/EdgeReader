@@ -298,8 +298,22 @@ describe("attemptBrowserRender process lifecycle", () => {
     );
     expect(out.ok).toBe(false);
     if (!out.ok) expect(out.code).toBe("INTERNAL");
-    // The Node service survived: we are still executing this suite.
-    expect(true).toBe(true);
+    // The Node service survived and can still complete a normal attempt.
+    const okBin = fakeBinary(
+      "ok-after-instant-exit.cjs",
+      `
+      let d = "";
+      process.stdin.on("data", (c) => (d += c)).on("end", () => {
+        console.log(JSON.stringify({ version: 1, status: "ok", finalUrl: "http://127.0.0.1/", html: "<html>ok</html>", elements: 0 }));
+      });
+    `,
+    );
+    const after = await attemptBrowserRender(
+      "http://127.0.0.1/x",
+      { binaryPath: okBin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
+      LIMITS,
+    );
+    expect(after.ok).toBe(true);
   });
 });
 
