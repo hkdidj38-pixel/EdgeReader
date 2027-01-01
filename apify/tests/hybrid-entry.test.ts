@@ -104,7 +104,14 @@ describe.skipIf(!cgroup2Ready())("validateHybridConfig with prepared cgroup root
       EDGEREADER_CGROUP_ROOT: root,
       EDGEREADER_BROWSER_MEMORY_MAX_MIB: "128",
     });
-    expect(gate.isolation).toEqual({ mode: "cgroup", root, maxMemoryBytes: 128 * 1024 * 1024 });
+    expect(gate.isolation).toEqual({
+      mode: "cgroup",
+      root,
+      maxMemoryBytes: 128 * 1024 * 1024,
+      maxPids: 64,
+      maxFds: 256,
+      useNamespaces: false,
+    });
   });
 
 

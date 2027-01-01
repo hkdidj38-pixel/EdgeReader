@@ -23,15 +23,25 @@ import { afterAll, describe, expect, it } from "vitest";
 
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "edgereader-os-containment-"));
 
-const SETPRIV = "/usr/bin/setpriv";
+const SETPRIV_CANDIDATES = ["/usr/bin/setpriv", "/bin/setpriv"] as const;
+
+function findSetpriv(): string | null {
+  for (const candidate of SETPRIV_CANDIDATES) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.realpathSync(candidate) === "/bin/busybox") continue;
+      return candidate;
+    } catch {
+      // candidate unavailable or unreadable
+    }
+  }
+  return null;
+}
+
+const SETPRIV = findSetpriv();
 
 function seprivAvailable(): boolean {
-  try {
-    fs.accessSync(SETPRIV, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  return SETPRIV !== null;
 }
 
 /** Read a /proc/self/status field value. */
@@ -140,7 +150,7 @@ describe("Phase B: file descriptor limits", () => {
 describe("Phase B: no-new-privileges enforcement", () => {
   it.skipIf(!seprivAvailable())("child process with setpriv --nnp has NoNewPrivs=1", async () => {
     const child = spawn(
-      SETPRIV,
+      SETPRIV as string,
       [
         "--nnp",
         "--",
@@ -177,13 +187,12 @@ describe("Phase B: no-new-privileges enforcement", () => {
 
 describe("Phase B: capability bounding set", () => {
   it.skipIf(!seprivAvailable())(
-    "child process with setpriv --bounding-set drops capabilities",
+    "child process with setpriv --bounding-set=-all drops capabilities",
     async () => {
       const child = spawn(
-        SETPRIV,
+        SETPRIV as string,
         [
-          "--bounding-set",
-          "all-",
+          "--bounding-set=-all",
           "--",
           process.execPath,
           "-e",
@@ -206,13 +215,14 @@ describe("Phase B: capability bounding set", () => {
         child.on("error", () => resolve({ code: null, stdout }));
       });
 
-      // If setpriv could drop caps (privileged environment), CapBnd should be 0.
-      // In constrained sandboxes (no CAP_SETPCAP), setpriv fails and we skip.
+      // If setpriv could drop caps (privileged environment), CapBnd must parse as 0n.
+      // In constrained sandboxes (no CAP_SETPCAP), only EPERM is expected — never syntax errors.
       if (result.code === 0) {
-        expect(stdout.trim()).toBe("0");
+        const trimmed = stdout.trim();
+        expect(trimmed).toMatch(/^[0-9a-fA-F]+$/);
+        expect(BigInt(`0x${trimmed}`)).toBe(0n);
       } else {
-        // setpriv --bounding-set not available in this sandbox; skip honestly
-        expect(stderr.length).toBeGreaterThan(0);
+        expect(stderr).toMatch(/Operation not permitted/i);
       }
     },
   );

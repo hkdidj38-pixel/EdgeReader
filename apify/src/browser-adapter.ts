@@ -328,11 +328,12 @@ export async function attemptBrowserRender(
         });
       }
       if (!spawnResult) {
-        // setpriv unavailable: cannot safely apply NNP / capability drop. Fail closed.
-        containmentHealthy = false;
-        browserAttemptsInFlight--;
-        console.error(JSON.stringify({ event: "browser-teardown-failed", reason: "setpriv-unavailable" }));
-        return fail("ISOLATION_UNAVAILABLE");
+        // Required launcher facility unavailable: fail closed through the single
+        // cleanup path so any created cgroup is destroyed, the slot is released,
+        // and the promise always settles.
+        console.error(JSON.stringify({ event: "browser-isolation-unavailable", reason: "launcher-unavailable" }));
+        finish(fail("ISOLATION_UNAVAILABLE"));
+        return;
       }
       child = spawnResult;
     } catch {

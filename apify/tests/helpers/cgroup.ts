@@ -9,7 +9,7 @@
  *   test failure, not a silent downgrade.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,26 @@ const labels = new Map<string, string>();
 
 /** Filesystem root of the test subtree for `label`, preparing it if needed. */
 export function ensureTestCgroup(label: string): string {
+  const prePrepared = process.env.EDGEREADER_TEST_CGROUP_ROOT;
+  if (prePrepared) {
+    const resolvedRoot = resolve(prePrepared);
+    if (!/^\/sys\/fs\/cgroup\/edgereader-tests[a-zA-Z0-9_-]*\/[a-zA-Z0-9_-]+$/.test(resolvedRoot)) {
+      throw new Error(`Invalid EDGEREADER_TEST_CGROUP_ROOT: ${resolvedRoot}`);
+    }
+    const rel = resolvedRoot.slice(CGROUP_MOUNT.length);
+    const actual = currentCgroupPath();
+    if (actual !== `${rel}/service`) {
+      throw new Error(
+        `EDGEREADER_TEST_CGROUP_ROOT mismatch: expected current cgroup ${rel}/service, got ${actual ?? "unknown"}`,
+      );
+    }
+    const controllers = readFileSync(join(resolvedRoot, "cgroup.subtree_control"), "utf8").split(/\s+/);
+    if (!controllers.includes("memory") || !controllers.includes("pids")) {
+      throw new Error(`EDGEREADER_TEST_CGROUP_ROOT missing memory/pids subtree_control: ${resolvedRoot}`);
+    }
+    return resolvedRoot;
+  }
+
   const base = resolve(process.env.EDGEREADER_CGROUP_TEST_BASE ?? join(CGROUP_MOUNT, "edgereader-tests"));
   if (!base.startsWith(`${CGROUP_MOUNT}/`)) {
     throw new Error(`EDGEREADER_CGROUP_TEST_BASE must live under ${CGROUP_MOUNT}: ${base}`);
