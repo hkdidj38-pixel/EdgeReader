@@ -642,6 +642,11 @@ enum JsCommand {
         url: String,
         response_tx: Sender<JsResponse>,
     },
+    /// Drain due timers, pending fetch/XHR responses and microtasks, then
+    /// report how many asynchronous operations remain for the active context.
+    PumpPending {
+        response_tx: Sender<JsResponse>,
+    },
     /// Build a child frame's execution context: creates a new `Context` +
     /// `RenderDocument`, runs the frame's `<script>` tags, and registers it
     /// under `context_id` (Phase 8). The main frame (context_id=1) is built
@@ -700,6 +705,8 @@ enum JsResponse {
     QueryResult {
         nodes: Vec<NodeInfo>,
     },
+    /// Count of pending asynchronous operations after a pump.
+    PendingCount(usize),
     /// Error from a `SetDocument` / `Capture` / `Query` command.
     Error {
         message: String,
@@ -2035,6 +2042,25 @@ impl JsRuntime {
         }
     }
 
+    /// Drain the JS event loop once and return the count of pending network
+    /// operations/microtasks for the main frame. Used by the bridge to wait for
+    /// promise chains and scheduled timers deterministically before snapshot.
+    pub async fn pump_pending(&mut self) -> Result<usize> {
+        let (response_tx, response_rx) = mpsc::channel::<JsResponse>();
+        self.cmd_tx
+            .send(JsCommand::PumpPending { response_tx })
+            .map_err(|_| CoreError::JsError("JS thread has died".into()))?;
+        let resp = tokio::task::spawn_blocking(move || response_rx.recv())
+            .await
+            .map_err(|_| CoreError::JsError("JS pump recv task panicked".into()))?
+            .map_err(|_| CoreError::JsError("JS thread has died".into()))?;
+        match resp {
+            JsResponse::PendingCount(count) => Ok(count),
+            JsResponse::Error { message } => Err(CoreError::ScreenshotError(message)),
+            _ => Err(CoreError::JsError("unexpected response".into())),
+        }
+    }
+
     /// Native main-document observation. Waiting is off the async runtime thread.
     pub async fn native_observe(&mut self, url: &str) -> Result<NativeObservation> {
         let (response_tx, response_rx) = mpsc::channel();
@@ -2912,6 +2938,14 @@ fn js_thread_loop(
                     scale: 1.0,
                 };
                 match RenderDocument::from_html_with_fonts_and_budget(&html, base_url.as_deref(), vp, &fonts, dom_budget) {
+                    Ok(doc) if doc.budget_exceeded() => {
+                        dom_budget_exceeded.store(true, Ordering::Relaxed);
+                        *render_doc_cell.borrow_mut() = None;
+                        *dom_snapshot.write() = None;
+                        let _ = response_tx.send(JsResponse::Error {
+                            message: "DOM construction budget exceeded".into(),
+                        });
+                    }
                     Ok(doc) => {
                         native_document_id = NEXT_NATIVE_DOCUMENT.fetch_add(1, Ordering::Relaxed);
                         LISTENER_REGISTRY
@@ -3031,10 +3065,39 @@ fn js_thread_loop(
                 };
                 let _ = response_tx.send(JsResponse::QueryResult { nodes });
             }
+            JsCommand::PumpPending { response_tx } => {
+                ACTIVE_CONTEXT_ID.with(|id| id.set(1));
+                drain_timers(&job_queue, &mut ctx);
+                let _ = ctx.run_jobs();
+                let active = active_context_id();
+                let pending_fetch = PENDING_FETCH.with(|m| {
+                    m.borrow()
+                        .values()
+                        .filter(|p| p.context_id() == active)
+                        .count()
+                });
+                let pending_ws = PENDING_WS.with(|m| {
+                    m.borrow()
+                        .values()
+                        .filter(|s| s.context_id() == Some(active))
+                        .count()
+                });
+                let pending = pending_fetch
+                    .saturating_add(pending_ws)
+                    .saturating_add(job_queue.microtask_count());
+                let _ = response_tx.send(JsResponse::PendingCount(pending));
+            }
             JsCommand::GetDocumentSnapshot { url, response_tx } => {
-                let snap = {
-                    let guard = render_doc_cell.borrow();
-                    guard.as_ref().map(|doc| {
+                ACTIVE_CONTEXT_ID.with(|id| id.set(1));
+                drain_timers(&job_queue, &mut ctx);
+                let guard = render_doc_cell.borrow();
+                if guard.as_ref().is_some_and(|doc| doc.budget_exceeded()) {
+                    dom_budget_exceeded.store(true, Ordering::Relaxed);
+                    let _ = response_tx.send(JsResponse::Error {
+                        message: "DOM construction budget exceeded".into(),
+                    });
+                } else {
+                    let snap = guard.as_ref().map(|doc| {
                         let title = doc
                             .query_selector("title")
                             .map(|id| doc.node_text(id))
@@ -3042,16 +3105,16 @@ fn js_thread_loop(
                         crate::js::dom_snapshot::DomSnapshot::from_render_document(
                             doc, &url, &title,
                         )
-                    })
-                };
-                match snap {
-                    Some(s) => {
-                        let _ = response_tx.send(JsResponse::Snapshot(Box::new(s)));
-                    }
-                    None => {
-                        let _ = response_tx.send(JsResponse::Error {
-                            message: "no render document set".into(),
-                        });
+                    });
+                    match snap {
+                        Some(s) => {
+                            let _ = response_tx.send(JsResponse::Snapshot(Box::new(s)));
+                        }
+                        None => {
+                            let _ = response_tx.send(JsResponse::Error {
+                                message: "no render document set".into(),
+                            });
+                        }
                     }
                 }
             }
@@ -3505,7 +3568,12 @@ fn settle_to_idle(
     start: Instant,
     budget: Duration,
 ) {
-    for _pass in 0..200u32 {
+    // Bounded by the attempt time budget, never by a fixed pass count: a page
+    // that mixes fetch chains with response processing legitimately needs an
+    // unbounded number of small drain passes while time remains. A fixed pass
+    // cap caused nondeterministic early completion (measured: a retry chain
+    // stopped at 126 of 128 requests on slower machines).
+    loop {
         let _ = ctx.run_jobs();
         drain_timers(job_queue, ctx);
 
@@ -3519,11 +3587,6 @@ fn settle_to_idle(
         if pending_timers == 0 && pending_microtasks == 0 && !pending_fetch && !pending_ws {
             return;
         }
-        // Only microtasks pending — run_jobs on the next pass drains them.
-        if pending_timers == 0 && pending_microtasks > 0 {
-            continue;
-        }
-        let now = Instant::now();
         let remaining = budget.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             tracing::warn!(
@@ -3533,6 +3596,12 @@ fn settle_to_idle(
             );
             return;
         }
+        // Only microtasks pending — run_jobs on the next pass drains them.
+        if pending_timers == 0 && pending_microtasks > 0 && !pending_fetch && !pending_ws {
+            std::thread::yield_now();
+            continue;
+        }
+        let now = Instant::now();
         // Wait until the next timer deadline, or — with no timers but pending
         // background fetches — poll briefly for their responses.
         let wait = if pending_timers > 0 {
@@ -3543,7 +3612,9 @@ fn settle_to_idle(
         } else {
             Duration::from_millis(2)
         };
-        if !wait.is_zero() {
+        if wait.is_zero() {
+            std::thread::yield_now();
+        } else {
             std::thread::sleep(wait.min(remaining));
         }
     }

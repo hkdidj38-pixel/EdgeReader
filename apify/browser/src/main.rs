@@ -499,13 +499,15 @@ impl AttemptNetworkBudget {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// Reserve `amount` from `counter` without ever wrapping. The check uses
+    /// subtraction, so `current + amount` cannot overflow.
     fn reserve(counter: &AtomicUsize, max: usize, amount: usize) -> bool {
         let mut current = counter.load(Ordering::SeqCst);
         loop {
-            let next = current.saturating_add(amount);
-            if next > max {
+            if amount > max.saturating_sub(current) {
                 return false;
             }
+            let next = current + amount;
             match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
@@ -517,17 +519,11 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
-        let request = self
-            .requests
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        if request > self.max_requests {
+        if !Self::reserve(&self.requests, self.max_requests, 1) {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
-        let active = self.concurrent.fetch_add(1, Ordering::SeqCst);
-        if active >= self.max_concurrent {
-            self.concurrent.fetch_sub(1, Ordering::SeqCst);
+        if !Self::reserve(&self.concurrent, self.max_concurrent, 1) {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
@@ -538,15 +534,9 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
-        let request = self
-            .requests
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        let redirect = self
-            .redirects
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        if request > self.max_requests || redirect > self.max_redirects {
+        if !Self::reserve(&self.requests, self.max_requests, 1)
+            || !Self::reserve(&self.redirects, self.max_redirects, 1)
+        {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
@@ -801,10 +791,12 @@ fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> 
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
-        let port = rest[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(default_port);
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse().ok()?
+        };
         return Some((host.to_string(), port));
     }
     match authority.rsplit_once(':') {
@@ -1183,28 +1175,28 @@ const VOID_ELEMENTS: &[&str] = &[
 ];
 
 fn escaped_text_len(s: &str) -> usize {
-    let mut extra = 0;
+    let mut extra = 0usize;
     for c in s.chars() {
         match c {
-            '&' => extra += 4,
-            '<' | '>' => extra += 3,
+            '&' => extra = extra.saturating_add(4),
+            '<' | '>' => extra = extra.saturating_add(3),
             _ => {}
         }
     }
-    s.len() + extra
+    s.len().saturating_add(extra)
 }
 
 fn escaped_attr_len(s: &str) -> usize {
-    let mut extra = 0;
+    let mut extra = 0usize;
     for c in s.chars() {
         match c {
-            '&' => extra += 4,
-            '"' => extra += 5,
-            '<' | '>' => extra += 3,
+            '&' => extra = extra.saturating_add(4),
+            '"' => extra = extra.saturating_add(5),
+            '<' | '>' => extra = extra.saturating_add(3),
             _ => {}
         }
     }
-    s.len() + extra
+    s.len().saturating_add(extra)
 }
 
 fn escape_into(s: &str, out: &mut String, attr: bool) {
@@ -1229,6 +1221,10 @@ enum Action {
 /// but checking byte/node/depth budgets *before* appending each segment, so
 /// output construction is stopped at the ceiling instead of truncated after
 /// an unbounded serialization.
+fn fits_in_budget(current: usize, need: usize, max: usize) -> bool {
+    current.checked_add(need).is_some_and(|total| total <= max)
+}
+
 fn serialize_bounded(
     snapshot: &DomSnapshot,
     max_bytes: usize,
@@ -1242,7 +1238,7 @@ fn serialize_bounded(
         match action {
             Action::Close(tag) => {
                 let seg = format!("</{}>", tag);
-                if buf.len() + seg.len() > max_bytes {
+                if !fits_in_budget(buf.len(), seg.len(), max_bytes) {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
                 buf.push_str(&seg);
@@ -1251,26 +1247,37 @@ fn serialize_bounded(
                 if depth > max_depth {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
-                elements += 1;
+                elements = elements.checked_add(1).ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                 if elements > max_nodes {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
+                // A dangling node reference means the snapshot is incomplete.
+                // Never serve a partially serialized DOM as success.
                 let Some(node) = snapshot.nodes.get(&id) else {
-                    continue;
+                    return Err("SERIALIZE_FAILED");
                 };
+                let child_depth = depth.checked_add(1).ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                 match node.node_type {
                     1 => {
                         // Compute the open-tag length before allocating it.
                         let mut attrs: Vec<(&String, &String)> = node.attributes.iter().collect();
                         attrs.sort_by(|a, b| a.0.cmp(b.0));
-                        let mut open_len = 1 + node.tag.len() + 1;
+                        let mut open_len = 1usize
+                            .checked_add(node.tag.len())
+                            .and_then(|n| n.checked_add(1))
+                            .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                         for (name, value) in &attrs {
-                            open_len += 1 + name.len();
+                            open_len = open_len
+                                .checked_add(1 + name.len())
+                                .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                             if !value.is_empty() {
-                                open_len += 3 + escaped_attr_len(value);
+                                open_len = open_len
+                                    .checked_add(3)
+                                    .and_then(|n| n.checked_add(escaped_attr_len(value)))
+                                    .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                             }
                         }
-                        if buf.len() + open_len > max_bytes {
+                        if !fits_in_budget(buf.len(), open_len, max_bytes) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         buf.push('<');
@@ -1290,19 +1297,25 @@ fn serialize_bounded(
                         } else {
                             stack.push(Action::Close(node.tag.clone()));
                             for &child in node.children.iter().rev() {
-                                stack.push(Action::Enter(child, depth + 1));
+                                stack.push(Action::Enter(child, child_depth));
                             }
                         }
                     }
                     3 => {
-                        if buf.len() + escaped_text_len(&node.text_content) > max_bytes {
+                        if !fits_in_budget(
+                            buf.len(),
+                            escaped_text_len(&node.text_content),
+                            max_bytes,
+                        ) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         escape_into(&node.text_content, &mut buf, false);
                     }
                     8 => {
-                        let need = 7 + node.text_content.len();
-                        if buf.len() + need > max_bytes {
+                        let need = 7usize
+                            .checked_add(node.text_content.len())
+                            .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
+                        if !fits_in_budget(buf.len(), need, max_bytes) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         buf.push_str("<!--");
@@ -1311,7 +1324,7 @@ fn serialize_bounded(
                     }
                     _ => {
                         for &child in node.children.iter().rev() {
-                            stack.push(Action::Enter(child, depth + 1));
+                            stack.push(Action::Enter(child, child_depth));
                         }
                     }
                 }
@@ -1424,12 +1437,21 @@ async fn run(req: Request) -> String {
                 .navigate(parsed.as_str())
                 .await
                 .map_err(|e| budget.code().unwrap_or_else(|| map_core_error(&e)))?;
-            // Observe asynchronous fetch/XHR tasks started by page scripts before
-            // deciding success. A quiet window prevents pending resource-budget
-            // failures from racing the DOM snapshot/serialization response.
+            // Observe asynchronous JS work before deciding success. Pump the JS
+            // event loop so promise continuations and fetch/XHR responses run;
+            // otherwise a chained fetch stops silently when in-flight reaches 0
+            // (nondeterministic 126-vs-128 completion). Only call it quiet when
+            // the JS queue and the network ledger are both idle.
             let mut quiet_since = None;
             loop {
-                if guard.in_flight_requests() == 0 {
+                let pending = guard
+                    .pump_pending()
+                    .await
+                    .map_err(|e| budget.code().unwrap_or_else(|| map_core_error(&e)))?;
+                if let Some(code) = budget.code() {
+                    return Err(code);
+                }
+                if pending == 0 && guard.in_flight_requests() == 0 {
                     let since = quiet_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= Duration::from_millis(250) {
                         break;
@@ -1549,8 +1571,6 @@ mod containment {
 
     // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
-    const PR_GET_NO_NEW_PRIVS: c_int = 39; // Linux 4.10+
-    const PR_CAPBSET_READ: c_int = 23;
 
     const REQUIRED_ZERO_CAP_FIELDS: &[&str] = &["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"];
 
@@ -1601,18 +1621,6 @@ mod containment {
         Ok(())
     }
 
-    fn read_cap_last_cap() -> Result<c_ulong, String> {
-        let raw = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
-            .map_err(|e| format!("failed to read /proc/sys/kernel/cap_last_cap: {e}"))?;
-        let last = raw.trim().parse::<c_ulong>().map_err(|e| {
-            format!(
-                "invalid /proc/sys/kernel/cap_last_cap '{}': {e}",
-                raw.trim()
-            )
-        })?;
-        Ok(last)
-    }
-
     /// Apply process hardening: re-assert no-new-privileges and verify that
     /// all Linux capability sets (inheritable, permitted, effective, ambient,
     /// and bounding) are empty.
@@ -1623,17 +1631,16 @@ mod containment {
     /// and the bridge exits (fail closed).
     pub fn apply_hardening() -> Result<(), String> {
         // 1. Re-assert no_new_privileges (defense in depth; already set by
-        //    the Node launcher via setpriv --nnp).
-        // PR_GET_NO_NEW_PRIVS returns 1 if NNP is set, 0 if not, -1 on error.
-        let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
-        if nnp < 0 {
-            let err = io::Error::last_os_error();
-            return Err(format!(
-                "prctl(PR_GET_NO_NEW_PRIVS) failed: {err} (errno={:?})",
-                err.raw_os_error()
-            ));
-        }
-        if nnp == 0 {
+        //    the Node launcher via setpriv --nnp). Read the state from
+        //    /proc/self/status so the only unsafe FFI call is the setter.
+        let status_before = fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
+        let nnp = status_field(&status_before, "NoNewPrivs")
+            .ok_or_else(|| "missing NoNewPrivs in /proc/self/status".to_string())?;
+        if nnp != "1" {
+            if nnp != "0" {
+                return Err(format!("invalid NoNewPrivs value '{nnp}'"));
+            }
             let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if r < 0 {
                 let err = io::Error::last_os_error();
@@ -1645,29 +1652,11 @@ mod containment {
         }
 
         // 2. Verify NoNewPrivs and all five capability masks via /proc/self/status.
+        //    CapBnd is the kernel's authoritative bounding-set bitmask, so it
+        //    covers capabilities up to the running kernel's cap_last_cap.
         let status = fs::read_to_string("/proc/self/status")
             .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
         verify_proc_status_hardening(&status)?;
-
-        // 3. Double-check the bounding set directly via prctl(PR_CAPBSET_READ)
-        //    for every capability defined by the running kernel.
-        let last_cap = read_cap_last_cap()?;
-        for cap in 0..=last_cap {
-            let present = unsafe { prctl(PR_CAPBSET_READ, cap, 0, 0, 0) };
-            if present < 0 {
-                let err = io::Error::last_os_error();
-                return Err(format!(
-                    "prctl(PR_CAPBSET_READ, cap {cap}) failed: {err} (errno={:?})",
-                    err.raw_os_error()
-                ));
-            }
-            if present == 1 {
-                return Err(format!(
-                    "capability {cap} retained in bounding set; bridge must not have capabilities"
-                ));
-            }
-        }
-
         Ok(())
     }
 }
@@ -1894,6 +1883,140 @@ mod tests {
         );
         let (html, _) = serialize_bounded(&snap, 1024, 100, 16).unwrap();
         assert_eq!(html, "<input disabled>");
+    }
+
+    #[test]
+    fn dangling_snapshot_node_is_not_reported_as_success() {
+        let snap = snapshot(vec![elem(1, "div", vec![], vec![2, 999])], 1);
+        assert_eq!(
+            serialize_bounded(&snap, 1024, 100, 16),
+            Err("SERIALIZE_FAILED")
+        );
+    }
+
+    #[test]
+    fn attempt_budget_rejects_counters_at_usize_max_without_wrapping() {
+        let mut budget = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        {
+            let inner = Arc::get_mut(&mut budget).unwrap();
+            inner.max_requests = usize::MAX;
+            inner.requests = AtomicUsize::new(usize::MAX);
+        }
+        assert!(!budget.begin_request());
+        assert_eq!(budget.code(), Some("RESOURCE_LIMIT_EXCEEDED"));
+        assert_eq!(
+            Arc::get_mut(&mut budget)
+                .unwrap()
+                .requests
+                .load(Ordering::SeqCst),
+            usize::MAX
+        );
+
+        let mut concurrent = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        {
+            let inner = Arc::get_mut(&mut concurrent).unwrap();
+            inner.max_requests = usize::MAX;
+            inner.max_concurrent = usize::MAX;
+            inner.concurrent = AtomicUsize::new(usize::MAX);
+        }
+        assert!(!concurrent.begin_request());
+        assert_eq!(
+            Arc::get_mut(&mut concurrent)
+                .unwrap()
+                .concurrent
+                .load(Ordering::SeqCst),
+            usize::MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_fetch_work_completes_deterministically_before_snapshot() {
+        use std::sync::atomic::AtomicUsize as StdAtomicUsize;
+        let hits = Arc::new(StdAtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = if path.starts_with("/n?") {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        "ok".to_string()
+                    } else {
+                        // 120 sequential fetch retries: more drain passes than
+                        // the old fixed 200-pass settle cap.
+                        "<html><body><main><p>chain</p><script>\
+                         let i=0;const next=()=>{if(i>=120){const p=document.createElement('p');p.id='done';p.textContent='CHAIN-DONE';document.body.appendChild(p);return;}i++;fetch('/n?'+i).then(r=>r.text()).then(next).catch(next);};next();\
+                         </script></main></body></html>".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 15000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "ok", "out: {out}");
+        assert!(parsed["html"].as_str().unwrap().contains("CHAIN-DONE"));
+        assert_eq!(hits.load(Ordering::SeqCst), 120);
+    }
+
+    #[tokio::test]
+    async fn dom_budget_exceeded_is_not_served_as_partial_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = format!("<html><body>{}</body></html>", "<div>x</div>".repeat(60));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 5000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 10,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "error", "out: {out}");
+        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED");
     }
 
     fn ip(s: &str) -> IpAddr {

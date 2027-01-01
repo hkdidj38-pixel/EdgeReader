@@ -209,6 +209,8 @@ export async function attemptBrowserRender(
   signal?: AbortSignal,
 ): Promise<BrowserRenderOutcome> {
   if (!containmentHealthy) return fail("TEARDOWN_FAILED");
+  // Cancellation before launch: do not create a cgroup or spawn a process.
+  if (signal?.aborted) return fail("TIMEOUT");
   let target: URL;
   try {
     target = new URL(url);

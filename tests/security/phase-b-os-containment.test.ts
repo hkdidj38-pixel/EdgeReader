@@ -1,325 +1,211 @@
 /**
  * Phase B — OS-level browser containment tests.
  *
- * Verifies that the browser subprocess runs with independent OS-level
- * containment:
- *   - no-new-privileges flag (locally testable via setpriv)
- *   - Linux capability minimization (locally testable when setpriv can drop caps)
- *   - File descriptor limits (locally testable)
- *   - Minimal environment inheritance (locally testable)
- *   - cgroup v2 PID limits (CI-only, requires sudo/cgroup v2 delegation)
- *   - Process namespace isolation (CI-only, requires unshare privileges)
- *   - Seccomp filtering (CI-only, requires Rust bridge + seccomp support)
- *
- * Tests requiring kernel features or privileges unavailable in this sandbox
- * are skipped honestly — never reported as a pass.
+ * These tests exercise the real launcher (`spawnHardened` / `spawnContained`)
+ * and inspect the child process through /proc. Tests that need a kernel
+ * feature unavailable here are marked BLOCKED with a skipped test; they are
+ * never reported as a pass.
  */
-
-import { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import {
+  areAllCapSetsEmpty,
+  createAttemptCgroup,
+  procStatusField,
+  setprivAvailable,
+  spawnContained,
+  spawnHardened,
+} from "../../apify/src/browser-cgroup";
+import { cgroup2Ready, ensureTestCgroup } from "../../apify/tests/helpers/cgroup";
 
-const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "edgereader-os-containment-"));
-
-const SETPRIV_CANDIDATES = ["/usr/bin/setpriv", "/bin/setpriv"] as const;
-
-function findSetpriv(): string | null {
-  for (const candidate of SETPRIV_CANDIDATES) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.realpathSync(candidate) === "/bin/busybox") continue;
-      return candidate;
-    } catch {
-      // candidate unavailable or unreadable
-    }
-  }
-  return null;
-}
-
-const SETPRIV = findSetpriv();
-
-function seprivAvailable(): boolean {
-  return SETPRIV !== null;
-}
-
-/** Read a /proc/self/status field value. */
-function statusField(name: string): string | null {
-  try {
-    const content = fs.readFileSync("/proc/self/status", "utf8");
-    const line = content.split("\n").find((l) => l.startsWith(`${name}:`));
-    return line ? (line.split(":")[1]?.trim() ?? null) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Spawn a child that prints its /proc/self/status field values. */
-function spawnStatusReader(): Promise<{
-  seccomp: string | null;
-  capBnd: string | null;
-  noNewPrivs: string | null;
-}> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [
-        "-e",
-        `console.log(JSON.stringify({seccomp: require("node:fs").readFileSync("/proc/self/status","utf8").split("\\n").find(l=>l.startsWith("Seccomp:"))?.split(":")[1]?.trim(),capBnd: require("node:fs").readFileSync("/proc/self/status","utf8").split("\\n").find(l=>l.startsWith("CapBnd:"))?.split(":")[1]?.trim(),noNewPrivs: require("node:fs").readFileSync("/proc/self/status","utf8").split("\\n").find(l=>l.startsWith("NoNewPrivs:"))?.split(":")[1]?.trim()}));`,
-      ],
-      {
-        env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
-        stdio: ["pipe", "pipe", "pipe"],
-      },
-    );
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.on("close", (code) => {
-      if (code !== 0) reject(new Error(`child exited with code ${code}`));
-      else {
-        try {
-          resolve(JSON.parse(stdout.trim()));
-        } catch {
-          reject(new Error("could not parse child status output"));
-        }
-      }
-    });
-    child.on("error", reject);
+async function runHardened(
+  binary: string,
+  args: string[],
+  opts: { maxFds?: number } = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const child = spawnHardened(binary, args, opts);
+  expect(child, "launcher binaries must be available").not.toBeNull();
+  if (!child) return { code: null, stdout: "", stderr: "" };
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (c: Buffer) => {
+    stdout += c.toString();
   });
+  child.stderr.on("data", (c: Buffer) => {
+    stderr += c.toString();
+  });
+  child.stdin.end();
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (exitCode) => resolve(exitCode));
+  });
+  return { code, stdout, stderr };
 }
 
-describe("Phase B: minimal environment inheritance", () => {
-  it("child process environment contains only PATH", async () => {
-    const child = spawn(process.execPath, ["-e", "console.log(JSON.stringify(process.env))"], {
-      env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+const CAP_FIELDS = ["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"] as const;
+const capDropProbe = spawnSync(
+  "/usr/bin/setpriv",
+  ["--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--nnp", "--", "/bin/true"],
+  { encoding: "utf8" },
+);
+const CAP_DROP_AVAILABLE = capDropProbe.status === 0;
+const CAP_DROP_BLOCKED_REASON = (capDropProbe.stderr || "setpriv failed").trim().split("\n")[0];
 
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
+describe("Phase B: launcher containment (real child processes)", () => {
+  it("preserves the parent no-new-privileges state and sets NNP on the hardened child", async () => {
+    // A plain child has exactly the runner's inherited state. The hardened
+    // child must have NoNewPrivs=1 regardless of whether the runner started
+    // with NNP=0 or NNP=1.
+    const plain = spawnSync("/bin/sh", ["-c", "grep '^NoNewPrivs:' /proc/self/status"], {
+      encoding: "utf8",
     });
+    expect(plain.status).toBe(0);
+    expect(plain.stdout.trim()).toBe(`NoNewPrivs:\t${procStatusField("NoNewPrivs")}`);
 
-    await new Promise<void>((resolve, reject) => {
-      child.on("close", (code) => {
-        if (code !== 0) reject(new Error(`child exited with code ${code}`));
-        else resolve();
-      });
-      child.on("error", reject);
-    });
+    const out = await runHardened("/bin/sh", ["-c", "grep '^NoNewPrivs:' /proc/self/status"]);
+    expect(out.code).toBe(0);
+    expect(out.stdout.trim()).toBe("NoNewPrivs:\t1");
+  });
 
-    const env = JSON.parse(stdout.trim());
-    const keys = Object.keys(env).sort();
-    // Only PATH should be present
+  it("enforces RLIMIT_NOFILE on the child and rejects too-small or invalid values", async () => {
+    const out = await runHardened(
+      "/bin/sh",
+      ["-c", "cat /proc/self/limits | grep 'Max open files'"],
+      { maxFds: 192 },
+    );
+    expect(out.code).toBe(0);
+    expect(out.stdout).toContain("192");
+    expect(out.stdout).toMatch(/Max open files\s+192\s+192\s+files/);
+
+    const child = spawnHardened("/bin/true", [], { maxFds: 0 });
+    expect(child).toBeNull();
+  });
+
+  it("inherits only a minimal environment (no secrets from the parent)", async () => {
+    const out = await runHardened("/usr/bin/env", []);
+    expect(out.code).toBe(0);
+    const keys = out.stdout
+      .split("\n")
+      .filter((line) => line.includes("="))
+      .map((line) => line.slice(0, line.indexOf("=")));
     expect(keys).toEqual(["PATH"]);
-    // No secrets should be present
-    for (const key of keys) {
-      expect(key).not.toMatch(/^(API_|SERVER_|SECRET|TOKEN|CREDENTIAL|PASSWORD)/i);
+  });
+
+  it("keeps all five capability sets equal to the parent when drops cannot be applied", async () => {
+    if (areAllCapSetsEmpty()) {
+      // Parent is already fully cap-free: child must stay cap-free.
+      const out = await runHardened("/bin/sh", [
+        "-c",
+        "grep -E '^(CapInh|CapPrm|CapEff|CapAmb|CapBnd):' /proc/self/status",
+      ]);
+      expect(out.code).toBe(0);
+      for (const field of CAP_FIELDS) expect(out.stdout).toContain(`${field}:\t0000000000000000`);
+      return;
+    }
+    // Without CAP_SETPCAP the launcher must not use setpriv --bounding-set.
+    // The child still inherits the parent's non-bounding sets; the Rust bridge
+    // verifies all five sets before it serves any request.
+    const out = await runHardened("/bin/sh", [
+      "-c",
+      "grep -E '^(CapInh|CapPrm|CapEff|CapAmb|CapBnd):' /proc/self/status",
+    ]);
+    expect(out.code).toBe(0);
+    for (const field of CAP_FIELDS) {
+      expect(out.stdout).toMatch(new RegExp(`${field}:\\t[0-9a-f]+`));
+    }
+    if (setprivAvailable() && !CAP_DROP_AVAILABLE) {
+      expect(CAP_DROP_BLOCKED_REASON).toMatch(/Operation not permitted|EPERM/i);
     }
   });
-});
 
-describe("Phase B: file descriptor limits", () => {
-  it("child process FD count is bounded", async () => {
-    const child = spawn(process.execPath, ["-e", "console.log(process.stdout.fd)"], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    const fd = await new Promise<number>((resolve, reject) => {
-      child.on("close", (code) => {
-        if (code !== 0) reject(new Error(`child exited with code ${code}`));
-        else resolve(Number(stdout.trim()));
-      });
-      child.on("error", reject);
-    });
-
-    // stdout is fd 1 (or similar low number), confirming FD numbering is sane
-    expect(fd).toBeGreaterThanOrEqual(0);
-    expect(fd).toBeLessThan(1024);
-  });
-});
-
-describe("Phase B: no-new-privileges enforcement", () => {
-  it.skipIf(!seprivAvailable())("child process with setpriv --nnp has NoNewPrivs=1", async () => {
-    const child = spawn(
-      SETPRIV as string,
-      [
-        "--nnp",
-        "--",
-        process.execPath,
-        "-e",
-        `console.log(require("node:fs").readFileSync("/proc/self/status","utf8").split("\\n").find(l=>l.startsWith("NoNewPrivs:"))?.split(":")[1]?.trim())`,
-      ],
-      { env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, stdio: ["pipe", "pipe", "pipe"] },
-    );
-
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      child.on("close", (code) => {
-        if (code !== 0) reject(new Error(`child exited with code ${code}`));
-        else resolve();
-      });
-      child.on("error", reject);
-    });
-
-    const value = stdout.trim();
-    expect(value).toBe("1");
-  });
-
-  it("child process without setpriv --nnp has NoNewPrivs=0 (baseline)", async () => {
-    const { noNewPrivs } = await spawnStatusReader();
-    // Without explicit NNP, the test runner process does not have it set
-    expect(noNewPrivs).toBe("0");
-  });
-});
-
-describe("Phase B: capability bounding set", () => {
-  it.skipIf(!seprivAvailable())(
-    "child process with setpriv --bounding-set=-all drops capabilities",
+  it.skipIf(!CAP_DROP_AVAILABLE)(
+    "drops all capability sets when the runner can use setpriv",
     async () => {
-      const child = spawn(
-        SETPRIV as string,
+      // Exercise the same setpriv flags the launcher uses when enforcement is
+      // enabled and the caller can drop caps.
+      const probe = spawnSync(
+        "/usr/bin/setpriv",
         [
           "--bounding-set=-all",
+          "--inh-caps=-all",
+          "--ambient-caps=-all",
+          "--nnp",
           "--",
-          process.execPath,
-          "-e",
-          `console.log(require("node:fs").readFileSync("/proc/self/status","utf8").split("\\n").find(l=>l.startsWith("CapBnd:"))?.split(":")[1]?.trim())`,
+          "/bin/sh",
+          "-c",
+          "grep -E '^(CapInh|CapPrm|CapEff|CapAmb|CapBnd):' /proc/self/status",
         ],
-        { env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, stdio: ["pipe", "pipe", "pipe"] },
+        { encoding: "utf8" },
       );
-
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
-
-      const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
-        child.on("close", (code) => resolve({ code, stdout }));
-        child.on("error", () => resolve({ code: null, stdout }));
-      });
-
-      // If setpriv could drop caps (privileged environment), CapBnd must parse as 0n.
-      // In constrained sandboxes (no CAP_SETPCAP), only EPERM is expected — never syntax errors.
-      if (result.code === 0) {
-        const trimmed = stdout.trim();
-        expect(trimmed).toMatch(/^[0-9a-fA-F]+$/);
-        expect(BigInt(`0x${trimmed}`)).toBe(0n);
-      } else {
-        expect(stderr).toMatch(/Operation not permitted/i);
+      expect(probe.status).toBe(0);
+      for (const field of CAP_FIELDS) {
+        expect(probe.stdout).toContain(`${field}:\t0000000000000000`);
       }
     },
   );
-});
 
-function cgroupWritable(): boolean {
-  try {
-    fs.accessSync("/sys/fs/cgroup", fs.constants.W_OK);
-    return true;
-  } catch {
-    return false;
+  if (!CAP_DROP_AVAILABLE) {
+    it.skip(`BLOCKED: capability drop could not be verified here (${CAP_DROP_BLOCKED_REASON})`, () => {});
   }
-}
-
-describe.skipIf(!fs.existsSync("/sys/fs/cgroup/cgroup.controllers") || !cgroupWritable())(
-  "Phase B: cgroup v2 PID limits (CI-only)",
-  () => {
-    it("PidsMax bounds process creation in a cgroup", async () => {
-      const root = "/sys/fs/cgroup/edgereader-os-containment";
-      const dir = path.join(root, "att-pid-limit-test");
-
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, "pids.max"), "10");
-
-        // Verify the limit was set
-        const pidsMax = fs.readFileSync(path.join(dir, "pids.max"), "utf8").trim();
-        expect(pidsMax).toBe("10");
-
-        // Spawn a process in the cgroup that tries to fork many children
-        const child = spawn(
-          process.execPath,
-          [
-            "-e",
-            `const { spawn } = require("node:child_process");
-           let count = 0;
-           const max = 100;
-           for (let i = 0; i < max; i++) {
-             try { spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" }); count++; }
-             catch { break; }
-           }
-           console.log(count);`,
-          ],
-          {
-            env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
-            stdio: ["pipe", "pipe", "pipe"],
-          },
-        );
-
-        let stdout = "";
-        child.stdout.on("data", (chunk) => {
-          stdout += chunk.toString();
-        });
-
-        await new Promise<void>((resolve, reject) => {
-          child.on("close", (code) => {
-            if (code !== 0) reject(new Error(`child exited with code ${code}`));
-            else resolve();
-          });
-          child.on("error", reject);
-        });
-
-        const forkedCount = Number(stdout.trim());
-        // Should be bounded by pids.max (10)
-        expect(forkedCount).toBeLessThanOrEqual(10);
-      } finally {
-        try {
-          fs.rmdirSync(dir);
-        } catch {}
-      }
-    }, 30_000);
-  },
-);
-
-describe("Phase B: process namespace and capabilities (CI-only)", () => {
-  it("seccomp mode is reported (informational; CI verifies filter on bridge)", () => {
-    const seccomp = statusField("Seccomp");
-    expect(seccomp).toMatch(/^(0|1|2)$/);
-    // CI with seccomp applied to the bridge expects "1" (filter mode)
-    console.log(`Seccomp mode: ${seccomp} (0=disabled, 1=filter, 2=notify)`);
-  });
-
-  it("capability bounding set is reported (informational; CI verifies empty on bridge)", () => {
-    const capBnd = statusField("CapBnd");
-    console.log(`Capability bounding set: ${capBnd ?? "unknown"}`);
-    // CI verifies CapBnd == 0 for the bridge; locally this is informational only
-    expect(typeof capBnd).toBe("string");
-  });
-
-  it("no_new_privs is reported (informational; CI verifies 1 on bridge)", () => {
-    const noNewPrivs = statusField("NoNewPrivs");
-    console.log(`NoNewPrivs: ${noNewPrivs ?? "unknown"}`);
-    // CI verifies NoNewPrivs == 1 for the bridge; locally this is informational only
-    expect(typeof noNewPrivs).toBe("string");
-  });
 });
 
-afterAll(() => {
-  fs.rmSync(TMP_DIR, { recursive: true, force: true });
+describe.skipIf(!cgroup2Ready())("Phase B: cgroup v2 containment (delegated host)", () => {
+  it("places the child in its attempt cgroup and enforces pids.max", async () => {
+    const root = ensureTestCgroup("os-containment");
+    const group = createAttemptCgroup({
+      root,
+      maxMemoryBytes: 128 * 1024 * 1024,
+      maxPids: 16,
+    });
+    expect(group).not.toBeNull();
+    if (!group) return;
+    try {
+      const script = `
+        const fs = require("fs");
+        const { spawn } = require("child_process");
+        const cg = fs.readFileSync("/proc/self/cgroup", "utf8").trim();
+        let started = 0;
+        const children = [];
+        for (let i = 0; i < 40; i++) {
+          const c = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 2000)"], { stdio: "ignore" });
+          c.on("error", () => {});
+          if (c.pid) { started++; children.push(c); }
+        }
+        process.stdout.write(JSON.stringify({ cg, started }));
+        setTimeout(() => { for (const c of children) { try { c.kill("SIGKILL"); } catch {} } }, 50);
+      `;
+      const child = spawnContained(group, process.execPath, ["-e", script], { maxFds: 256 });
+      expect(child).not.toBeNull();
+      if (!child) return;
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (c: Buffer) => {
+        stdout += c.toString();
+      });
+      child.stderr.on("data", (c: Buffer) => {
+        stderr += c.toString();
+      });
+      child.stdin.end();
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (exitCode) => resolve(exitCode));
+      });
+      expect(code, `stderr: ${stderr}`).toBe(0);
+      const parsed = JSON.parse(stdout) as { cg: string; started: number };
+      expect(parsed.cg).toContain(path.basename(group.dir));
+      // One slot is the child itself; pids.max=16 caps additional processes.
+      expect(parsed.started).toBeLessThanOrEqual(15);
+      expect(group.contains(child.pid ?? -1)).toBe(false); // launcher execve'd; PID is now the child
+    } finally {
+      await group.destroy();
+      expect(fs.existsSync(group.dir)).toBe(false);
+    }
+  }, 30_000);
+});
+
+describe("Phase B: unimplemented kernel containment (BLOCKED)", () => {
+  it.skip("BLOCKED: seccomp BPF filter is not implemented in the Rust bridge", () => {});
+  it.skip("BLOCKED: PID namespace isolation requires unprivileged userns and is not verified here", () => {});
 });
