@@ -4501,4 +4501,37 @@ mod tests {
             fetch_record.request_headers
         );
     }
+
+    #[tokio::test]
+    async fn in_flight_counter_is_released_when_fetch_task_is_cancelled() {
+        let session = make_session().await;
+        let counter = session.in_flight_counter_handle_for_test();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let guard = InFlightGuard::new(counter.clone());
+        let task = tokio::spawn(async move {
+            let _held = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err());
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_counter_is_released_when_fetch_task_panics() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let guard = InFlightGuard::new(counter.clone());
+        let task = tokio::spawn(async move {
+            let _held = guard;
+            panic!("simulated fetch task panic");
+        });
+        assert!(task.await.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
 }

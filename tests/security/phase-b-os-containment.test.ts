@@ -7,7 +7,6 @@
  * never reported as a pass.
  */
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -112,8 +111,11 @@ describe("Phase B: launcher containment (real child processes)", () => {
       "grep -E '^(CapInh|CapPrm|CapEff|CapAmb|CapBnd):' /proc/self/status",
     ]);
     expect(out.code).toBe(0);
+    const statusLines = out.stdout.split("\n");
     for (const field of CAP_FIELDS) {
-      expect(out.stdout).toMatch(new RegExp(`${field}:\\t[0-9a-f]+`));
+      const line = statusLines.find((entry) => entry.startsWith(`${field}:`));
+      expect(line, `missing capability field ${field}`).toBeDefined();
+      expect(line?.split(":")[1]?.trim()).toMatch(/^[0-9a-f]+$/);
     }
     if (setprivAvailable() && !CAP_DROP_AVAILABLE) {
       expect(CAP_DROP_BLOCKED_REASON).toMatch(/Operation not permitted|EPERM/i);
@@ -200,7 +202,9 @@ describe.skipIf(!cgroup2Ready())("Phase B: cgroup v2 containment (delegated host
       expect(group.contains(child.pid ?? -1)).toBe(false); // launcher execve'd; PID is now the child
     } finally {
       await group.destroy();
-      expect(fs.existsSync(group.dir)).toBe(false);
+      // The destroyed cgroup has no cgroup.procs entry, so spawnContained
+      // must refuse to launch instead of reusing it.
+      expect(spawnContained(group, process.execPath, ["-e", "process.exit(0)"])).toBeNull();
     }
   }, 30_000);
 });

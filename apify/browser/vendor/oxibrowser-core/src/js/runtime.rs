@@ -3067,7 +3067,8 @@ fn js_thread_loop(
             }
             JsCommand::PumpPending { response_tx } => {
                 ACTIVE_CONTEXT_ID.with(|id| id.set(1));
-                drain_timers(&job_queue, &mut ctx);
+                let drain_deadline = Instant::now() + Duration::from_millis(50);
+                drain_timers_until(&job_queue, &mut ctx, Some(drain_deadline));
                 let _ = ctx.run_jobs();
                 let active = active_context_id();
                 let pending_fetch = PENDING_FETCH.with(|m| {
@@ -3084,6 +3085,7 @@ fn js_thread_loop(
                 });
                 let pending = pending_fetch
                     .saturating_add(pending_ws)
+                    .saturating_add(job_queue.timer_count())
                     .saturating_add(job_queue.microtask_count());
                 let _ = response_tx.send(JsResponse::PendingCount(pending));
             }
@@ -3573,9 +3575,10 @@ fn settle_to_idle(
     // unbounded number of small drain passes while time remains. A fixed pass
     // cap caused nondeterministic early completion (measured: a retry chain
     // stopped at 126 of 128 requests on slower machines).
+    let deadline = start.checked_add(budget).unwrap_or(start);
     loop {
         let _ = ctx.run_jobs();
-        drain_timers(job_queue, ctx);
+        drain_timers_until(job_queue, ctx, Some(deadline));
 
         let pending_timers = job_queue.timer_count();
         let pending_microtasks = job_queue.microtask_count();
@@ -4307,7 +4310,15 @@ fn timer_deadline_after(delay_ms: u64) -> Instant {
         .unwrap_or(now)
 }
 
+/// Maximum due timers popped in one bounded drain call. Any remaining due
+/// timers stay queued for the next pass instead of being dropped.
+const MAX_TIMERS_PER_DRAIN: usize = 256;
+
 fn drain_timers(queue: &Rc<TokioJobQueue>, ctx: &mut Context) {
+    drain_timers_until(queue, ctx, None);
+}
+
+fn drain_timers_until(queue: &Rc<TokioJobQueue>, ctx: &mut Context, deadline: Option<Instant>) {
     // Settle any fetch/XHR responses first — they may enqueue microtasks or
     // timers that the rest of this drain must then process (Phase 3).
     drain_pending_fetch_responses(ctx);
@@ -4315,26 +4326,41 @@ fn drain_timers(queue: &Rc<TokioJobQueue>, ctx: &mut Context) {
     super::idb::drain_idb_events(ctx);
     let mut iterations = 0u32;
     loop {
-        let due = queue.pop_due_timers();
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        let due = queue.pop_due_timers_bounded(MAX_TIMERS_PER_DRAIN);
         if due.is_empty() {
             break;
         }
 
-        for timer in due {
+        let mut expired = false;
+        let mut remaining = due.into_iter();
+        while let Some(timer) = remaining.next() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                let mut rest = vec![timer];
+                rest.extend(remaining);
+                queue.requeue_timers(rest);
+                expired = true;
+                break;
+            }
             let _ = timer.callback.call(&JsValue::undefined(), &timer.args, ctx);
 
             // Re-schedule interval timers
             if timer.is_interval {
                 let interval_ms = timer.interval_ms.unwrap_or(0).max(1);
-                let deadline = Instant::now() + Duration::from_millis(interval_ms);
+                let next_deadline = Instant::now() + Duration::from_millis(interval_ms);
                 queue.schedule_timer(
-                    deadline,
+                    next_deadline,
                     timer.callback,
                     timer.args,
                     true,
                     Some(interval_ms),
                 );
             }
+        }
+        if expired {
+            break;
         }
 
         // Timer callbacks may have queued microtasks — drain those too

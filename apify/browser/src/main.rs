@@ -35,7 +35,7 @@
 //! listener (loopback proxy only), no daemon: one request, then exit.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -788,22 +788,53 @@ async fn resolve_proxy_destination_with(
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
+        // Bracketed authorities must be a valid IPv6 literal; no nested
+        // brackets, empty host, or trailing junk.
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
         let tail = &rest[end + 1..];
         let port = if tail.is_empty() {
             default_port
         } else {
-            tail.strip_prefix(':')?.parse().ok()?
+            let digits = tail.strip_prefix(':')?;
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()?
         };
         return Some((host.to_string(), port));
     }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
     match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+        Some((host, port)) => {
+            // Reject bare IPv6 (multiple colons), missing host, missing port,
+            // and non-numeric/junk ports instead of treating the whole
+            // authority as a hostname with the default port.
+            if host.is_empty()
+                || host.contains(':')
+                || host.chars().any(|c| c.is_whitespace())
+                || port.is_empty()
+                || !port.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
             Some((host.to_string(), port.parse().ok()?))
         }
-        _ => Some((authority.to_string(), default_port)),
+        None => {
+            if authority.chars().any(|c| c.is_whitespace()) {
+                return None;
+            }
+            Some((authority.to_string(), default_port))
+        }
     }
 }
 
@@ -1771,6 +1802,56 @@ mod tests {
     }
 
     #[test]
+    fn parse_authority_rejects_malformed_ipv6_and_port_forms() {
+        assert_eq!(
+            parse_authority("[::1]:8443", 443),
+            Some(("::1".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_authority("[::1]", 443),
+            Some(("::1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_authority("[2001:db8::1]:443", 443),
+            Some(("2001:db8::1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_authority("example.com:8080", 443),
+            Some(("example.com".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_authority("example.com", 443),
+            Some(("example.com".to_string(), 443))
+        );
+        for bad in [
+            "",
+            "[]",
+            "[]:443",
+            "[::1",
+            "[::1]junk",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:80x",
+            "[::1]:99999",
+            "[[::1]]",
+            "[not-ipv6]:443",
+            "2001:db8::1",
+            "::1",
+            "example.com:abc",
+            ":443",
+            "example.com:",
+            "[::1]]:443",
+            "[::1]:443:extra",
+        ] {
+            assert_eq!(
+                parse_authority(bad, 443),
+                None,
+                "expected malformed authority rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unpinned_requests_are_limited_to_literal_loopback_fixtures() {
         for (url, hosts) in [
             ("https://example.com/", vec!["example.com"]),
@@ -2017,6 +2098,51 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["status"], "error", "out: {out}");
         assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED");
+    }
+
+    #[tokio::test]
+    async fn deadline_bounded_settling_does_not_serve_partial_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = "<html><body><main><p>PARTIAL-SENTINEL</p><script>setInterval(()=>{}, 5);</script></main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 1000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let start = Instant::now();
+        let out = run(req).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "settling exceeded the deadline bound: {:?}",
+            start.elapsed()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "error", "out: {out}");
+        assert_eq!(parsed["error"]["code"], "TIMEOUT");
+        assert!(
+            !out.contains("PARTIAL-SENTINEL"),
+            "partial DOM must not be returned: {out}"
+        );
     }
 
     fn ip(s: &str) -> IpAddr {

@@ -40,6 +40,21 @@
 - **Local GNU release bridge binary SHA-256:** `6fd33b97ff22ace557912cf8e631fda8642d1a2d26805e2d705c0ac7ebe3a1df`
 - **Local timing-sensitive tests note:** 3 budget tests in `browser-security.test.ts` timed out/raced only on the slower local devbox CPU (`budget-encoded` and `budget-decoded` fetch 10 × 900 KB sequentially against `HARD_MAX_AGGREGATE_BYTES = 8 MiB`, taking `12,791 ms` / `12,719 ms` on CI vs `>15,000 ms` locally; `budget-retry` hit the 128 cap cleanly in standalone `nofile-256` diagnostic and once exited early at 126 due to the 250 ms `quiet_since` settle loop in `apify/browser/src/main.rs`). No budgets or assertions were weakened.
 
+## Skipped Root Tests (Unprivileged Local Host)
+
+The root suite reports **8 skipped entries** on the local unprivileged host (cgroup v1, `NoNewPrivs=1`, `CapBnd=0x00000000a80c05fb`, no `CAP_SETPCAP`). They cover 7 conditions: the two capability-drop entries are one unavailable facility plus its explicit BLOCKED marker.
+
+| Skipped test | File | Classification | Reason |
+|--------------|------|----------------|--------|
+| `drops all capability sets when the runner can use setpriv` | `tests/security/phase-b-os-containment.test.ts` | Unavailable facility | Host lacks `CAP_SETPCAP`; `setpriv --bounding-set=-all` returns EPERM. CI runs this under a cap-dropped runner. |
+| `BLOCKED: capability drop could not be verified here (...)` | `tests/security/phase-b-os-containment.test.ts` | Unavailable facility | Explicit BLOCKED marker for the same capability-drop condition; never reported as a pass. |
+| `places the child in its attempt cgroup and enforces pids.max` | `tests/security/phase-b-os-containment.test.ts` | Unavailable facility | Host is cgroup v1; no delegated cgroup v2 subtree. |
+| `creates and destroys a fresh group per attempt` | `tests/security/phase-b-containment-compromise.test.ts` | Unavailable facility | Same cgroup v2 delegation requirement. |
+| `BLOCKED: seccomp BPF filter is not implemented in the Rust bridge` | `tests/security/phase-b-os-containment.test.ts` | Unimplemented control | Seccomp syscall filtering does not exist in the bridge. |
+| `BLOCKED: network namespace isolation (CLONE_NEWNET) for the bridge is not implemented` | `tests/security/phase-b-network-egress.test.ts` | Unimplemented control | No network namespace is created for the bridge. |
+| `BLOCKED: iptables/nftables egress filter for the bridge namespace is not implemented` | `tests/security/phase-b-network-egress.test.ts` | Unimplemented control | No OS-level egress filter is installed. |
+| `BLOCKED: PID namespace isolation requires unprivileged userns and is not verified here` | `tests/security/phase-b-os-containment.test.ts` | Unverified opt-in facility | Launcher supports opt-in `unshare --pid --fork`, but unprivileged user namespaces are unavailable on this host; not verified as passing. |
+
 ## Supply-Chain Remediation (`Security supply chain` run `53134475791`)
 
 - **Findings:** `CVE-2026-162250` (`GHSA-8862-65x6-997w`, HIGH) and `CVE-2026-162251` (`GHSA-25qv-j4h4-x525`, HIGH) in transitive `ws@8.23.2` (via `apify@4.0.0`, range `^8.23.1`) on both `static` and `hybrid` image scans.
