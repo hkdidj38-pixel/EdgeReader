@@ -203,6 +203,36 @@ function ownCgroupV2Path(): string | null {
   }
 }
 
+/** cgroup v1 memory-controller path for this process (relative to the v1 memory mount). */
+function ownCgroupV1MemoryPath(): string | null {
+  try {
+    for (const line of readFileSync("/proc/self/cgroup", "utf8").split("\n")) {
+      const first = line.indexOf(":");
+      if (first < 0) continue;
+      const second = line.indexOf(":", first + 1);
+      if (second < 0) continue;
+      const controllers = line.slice(first + 1, second).split(",");
+      if (!controllers.includes("memory")) continue;
+      const rel = line.slice(second + 1).trim();
+      return rel === "" ? "/" : rel;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Ancestor directories from deepest to shallowest, including the mount root. */
+function ancestorDirs(base: string, rel: string): string[] {
+  const segments = (rel === "/" ? "" : rel).split("/").filter((s) => s !== "" && s !== ".");
+  const dirs: string[] = [];
+  for (let i = segments.length; i >= 0; i--) {
+    const sub = segments.slice(0, i).join("/");
+    dirs.push(sub === "" ? base : resolve(`${base}/${sub}`));
+  }
+  return [...new Set(dirs)];
+}
+
 /**
  * Read-only detection of the memory limit of the cgroup this process runs
  * in: cgroup v2 through the own-cgroup path or the mount root (private
@@ -211,16 +241,28 @@ function ownCgroupV2Path(): string | null {
  * callers must then require an explicit operator declaration.
  */
 export function detectOuterMemoryLimit(): { bytes: number; source: "cgroup-v2" | "cgroup-v1" } | null {
-  const own = ownCgroupV2Path();
-  if (own !== null) {
-    const candidates = own === "/" ? [CGROUP_MOUNT] : [resolve(`${CGROUP_MOUNT}${own}`), CGROUP_MOUNT];
-    for (const dir of candidates) {
+  // cgroup v2: walk the hierarchy from the own cgroup up to the mount root and
+  // take the smallest finite limit, because memory.max may be enforced by an
+  // ancestor rather than the leaf cgroup.
+  const ownV2 = ownCgroupV2Path();
+  if (ownV2 !== null) {
+    let best: number | null = null;
+    for (const dir of ancestorDirs(CGROUP_MOUNT, ownV2)) {
       const bytes = readFiniteLimit(join(dir, "memory.max"));
-      if (bytes !== null) return { bytes, source: "cgroup-v2" };
+      if (bytes !== null && (best === null || bytes < best)) best = bytes;
     }
+    if (best !== null) return { bytes: best, source: "cgroup-v2" };
   }
-  const v1 = readFiniteLimit(join(CGROUP_MOUNT, "memory", "memory.limit_in_bytes"));
-  return v1 === null ? null : { bytes: v1, source: "cgroup-v1" };
+  // cgroup v1: same hierarchical walk over the memory controller.
+  const ownV1 = ownCgroupV1MemoryPath();
+  const v1Base = join(CGROUP_MOUNT, "memory");
+  const v1Dirs = ownV1 === null ? [v1Base] : ancestorDirs(v1Base, ownV1);
+  let bestV1: number | null = null;
+  for (const dir of v1Dirs) {
+    const bytes = readFiniteLimit(join(dir, "memory.limit_in_bytes"));
+    if (bytes !== null && (bestV1 === null || bytes < bestV1)) bestV1 = bytes;
+  }
+  return bestV1 === null ? null : { bytes: bestV1, source: "cgroup-v1" };
 }
 
 /**
