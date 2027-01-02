@@ -42,12 +42,64 @@ Cleanup SHALL affect only the cgroup created for that attempt.
 - **WHEN** a cgroup cannot be removed or a child cannot be confirmed closed
 - **THEN** the attempt reports TEARDOWN_FAILED and further attempts are denied
 
+### Requirement: Experimental hosted-container profile is explicit
+
+The hybrid runtime SHALL accept the experimental `hosted-container` profile
+only when the operator sets `EDGEREADER_BROWSER_ISOLATION=hosted-container`.
+It SHALL NOT select this profile automatically and SHALL NOT use it as a
+fallback when strict cgroup isolation is unavailable. In this profile it SHALL
+NOT create, write or remove any cgroup file. It SHALL require an outer
+container memory limit of at least 512 MiB (detected read-only or declared by
+the operator), inherited no-new-privileges, capability and file-descriptor
+hardening, bounded confirmed process-group teardown and the strict network
+policy. Startup telemetry SHALL report the profile as experimental and a
+declaration separately from a detected limit.
+
+#### Scenario: Operator selects the experimental profile
+
+- **WHEN** the operator sets `EDGEREADER_BROWSER_ISOLATION=hosted-container`
+  with a valid allowlist, executable and outer memory limit
+- **THEN** startup verifies the hardened launcher and bounded teardown without
+  cgroup delegation and the profile is reported as experimental
+
+#### Scenario: Cgroup delegation is unavailable and the profile is not selected
+
+- **WHEN** the operator does not select the experimental profile and strict
+  cgroup containment cannot be established
+- **THEN** hybrid startup fails closed
+
+#### Scenario: Hosted cleanup cannot be confirmed
+
+- **WHEN** the process group cannot be confirmed gone
+- **THEN** the attempt reports TEARDOWN_FAILED and further attempts are denied
+
+### Requirement: Hosted-container limits are documented
+
+The profile is not equivalent to strict containment. It provides no
+independent kernel isolation: there is no `memory.max`, `pids.max` or
+`cgroup.kill`, no network namespace, no seccomp filter and no filesystem
+rules. A process group does not confine descendants that leave it (for example
+through `setsid`), and a browser that exhausts memory is handled by the outer
+container OOM killer, which may terminate the Node service or the entire
+Actor. The best-effort RSS/VmHWM monitor cannot bound a burst allocation.
+
+#### Scenario: Limits are reviewed
+
+- **WHEN** an operator considers the experimental profile
+- **THEN** BOUNDARIES.md, SECURITY.md and docs/engineering/HOSTED-CONTAINER-MEMORY.md
+  state the process-group escape, outer-container OOM and missing independent
+  kernel isolation
+
 ### Requirement: No silent downgrade
 
-Environment configuration SHALL NOT enable RSS-only or process-group-only
-execution. Hermetic unit tests MAY inject a process-group fixture directly.
+Environment configuration SHALL NOT enable RSS-only execution and SHALL NOT
+automatically select the experimental hosted-container profile. Hermetic unit
+tests MAY inject a process-group fixture directly. The hosted-container profile
+is available only by the exact explicit operator selection above and is never
+a fallback.
 
 #### Scenario: Strict delegation is unavailable
 
-- **WHEN** the hybrid entrypoint cannot establish strict containment
+- **WHEN** the hybrid entrypoint cannot establish strict containment and the
+  operator did not explicitly select the experimental hosted-container profile
 - **THEN** it rejects startup

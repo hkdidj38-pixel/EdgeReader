@@ -14,7 +14,10 @@ import { describe, expect, it } from "vitest";
 import { attemptBrowserRender, type BrowserGateConfig } from "../../apify/src/browser-adapter";
 
 function fakeBinary(dir: string, name: string, body: string): string {
+  // Trust boundary: test-only fixture in a mkdtemp directory. name is a fixed literal basename.
+  if (!/^[a-z0-9-]+\.cjs$/.test(name)) throw new Error(`unsafe fixture name: ${name}`);
   const filePath = path.join(dir, name);
+  if (path.dirname(filePath) !== dir) throw new Error("fixture path escaped its directory");
   fs.writeFileSync(filePath, `#!${process.execPath}\n${body}\n`);
   fs.chmodSync(filePath, 0o755);
   return filePath;

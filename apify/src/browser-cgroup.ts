@@ -24,6 +24,17 @@ const UNSHARE_CANDIDATES = ["/usr/bin/unshare", "/bin/unshare"] as const;
 const PRLIMIT_CANDIDATES = ["/usr/bin/prlimit", "/bin/prlimit"] as const;
 const REQUIRED_ZERO_CAP_FIELDS = ["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"] as const;
 
+/** Only canonical absolute cgroup paths without traversal segments are used. */
+function isSafeCgroupDir(dir: string): boolean {
+  return isAbsolute(dir) && !dir.includes("\0") && !dir.split("/").includes("..");
+}
+
+/** Join a fixed control filename onto a validated attempt cgroup directory. */
+function cgroupControl(dir: string, file: string): string {
+  if (!isSafeCgroupDir(dir)) throw new Error("Invalid cgroup directory.");
+  return join(dir, file);
+}
+
 /** When set to "1", the launcher clears capabilities via
  * `setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all` before
  * execve when any capability set is non-zero. Requires CAP_SETPCAP if the
@@ -35,8 +46,10 @@ function enforceCaps(): boolean {
   return process.env[ENFORCE_CAPS_ENV] === "1";
 }
 
+/** Trust boundary: launcher candidates are fixed absolute literals, never env or input. */
 function resolveTrustedBinary(candidates: readonly string[]): string | null {
   for (const candidate of candidates) {
+    if (!isAbsolute(candidate) || candidate.includes("..")) continue;
     try {
       accessSync(candidate, constants.X_OK);
       // Reject busybox symlinks (e.g. default Alpine setpriv/unshare applets)
@@ -231,9 +244,10 @@ export function cgroup2MemoryPresent(): boolean {
 export function ensureCgroupRoot(root: string): boolean {
   try {
     const dir = resolve(root);
-    if (!cgroup2MemoryPresent() || !dir.startsWith(`${MOUNT}/`) ||
+    if (!isSafeCgroupDir(dir) || !cgroup2MemoryPresent() || !dir.startsWith(`${MOUNT}/`) ||
         realpathSync(dir) !== dir || statfsSync(dir).type !== 0x63677270) return false;
-    const control = join(dir, "cgroup.subtree_control");
+    // Trust boundary: dir is a canonical, real path inside the cgroup v2 mount.
+    const control = cgroupControl(dir, "cgroup.subtree_control");
     let controllers = readFileSync(control, "utf8").split(/\s+/);
     if (!controllers.includes("memory")) writeFileSync(control, "+memory");
     if (!controllers.includes("pids")) writeFileSync(control, "+pids");
@@ -249,25 +263,28 @@ let sequence = 0;
 export function createAttemptCgroup(cfg: CgroupIsolationConfig): AttemptCgroup | null {
   if (!Number.isSafeInteger(cfg.maxMemoryBytes) || cfg.maxMemoryBytes <= 0 || !ensureCgroupRoot(cfg.root)) return null;
   if (cfg.maxPids !== undefined && (!Number.isSafeInteger(cfg.maxPids) || cfg.maxPids <= 0)) return null;
+  // Trust boundary: root is validated by ensureCgroupRoot; the child name is a
+  // locally generated UUID plus sequence number. Fixed control filenames only.
   const dir = join(resolve(cfg.root), `att-${INSTANCE}-${++sequence}`);
+  if (!isSafeCgroupDir(dir)) return null;
   let created = false;
   try {
     mkdirSync(dir);
     created = true;
-    writeFileSync(join(dir, "memory.max"), String(cfg.maxMemoryBytes));
-    writeFileSync(join(dir, "memory.swap.max"), "0");
-    writeFileSync(join(dir, "memory.oom.group"), "1");
+    writeFileSync(cgroupControl(dir, "memory.max"), String(cfg.maxMemoryBytes));
+    writeFileSync(cgroupControl(dir, "memory.swap.max"), "0");
+    writeFileSync(cgroupControl(dir, "memory.oom.group"), "1");
     const maxPids = cfg.maxPids;
     if (maxPids !== undefined && Number.isInteger(maxPids) && maxPids > 0) {
-      writeFileSync(join(dir, "pids.max"), String(maxPids));
+      writeFileSync(cgroupControl(dir, "pids.max"), String(maxPids));
     }
-    if (readFileSync(join(dir, "memory.max"), "utf8").trim() !== String(cfg.maxMemoryBytes) ||
-        readFileSync(join(dir, "memory.swap.max"), "utf8").trim() !== "0" ||
-        readFileSync(join(dir, "memory.oom.group"), "utf8").trim() !== "1") throw new Error("Invalid cgroup limits");
+    if (readFileSync(cgroupControl(dir, "memory.max"), "utf8").trim() !== String(cfg.maxMemoryBytes) ||
+        readFileSync(cgroupControl(dir, "memory.swap.max"), "utf8").trim() !== "0" ||
+        readFileSync(cgroupControl(dir, "memory.oom.group"), "utf8").trim() !== "1") throw new Error("Invalid cgroup limits");
     if (maxPids !== undefined && Number.isInteger(maxPids) && maxPids > 0 &&
-        readFileSync(join(dir, "pids.max"), "utf8").trim() !== String(maxPids)) throw new Error("Invalid pids.max");
-    accessSync(join(dir, "cgroup.kill"), constants.W_OK);
-    readFileSync(join(dir, "cgroup.events"), "utf8");
+        readFileSync(cgroupControl(dir, "pids.max"), "utf8").trim() !== String(maxPids)) throw new Error("Invalid pids.max");
+    accessSync(cgroupControl(dir, "cgroup.kill"), constants.W_OK);
+    readFileSync(cgroupControl(dir, "cgroup.events"), "utf8");
   } catch {
     if (created) {
       try {

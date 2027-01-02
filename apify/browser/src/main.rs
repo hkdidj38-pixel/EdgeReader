@@ -1672,6 +1672,11 @@ mod containment {
             if nnp != "0" {
                 return Err(format!("invalid NoNewPrivs value '{nnp}'"));
             }
+            // SAFETY: prctl is a variadic Linux syscall wrapper. PR_SET_NO_NEW_PRIVS
+            // takes one unsigned long argument (1) and ignores the remaining three
+            // variadic arguments. The call only sets an irreversible per-process flag
+            // that restricts privilege gains; it reads and writes no memory. The
+            // return value is checked and errno is read immediately on failure.
             let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if r < 0 {
                 let err = io::Error::last_os_error();

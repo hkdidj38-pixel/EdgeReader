@@ -22,9 +22,16 @@ import {
   type BrowserRenderLimits,
 } from "../src/browser-adapter";
 import {
+  ancestorDirs,
+  decodeMountField,
   detectOuterMemoryLimit,
+  detectOuterMemoryLimitFrom,
+  parseCgroupMounts,
+  parseOwnCgroup,
   probeHostedIsolation,
+  readFiniteLimitText,
   readProcessGroupRss,
+  relativeToMount,
   resolveOuterMemoryLimit,
   type HostedMemoryObservation,
 } from "../src/browser-hosted";
@@ -448,6 +455,84 @@ process.exit(0);`);
     } finally {
       vi.resetModules();
     }
+  });
+});
+
+describe("hosted-container helpers: cgroup hierarchy and mount mapping", () => {
+  it("parses mountinfo for the cgroup v2 mount and the v1 memory controller, including escaped mount points", () => {
+    const mountinfo = [
+      "22 1 0:21 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:5 - cgroup2 cgroup2 rw",
+      "23 1 0:22 / /sys/fs/cgroup/memory rw,nosuid,nodev,noexec,relatime - cgroup cgroup rw,memory",
+      "24 1 0:23 / /sys/fs/cgroup/cpu rw,nosuid,nodev,noexec,relatime - cgroup cgroup rw,cpu",
+      "25 1 0:24 / /mnt/my\\040cgroup rw - cgroup cgroup rw,memory",
+      "",
+    ].join("\n");
+    const mounts = parseCgroupMounts(mountinfo);
+    expect(mounts.v2).toEqual({ mountPoint: "/sys/fs/cgroup", root: "/" });
+    expect(mounts.v1Memory).toEqual({ mountPoint: "/sys/fs/cgroup/memory", root: "/" });
+    expect(decodeMountField("a\\040b\\011c")).toBe("a b\tc");
+    // Missing controllers return null instead of guessing.
+    expect(parseCgroupMounts("")).toEqual({ v2: null, v1Memory: null });
+    expect(parseCgroupMounts("1 0 0:1 / /x rw - ext4 /dev/sda rw")).toEqual({ v2: null, v1Memory: null });
+  });
+
+  it("parses the own cgroup path for v2 and the v1 memory controller", () => {
+    const text = [
+      "12:cpu,cpuacct:/kubepods/pod1/container1",
+      "9:memory:/kubepods/pod1/container1",
+      "0::/kubepods/pod1/container1",
+      "",
+    ].join("\n");
+    expect(parseOwnCgroup(text)).toEqual({ v2: "/kubepods/pod1/container1", v1Memory: "/kubepods/pod1/container1" });
+    expect(parseOwnCgroup("0::/\n")).toEqual({ v2: "/", v1Memory: null });
+    expect(parseOwnCgroup("")).toEqual({ v2: null, v1Memory: null });
+  });
+
+  it("maps own cgroup paths through the mount root and walks ancestors deepest first", () => {
+    expect(relativeToMount("/kubepods/pod1/container1", "/kubepods")).toBe("/pod1/container1");
+    expect(relativeToMount("/kubepods", "/kubepods/")).toBe("/");
+    expect(relativeToMount("/elsewhere", "/kubepods")).toBe("/elsewhere");
+    expect(relativeToMount("", "/")).toBe("/");
+    expect(ancestorDirs("/sys/fs/cgroup", "/a/b")).toEqual([
+      "/sys/fs/cgroup/a/b", "/sys/fs/cgroup/a", "/sys/fs/cgroup",
+    ]);
+    expect(ancestorDirs("/sys/fs/cgroup", "/")).toEqual(["/sys/fs/cgroup"]);
+    expect(ancestorDirs("/sys/fs/cgroup", "/a/../../etc")).toEqual([]);
+    expect(readFiniteLimitText("max")).toBeNull();
+    expect(readFiniteLimitText("0")).toBeNull();
+    expect(readFiniteLimitText("9223372036854771712")).toBeNull();
+    expect(readFiniteLimitText("536870912")).toBe(536_870_912);
+  });
+
+  it("detects the smallest finite v2 limit across a namespaced mount hierarchy", () => {
+    const mountinfo = "30 1 0:26 /kubepods /host/cgroup rw - cgroup2 cgroup2 rw";
+    const own = "0::/kubepods/pod1/container1";
+    const limits: Record<string, string> = {
+      "/host/cgroup/pod1/container1/memory.max": "max",
+      "/host/cgroup/pod1/memory.max": "805306368",
+      "/host/cgroup/memory.max": "536870912",
+    };
+    const detected = detectOuterMemoryLimitFrom(mountinfo, own, (dir, file) => limits[`${dir}/${file}`] ?? null);
+    expect(detected).toEqual({ bytes: 536_870_912, source: "cgroup-v2" });
+  });
+
+  it("falls back to the v1 memory controller hierarchy and takes the smallest finite limit", () => {
+    const mountinfo = "31 1 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory";
+    const own = "9:memory:/pod1/container1\n0::/";
+    const limits: Record<string, string> = {
+      "/sys/fs/cgroup/memory/pod1/container1/memory.limit_in_bytes": "9223372036854771712",
+      "/sys/fs/cgroup/memory/pod1/memory.limit_in_bytes": "1073741824",
+      "/sys/fs/cgroup/memory/memory.limit_in_bytes": "max",
+    };
+    const detected = detectOuterMemoryLimitFrom(mountinfo, own, (dir, file) => limits[`${dir}/${file}`] ?? null);
+    expect(detected).toEqual({ bytes: 1_073_741_824, source: "cgroup-v1" });
+  });
+
+  it("rejects traversal paths and returns null when no finite limit exists", () => {
+    const read = vi.fn(() => "536870912");
+    expect(detectOuterMemoryLimitFrom(null, "9:memory:/../etc", read)).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    expect(detectOuterMemoryLimitFrom("", "0::/", () => null)).toBeNull();
   });
 });
 

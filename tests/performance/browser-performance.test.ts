@@ -29,6 +29,8 @@ const LIMITS = {
 };
 
 function fakeBinary(name: string, body: string): string {
+  // Trust boundary: test-only fixture. name is a fixed literal basename.
+  if (!/^[a-z0-9-]+\.cjs$/.test(name)) throw new Error(`unsafe fixture name: ${name}`);
   const filePath = path.join(TMP_DIR, name);
   fs.writeFileSync(filePath, `#!${process.execPath}\n${body}\n`);
   fs.chmodSync(filePath, 0o755);

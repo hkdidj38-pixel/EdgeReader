@@ -1,7 +1,7 @@
 # EdgeReader — Phase B Containment Matrix
 
-**Verified against commit:** `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c` (branch `security/phase-b-containment-kernel`) + targeted `ws@8.23.4` fix (PR #67)
-**Draft PR:** #60 (independent `ws` fix PR: #67)
+**Verified against commit:** `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c` (branch `security/phase-b-containment-kernel`) + targeted `ws@8.23.4` fix (PR #67). PR #70 adds the experimental hosted-container profile; its evidence is recorded in the Verify workflow annotations on the PR #70 remediation head (exact SHA in the final report and CI notices).
+**Draft PR:** #70 (supersedes #60; independent `ws` fix PR: #67)
 **Platform:** Linux x86_64, Node.js 24 (CI & container images; local devbox Node v22.23.5), Rust 1.96.0 (CI; local devbox 1.100.0), cgroup v2 (`memory` + `pids` controllers)
 **Sandbox constraints (no-privilege baseline):** Hosted Apify cgroup v2 delegation remains unverified; seccomp BPF, `CLONE_NEWNET`, and Landlock/chroot remain unimplemented.
 
@@ -24,6 +24,24 @@
 | 13 | App-level network mediation (proxy) | IMPLEMENTED + TESTED | Rust bridge enforcing proxy | Yes | Allowlist, IP pinning, robots snapshot, budgets, and WebSocket disable patch verified (26/26 in CI). |
 | 14 | Snapshot token replay prevention | IMPLEMENTED + TESTED | SQLite store + HMAC tokens | Yes | Verified by phase-b tests. |
 | 15 | POST forms disabled by default | IMPLEMENTED + TESTED | Capabilities route + authorization | Yes | Verified by phase-b tests and container server check. |
+
+## Experimental hosted-container profile (PR #70)
+
+Selected only by `EDGEREADER_BROWSER_ISOLATION=hosted-container`. It is never selected automatically and is not a fallback for strict cgroup isolation. It creates, writes and removes no cgroup file. Startup requires an outer container memory limit of at least 512 MiB (detected read-only from cgroup v1/v2 mountinfo and ancestors, or declared by the operator and labelled `declared`), and runs a hardened-launcher rehearsal. The bridge inherits no-new-privileges, capability and `RLIMIT_NOFILE` hardening and runs in a detached process group with bounded confirmed teardown and optional best-effort RSS/VmHWM observation. The strict network policy is unchanged.
+
+| Control | Classification | Notes |
+| --- | --- | --- |
+| Five capability masks, NNP, FD limit | IMPLEMENTED + TESTED (CI) | Production bridge test reads `/proc/<pid>/status` and `/proc/<pid>/limits` under the hosted launcher: `CapInh`/`CapPrm`/`CapEff`/`CapAmb`/`CapBnd` = 0, `NoNewPrivs` = 1, `Max open files 256 256`. |
+| Outer container limit detection | IMPLEMENTED + TESTED | Read-only cgroup v1/v2 mount mapping and ancestor walk with fixed-expression parsing and traversal rejection; regression tests cover both hierarchies. |
+| Managed process-group teardown | IMPLEMENTED + TESTED | Success, timeout, cancellation, crash and cleanup failure paths verified. |
+| Real Rust executable suite | REQUIRED 8/8, ZERO SKIPS | Hosted probe built with `--locked` and run in CI with `EDGEREADER_REQUIRE_HOSTED_PROBE=1`; report asserted by `scripts/assert-hosted-probe-results.mjs`. |
+| Real hosted hybrid-image startup | REQUIRED (CI) | `actor-image` job starts the hybrid image as `hosted-container` under `--memory=512m` without cgroup delegation and confirms a dataset result. Strict startup without delegation still fails closed. |
+
+### Documented limits of the hosted-container profile
+
+- **Process-group escape:** descendants that call `setsid()` leave the process group and survive the group kill and RSS sampling. Only strict cgroup containment (`cgroup.kill`) reaches them.
+- **Outer-container OOM:** there is no `memory.max`, `pids.max` or `cgroup.kill`. A memory-exhausting browser is handled by the container OOM killer, which may terminate the Node service or the entire Actor.
+- **No independent kernel isolation:** no cgroup limits, network namespace, seccomp filter or filesystem rules; only inherited launcher hardening and the bridge request policy remain. It is not equivalent to strict containment.
 
 ## Test Results (Verified CI baseline on `415d299e5b6113ba385cdf2b8e6c1a70aa8d158c`)
 
@@ -67,7 +85,10 @@ The root suite reports **8 skipped entries** on the local unprivileged host (cgr
 |------------|--------|------------|
 | Unprivileged host runner without `CAP_SETPCAP` | Cannot drop non-zero `CapBnd` inside unprivileged child | CI runs `actor` tests under `sudo setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --reuid/--regid/--init-groups --nnp`, and container bridge tests run with `--cap-drop=ALL --security-opt no-new-privileges`. |
 | `unshare --pid` requires privileges in restricted sandboxes | Namespace isolation unavailable by default | Namespace isolation is opt-in (`EDGEREADER_BROWSER_USE_NAMESPACES=1`); default off. If opt-in and unavailable, spawn returns `null` → `ISOLATION_UNAVAILABLE` (fail closed). |
-| Hosted Apify cgroup v2 delegation | Unverified in hosted production | Hybrid execution stays disabled in hosted production until owner-reviewed hosted evidence exists. |
+| Hosted Apify cgroup v2 delegation | Unverified in hosted production | Strict hybrid execution stays disabled without delegated cgroup v2. The explicit experimental hosted-container profile is available for operator evaluation only; it is never selected automatically. |
+| Process-group escape in hosted-container profile | Descendants that call `setsid()` are not confined or observed | Documented limitation in BOUNDARIES.md and SECURITY.md; only strict cgroup containment reaches them. |
+| Outer-container OOM in hosted-container profile | Browser memory exhaustion can terminate the Node service or the Actor | Requires a 512 MiB Actor memory limit (256 MiB not recommended); optional best-effort RSS/VmHWM monitor at 128 MiB. |
+| Missing independent kernel isolation in hosted-container profile | No cgroup limits, network namespace, seccomp filter or filesystem rules | Experimental profile only; strict cgroup profile remains the default and fails closed. |
 
 ## CI Evidence Locations (GitHub Actions)
 
@@ -84,9 +105,9 @@ The root suite reports **8 skipped entries** on the local unprivileged host (cgr
 
 3. **Filesystem restrictions (Landlock/chroot) NOT IMPLEMENTED**. The bridge process has the same filesystem access as the Node service (minus inherited secrets via minimal env). No filesystem confinement is applied.
 
-4. **cgroup v2 delegation** requires operator configuration (`EDGEREADER_CGROUP_ROOT` with writable, delegated subtree). Without delegation, hybrid execution fails closed (ISOLATION_UNAVAILABLE). No RSS-only fallback exists.
+4. **cgroup v2 delegation** requires operator configuration (`EDGEREADER_CGROUP_ROOT` with writable, delegated subtree). Without delegation, strict hybrid execution fails closed (ISOLATION_UNAVAILABLE). No RSS-only fallback exists. The explicit experimental `hosted-container` profile is the only alternative and is never selected automatically.
 
-5. **Hosted Apify delegation** remains unverified. Hybrid execution is disabled in hosted production until owner-reviewed hosted evidence is available.
+5. **Hosted Apify delegation** remains unverified. Strict hybrid execution is disabled in hosted production until owner-reviewed hosted evidence is available. The experimental profile documents process-group escape, outer-container OOM and missing independent kernel isolation.
 
 ## Fail-Closed Policy
 
@@ -96,4 +117,4 @@ If any mandatory isolation facility is unavailable:
 - Rust bridge hardening failure → bridge exits with code 1
 - Namespace isolation opt-in failure → ISOLATION_UNAVAILABLE, hybrid disabled
 
-No silent downgrade to weaker boundaries. No RSS-only fallback.
+No silent downgrade to weaker boundaries. No RSS-only fallback. The experimental hosted-container profile requires the exact explicit operator selection and is not a fallback.

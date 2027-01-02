@@ -40,7 +40,9 @@ automatically, and it is not equivalent to strict containment.
 
 Memory protection in this profile is container-level, not per attempt. There
 is no `memory.max`, `pids.max` or `cgroup.kill`; the outer Actor container
-memory limit is the only hard boundary. The bridge runs in a detached process
+memory limit is the only hard boundary. The profile has no independent kernel
+isolation: no cgroup limits, network namespace, seccomp filter or filesystem
+rules beyond the inherited launcher hardening and the bridge request policy. The bridge runs in a detached process
 group with the same no-new-privileges, capability and file-descriptor
 hardening as strict mode. It keeps the robots snapshot, the explicit
 destination allowlist, the standard-port rule, the aggregate network, DOM and
