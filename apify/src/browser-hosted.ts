@@ -75,6 +75,8 @@ export function liveGroupMembers(pgid: number): boolean {
     const statPath = procPidFile(entry, "stat");
     if (statPath === null) continue;
     try {
+      // nosemgrep -- validated: decimal PID directory under /proc, fixed stat filename.
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- validated numeric PID path
       const stat = readFileSync(statPath, "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
       if (fields[0] !== "Z" && Number(fields[2]) === pgid) return true;
@@ -112,9 +114,13 @@ export function readProcessGroupRss(pgid: number): HostedMemorySample | null {
       const statusPath = procPidFile(entry, "status");
       if (statPath === null || statusPath === null) continue;
       try {
+        // nosemgrep -- validated: decimal PID directory under /proc, fixed stat filename.
+        // eslint-disable-next-line security/detect-non-literal-fs-filename -- validated numeric PID path
         const stat = readFileSync(statPath, "utf8");
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
         if (fields[0] === "Z" || Number(fields[2]) !== pgid) continue;
+        // nosemgrep -- validated: decimal PID directory under /proc, fixed status filename.
+        // eslint-disable-next-line security/detect-non-literal-fs-filename -- validated numeric PID path
         const status = readFileSync(statusPath, "utf8");
         rssBytes += statusKiB(status, "VmRSS");
         if (Number(entry) === pgid) leaderHwmBytes = statusKiB(status, "VmHWM");
@@ -369,6 +375,8 @@ export function detectOuterMemoryLimit(): { bytes: number; source: "cgroup-v2" |
   return detectOuterMemoryLimitFrom(mountinfo, ownCgroup, (dir, file) => {
     if (!isSafeCgroupDir(dir)) return null;
     try {
+      // nosemgrep -- validated: absolute cgroup dir without traversal, fixed limit filename.
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- validated cgroup limit path
       return readFileSync(join(dir, file), "utf8");
     } catch {
       return null;

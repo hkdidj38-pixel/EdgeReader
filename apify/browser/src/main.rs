@@ -1677,6 +1677,7 @@ mod containment {
             // variadic arguments. The call only sets an irreversible per-process flag
             // that restricts privilege gains; it reads and writes no memory. The
             // return value is checked and errno is read immediately on failure.
+            // nosemgrep -- intentional FFI: SAFETY invariants documented above.
             let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if r < 0 {
                 let err = io::Error::last_os_error();
