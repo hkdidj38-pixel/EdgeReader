@@ -395,3 +395,17 @@ jobs:
           curl -fsS -H 'X-Api-Key: ci-server-key' http://127.0.0.1:4321/v1/capabilities | grep -q '"post_forms":"disabled"'
           curl -fsS http://127.0.0.1:4321/openapi.json | grep -q '"/v1/open"'
           echo "server-mode container OK under 256m"
+      - name: Record tested image digests
+        if: always()
+        run: |
+          set -o pipefail
+          : > image-digests.log
+          for img in edgereader-hybrid:test edgereader-default:test edgereader-static-only:test; do
+            ID="$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null || true)"
+            if [ -z "$ID" ]; then
+              echo "$img digest not available" | tee -a image-digests.log
+              exit 1
+            fi
+            echo "$img $ID" | tee -a image-digests.log
+            echo "::notice title=CI-EVIDENCE image digest::${img} ${ID} (commit ${{ github.sha }})"
+          done
