@@ -1,14 +1,14 @@
 /**
  * Production Rust bridge startup under the experimental hosted-container
  * profile. Starts the real `edgereader-browser` binary through the hardened
- * launcher (no cgroup), holds it in a navigation against a stalled loopback
- * socket, and verifies from /proc that the running bridge has all five
- * capability masks empty, NoNewPrivs=1 and RLIMIT_NOFILE applied. Skipped
- * when the bridge binary is absent or the parent still holds capabilities
- * (the bridge fails closed in that case); EDGEREADER_REQUIRE_HOSTED_PROBE=1
- * forbids skipping a missing binary.
+ * launcher (no cgroup) and keeps it blocked waiting for its request on stdin.
+ * Before sampling any restriction, /proc/<pid>/exe must identify the built
+ * bridge file (device/inode and link target). Then /proc/<pid>/status and
+ * /proc/<pid>/limits must show all five capability masks empty, NoNewPrivs=1
+ * and RLIMIT_NOFILE from the hosted config. Skipped when the bridge binary is
+ * absent or the parent still holds capabilities (the bridge fails closed in
+ * that case); EDGEREADER_REQUIRE_HOSTED_PROBE=1 forbids skipping.
  */
-import { createServer, type Socket } from "node:net";
 import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -62,44 +62,19 @@ async function waitForProcessGone(pid: number, timeoutMs = 4_000): Promise<boole
 }
 
 describe.skipIf(!PRESENT || !CAPS_DROPPED)("production bridge: hosted-container startup", () => {
-  it("starts with all five capability masks empty, NNP=1 and RLIMIT_NOFILE from the hosted config", async () => {
-    // A loopback listener that accepts and never answers keeps the bridge in
-    // navigation so its inherited restrictions can be inspected while alive.
-    const sockets: Socket[] = [];
-    const server = createServer((socket) => {
-      sockets.push(socket);
-      socket.on("error", () => {});
-    });
-    await new Promise<void>((done) => server.listen(0, "127.0.0.1", () => done()));
-    const address = server.address();
-    const port = typeof address === "object" && address !== null ? address.port : 0;
-    expect(port).toBeGreaterThan(0);
-
+  it("identifies the production bridge through /proc/PID/exe, then requires five empty capability masks, NNP=1 and RLIMIT_NOFILE", async () => {
     const child = spawnHardened(BRIDGE, [], { maxFds: 256, useNamespaces: false });
     if (!child) throw new Error("spawnHardened returned null");
-    let report = "";
     try {
       child.stderr.resume();
       const pid = child.pid;
       if (pid === undefined) throw new Error("bridge has no pid");
-      child.stdin.end(`${JSON.stringify({
-        version: 1,
-        url: `http://127.0.0.1:${port}/`,
-        timeoutMs: 6_000,
-        maxResponseBytes: 1048576,
-        maxSerializedBytes: 1048576,
-        maxDomNodes: 20_000,
-        maxDepth: 512,
-        allowedHosts: ["127.0.0.1"],
-        enforcePinned: true,
-      })}\n`);
+      if (!/^[1-9][0-9]*$/.test(String(pid))) throw new Error("invalid pid");
+      // Do not write a request: the bridge blocks reading stdin, so it stays
+      // alive while its identity and inherited restrictions are sampled.
       const deadline = Date.now() + 4_000;
       let exeVerified = false;
-      // Identify the production Rust bridge through /proc/<pid>/exe before
-      // sampling any inherited restriction. Stop it once identified so the
-      // sample cannot race its navigation exit.
       for (;;) {
-        if (!/^[1-9][0-9]*$/.test(String(pid))) throw new Error("invalid pid");
         if (procExeIsProductionBridge(pid)) {
           exeVerified = true;
           process.kill(pid, "SIGSTOP");
@@ -114,18 +89,15 @@ describe.skipIf(!PRESENT || !CAPS_DROPPED)("production bridge: hosted-container 
       expect(exeVerified).toBe(true);
       const status = readFileSync(`/proc/${pid}/status`, "utf8");
       const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
-      report = `${status}\n${limits}`;
-      const nofile = /^Max open files\s+(\d+)\s+(\d+)/m.exec(report);
+      const nofile = /^Max open files\s+(\d+)\s+(\d+)/m.exec(limits);
       expect(nofile?.slice(1)).toEqual(["256", "256"]);
-      expect(statusField(report, "NoNewPrivs")).toBe("1");
+      expect(statusField(status, "NoNewPrivs")).toBe("1");
       for (const field of ["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"]) {
-        expect(statusField(report, field), field).toBe("0000000000000000");
+        expect(statusField(status, field), field).toBe("0000000000000000");
       }
     } finally {
       try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
       expect(await waitForProcessGone(child.pid as number)).toBe(true);
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>((done) => server.close(() => done()));
     }
   });
 });
