@@ -75,7 +75,7 @@ export interface Env {
 /** Resolve the injected snapshot store, failing closed if absent. */
 export function resolveSnapshotStore(env: Env): SnapshotStore {
   if (env.STORE) return env.STORE;
-  throw new Error("Missing env var: set STORE.");
+  throw new Error("Missing snapshot store: set STORE.");
 }
 
 export function loadConfig(env: Env): Config {
@@ -117,6 +117,6 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
     robotsPolicy: robotsPolicy as RobotsPolicy,
     egressMode: egressMode as EgressMode,
     allowSingleLabelHosts: single === "true",
-n    snapshotTtlSeconds: ttl,
+    snapshotTtlSeconds: ttl,
   };
 }

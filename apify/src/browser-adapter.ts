@@ -279,7 +279,7 @@ export async function attemptBrowserRender(
     return fail("INVALID_URL");
   }
   const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password ||
       !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
   const strict = hasStrictNetworkPolicy(gate.isolation);
   if (strict && !limits.robotsSnapshot) return fail("POLICY_DENIED");
