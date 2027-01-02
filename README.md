@@ -1,26 +1,28 @@
 # EdgeReader
 
-EdgeReader is a security-first web airlock for AI agents, designed around zero-trust
-principles. It turns untrusted public web pages into bounded Markdown, structured
-metadata and a navigable action map, so an agent can read and follow a site without a
-headless browser.
+EdgeReader is a security-first web access layer for AI agents, MCP clients, RAG
+pipelines, and automation. Built around zero-trust principles on Node.js 24 and
+Apify, it turns untrusted public web pages into bounded Markdown, structured metadata,
+and a navigable action map without a headless browser.
 
-It runs on Node.js 24 and ships as an Apify Actor. One extraction core serves three
-interfaces:
+One extraction core serves three interfaces:
 
 - **REST API** for services and scripts.
 - **MCP endpoint** (Streamable HTTP) for MCP clients and agent frameworks.
 - **Batch mode** for automation: 1 to 100 URLs in, one structured Dataset item per URL out.
 
-EdgeReader is built for developers connecting LLM agents, MCP clients, RAG pipelines
-or automation to public web content, who need hard resource and destination limits,
-explicit untrusted-content boundaries and structured denials. It is a reader, not a
-browser: it does not render JavaScript, take screenshots or solve CAPTCHAs.
+EdgeReader is built for teams that need hard resource and destination limits, explicit
+untrusted-content boundaries, and structured denials. It is a reader, not a browser:
+it does not render JavaScript, take screenshots, or solve CAPTCHAs.
 
-The **static engine is the default**. It fetches HTML over a DNS-pinned HTTP transport
-and never executes JavaScript; the default image contains no browser binary or
-libraries. An experimental Rust browser fallback exists only in a separate opt-in
-image and is described under [Experimental hybrid profile](#experimental-hybrid-profile).
+- **Implemented (default):** the **static engine** fetches HTML over a DNS-pinned HTTP
+  transport and never executes JavaScript. The default image (`runtime-static`)
+  contains no Chromium binary or browser libraries.
+- **Experimental (opt-in):** a separate hybrid image adds a Rust browser fallback for
+  explicitly allowlisted hosts only; see
+  [Experimental hybrid profile](#experimental-hybrid-profile).
+- **Unverified hosted:** Apify Standby behavior, Store publication, and billing are
+  not validated; see [Operational limits and current status](#operational-limits-and-current-status).
 
 ## Use cases
 
@@ -59,7 +61,7 @@ in local SQLite; batch mode writes results to an Apify Dataset.
 | Link navigation through snapshot action references | Yes | Yes |
 | GET forms | Yes, the caller supplies `fields` | Yes |
 | POST forms | Disabled by default; opt-in with single-use tokens | Same |
-| robots.txt enforcement | Yes; an unreachable robots.txt fails closed | Yes, plus a robots snapshot applied inside the browser |
+| robots.txt enforcement | Yes; an unreachable robots.txt fails closed by default | Yes, plus a robots snapshot applied inside the browser |
 | JavaScript execution and rendering | No | Only for explicitly allowlisted hosts, only after a low-confidence static result |
 | Screenshots | No | No |
 | CAPTCHA solving, paywall or anti-bot circumvention | No | No |
@@ -69,19 +71,19 @@ in local SQLite; batch mode writes results to an Apify Dataset.
 
 ### HTTP API
 
-Every `/v1/*` route and `/mcp` requires a client key. `GET /openapi.json` serves the
+Every `/v1/*` route and `/mcp*` requires a client key. `GET /openapi.json` serves the
 OpenAPI 3.0.3 description.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/`, `/health` | Liveness: `{"status":"ok","version":"1.0.0"}`. `GET /` also answers the Apify readiness probe. |
+| `GET` | `/`, `/health` | Liveness: `{"status":"ok","version":"1.0.0"}`. `GET /` also answers the Apify readiness probe before auth when `x-apify-container-server-readiness-probe` is present. |
 | `GET` | `/openapi.json` | OpenAPI description |
 | `GET` | `/v1/capabilities` | Machine-readable capability, limit and residual-risk contract |
 | `POST` | `/v1/open` | Fetch a URL and return a snapshot with a signed `snapshot_token` |
 | `POST` | `/v1/extract` | Run bounded CSS-selector extraction on a stored snapshot |
 | `POST` | `/v1/act` | Follow a snapshot action (link or GET form; authorized POST) and return a new snapshot |
 | `POST` | `/v1/authorize` | Mint a single-use POST token. Mounted only when `POST_FORMS=authorized_only`; otherwise 404 |
-| `POST` | `/mcp` | MCP Streamable HTTP endpoint |
+| `ALL` | `/mcp`, `/mcp/*` | MCP Streamable HTTP endpoint (JSON-RPC requests use `POST`) |
 
 ### MCP tools
 
@@ -92,8 +94,9 @@ OpenAPI 3.0.3 description.
 | `edge_act` | `snapshot_id`, `snapshot_token`, `action_ref`, optional `fields` and `authorization_token` | new `snapshot` and `snapshot_token` |
 | `edge_authorize` | `snapshot_id`, `action_ref`, `fields` | `authorization_token` and `expires_at`. Registered only when `POST_FORMS=authorized_only` |
 
-Tool results are JSON text. Tool errors set `isError: true` and carry the same `code`,
-`message` and `retryable` fields as REST errors.
+Tool results are JSON text. Tool errors return `isError: true` with JSON error text
+containing `code`, `message`, `retryable`, and optional `retry_after` / `details`
+(unlike REST, MCP tool errors omit `request_id`).
 
 ### Resource limits
 
@@ -103,13 +106,13 @@ action-map values.
 
 | Limit | Default |
 |---|---|
-| Response body | 1 MiB compressed and 1 MiB decompressed |
+| Response body | Actor/server profile: 1 MiB compressed and 1 MiB decompressed (core fetcher defaults: 2 MiB / 3 MiB) |
 | Redirects | 5; every hop is revalidated |
 | Request time | 5 s per hop and 10 s in total |
 | Document | 20,000 elements and nesting depth 256 |
 | Markdown | 500 KiB; beyond it `truncated` and a `TRUNCATED` limitation are set |
 | Action map | 2,000 links, 100 forms, 100 fields per form |
-| CSS extraction | 20 selectors of up to 1,000 characters, 100 matches per selector, 256 KiB output |
+| CSS extraction | 20 selectors of up to 1,000 characters, 100 matches per selector, 2,000 chars per match text, 256 KiB output budget |
 | Request body | 4 MiB |
 | Snapshot lifetime | 900 s; configurable from 1 to 3600 s |
 | Batch | 100 URLs, sequential, 5-minute total budget |
@@ -156,19 +159,34 @@ Optional, with defaults:
 | `EDGE_READER_MODE` | batch | `server` forces server mode locally; Apify standby runs select server mode automatically. |
 
 Startup fails, rather than running with weaker settings, when a required variable is
-missing, `SERVER_SECRET` is shorter than 32 characters or `EGRESS_MODE` is not `public`.
+missing, `SERVER_SECRET` is shorter than 32 characters, `EGRESS_MODE` is not `public`,
+or another validated setting is out of range.
 
 ### 3. Start the server
 
+Generate a client key and server secret in your shell, hash the client key for
+`API_KEYS_HASHED`, and start the server in the background so `EDGEREADER_CLIENT_KEY`
+remains available for the client commands below:
+
 ```bash
-export API_KEYS_HASHED="$(printf %s 'replace-with-your-key' | sha256sum | cut -d' ' -f1)"
+export EDGEREADER_CLIENT_KEY="$(node -e "console.log(require('node:crypto').randomBytes(24).toString('hex'))")"
+export API_KEYS_HASHED="$(node -e "console.log(require('node:crypto').createHash('sha256').update(process.env.EDGEREADER_CLIENT_KEY).digest('hex'))")"
 export SERVER_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
 export EDGE_READER_MODE=server
-npm --prefix apify start
+export EDGE_READER_SQLITE_DIR="$(mktemp -d)"
+npm --prefix apify start > "$EDGE_READER_SQLITE_DIR/server.log" 2>&1 &
+SERVER_PID=$!
 ```
 
-The first line hashes the demo client key `replace-with-your-key`; replace it with
-your own key. The server listens on `http://127.0.0.1:4321`.
+Wait until the server answers on `http://127.0.0.1:4321`:
+
+```bash
+curl -fsS http://127.0.0.1:4321/health
+```
+
+If you run the server in the foreground in another terminal, copy the generated
+`EDGEREADER_CLIENT_KEY` value (or load it from your secret manager) into the client
+shell. When you are finished, stop the background server with `kill "$SERVER_PID"`.
 
 ### 4. REST: open, extract and act
 
@@ -176,8 +194,8 @@ Send the raw key in `Authorization: Bearer` or in `X-Api-Key`. Open a URL:
 
 ```bash
 BASE=http://127.0.0.1:4321
-AUTH="Authorization: Bearer replace-with-your-key"
-curl -X POST "$BASE/v1/open" -H "$AUTH" -H "content-type: application/json" -d '{"url":"https://www.iana.org/domains/reserved"}'
+AUTH="Authorization: Bearer $EDGEREADER_CLIENT_KEY"
+curl -fsS -X POST "$BASE/v1/open" -H "$AUTH" -H "content-type: application/json" -d '{"url":"https://www.iana.org/domains/reserved"}'
 ```
 
 Response, abbreviated (identifiers, timestamps and tokens differ per request):
@@ -243,10 +261,10 @@ such as `LOW_CONFIDENCE` when the main content could not be identified confident
 `TRUNCATED` when output hit a cap. Send `snapshot_id` and `snapshot_token` back for
 every extract or act request.
 
-Extract content by CSS selector:
+Extract content by CSS selector (replace `SNAPSHOT_ID` and `SNAPSHOT_TOKEN` with the values returned above):
 
 ```bash
-curl -X POST "$BASE/v1/extract" -H "$AUTH" -H "content-type: application/json" -d '{"snapshot_id":"SNAPSHOT_ID","snapshot_token":"SNAPSHOT_TOKEN","selectors":["h1","h2"]}'
+curl -fsS -X POST "$BASE/v1/extract" -H "$AUTH" -H "content-type: application/json" -d '{"snapshot_id":"SNAPSHOT_ID","snapshot_token":"SNAPSHOT_TOKEN","selectors":["h1","h2"]}'
 ```
 
 Result, abbreviated (the page has three more `h2` headings):
@@ -275,20 +293,22 @@ the request. Follow an action by its reference; the server resolves the stored t
 re-checks the destination policy and returns a new snapshot:
 
 ```bash
-curl -X POST "$BASE/v1/act" -H "$AUTH" -H "content-type: application/json" -d '{"snapshot_id":"SNAPSHOT_ID","snapshot_token":"SNAPSHOT_TOKEN","action_ref":"act_dbc723915"}'
+curl -fsS -X POST "$BASE/v1/act" -H "$AUTH" -H "content-type: application/json" -d '{"snapshot_id":"SNAPSHOT_ID","snapshot_token":"SNAPSHOT_TOKEN","action_ref":"ACTION_REF"}'
 ```
 
-The response has the same shape as `/v1/open`. For the `RFC 2606` action it returned a
-snapshot whose `source_url` was `https://www.rfc-editor.org/info/rfc2606/`: the
-`iana.org/go/rfc2606` redirect was followed, each hop revalidated, and the destination
-page became the new snapshot with its own action map.
+The response has the same shape as `/v1/open`. For the `RFC 2606` action (`act_dbc723915`
+in the captured snapshot above) it returned a snapshot whose `source_url` was
+`https://www.rfc-editor.org/info/rfc2606/`: the `iana.org/go/rfc2606` redirect was
+followed, each hop revalidated, and the destination page became the new snapshot with
+its own action map.
 
 ### 5. MCP client
 
 The MCP endpoint path is `/mcp`. It requires the same authentication as REST and
 answers MCP Streamable HTTP; each POST returns the JSON-RPC response as an SSE
-`event: message`. Configure a client that supports remote MCP servers and adapt the
-key names to your client:
+`event: message`. Configure a client that supports remote MCP servers and replace
+`replace-with-your-key` with your client key (on hosted Apify Server Actors, pass the
+EdgeReader key in `X-Api-Key` because the platform consumes `Authorization`):
 
 ```json
 {
@@ -378,6 +398,8 @@ Errors use one envelope. `request_id` matches the server log line and
 | Rate or concurrency limit | 429 | `RATE_LIMITED`, with `Retry-After` |
 | Unknown or expired snapshot, or wrong token | 404 | `SNAPSHOT_NOT_FOUND` |
 | Unknown action reference | 404 | `INVALID_ACTION_REFERENCE` |
+| Missing required GET form field | 400 | `FIELD_NOT_EDITABLE` |
+| Unsupported action for authorization | 422 | `UNSUPPORTED_CAPABILITY` |
 | POST without valid authorization | 403 | `AUTHORIZATION_REQUIRED`, `AUTHORIZATION_INVALID` |
 | Sensitive form | 403 | `SENSITIVE_FORM_DENIED` |
 
@@ -410,24 +432,25 @@ of them makes fetching arbitrary URLs risk-free, and `/v1/capabilities` reports
 - **Prompt boundaries.** Markdown is wrapped in explicit untrusted-content markers and
   metadata is marked `untrusted`. Page text is data, not commands. Prompt injection
   remains possible: never follow instructions found inside retrieved pages.
-- **Authentication and isolation.** Every `/v1/*` route and `/mcp` requires a client
+- **Authentication and isolation.** Every `/v1/*` route and `/mcp*` requires a client
   key; snapshots are bound to the key that created them; a cleanup failure in the
   hybrid profile disables further browser attempts in that process.
 - **POST forms.** Disabled by default. When enabled, each POST needs a single-use,
   HMAC-bound authorization token that expires after 5 minutes; cross-origin, password,
   payment and file forms stay denied.
 - **Minimal upstream footprint.** No cookies, caller credentials or browser engines are
-  sent upstream; a test enforces that no Chromium, Playwright or Puppeteer dependency
-  enters the manifests, lockfiles, source, Dockerfiles or bridge crates.
+  sent upstream. A security test checks that no Chromium, Playwright, Puppeteer or
+  Selenium dependency enters the root/Apify manifests, lockfiles, checked source files,
+  `apify/Dockerfile`, or `apify/browser/Cargo.{toml,lock}`.
 
 Read [SECURITY.md](SECURITY.md) for the threat model and vulnerability reporting, and
 [BOUNDARIES.md](BOUNDARIES.md) for runtime limits.
 
 ## Experimental hybrid profile
 
-The hybrid profile is experimental and lives in a separate, opt-in image. It is not
-part of the default runtime, and hosted Apify support for its requirements is
-unverified. Do not enable it on hosted infrastructure.
+The hybrid profile is experimental, disabled by default, and packaged in a separate
+opt-in image. It does **not** provide full kernel containment, arbitrary-URL browsing
+support, or hosted readiness. Do not enable it on hosted infrastructure.
 
 - **Build:** `docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid .` The file
   is generated from `apify/Dockerfile` by `node scripts/sync-hybrid-dockerfile.mjs`;
@@ -453,8 +476,8 @@ unverified. Do not enable it on hosted infrastructure.
   robots snapshot covers the target and allowlisted origins; unknown origins are denied.
   WebSocket is disabled in the engine. Inside HTTPS tunnels the proxy cannot inspect
   request content.
-- **Status:** evidence records label arbitrary-URL browser execution as not ready and
-  the gate stays off by default. The static Actor rejects `mode: "hybrid"`.
+- **Status:** evidence records label arbitrary-URL browser execution as not ready,
+  hosted Apify delegation is unverified, and the static Actor rejects `mode: "hybrid"`.
 
 Containment and mediation evidence: [Hybrid Runtime Verification](docs/engineering/HYBRID-VERIFICATION.md),
 [EVIDENCE.md](docs/engineering/EVIDENCE.md), the
@@ -469,11 +492,10 @@ and the [network kernel evidence](openspec/changes/oxibrowser-network-kernel/evi
   Key-Value-Store mirroring.
 - Authorization tokens are deleted at server startup, and snapshot persistence depends
   on the underlying storage; a container replacement can lose snapshots.
-- The default runtime processes static HTML only. Pages that need JavaScript return
-  their static shell with `LOW_CONFIDENCE`.
-- Hosted Apify Standby behavior has not been validated, Apify Store publication has
-  not been validated and no billing integration exists. Local CI success is not
-  hosted readiness. The preparation checklist and stop boundaries are in
+- Pages that need JavaScript return their static shell with `LOW_CONFIDENCE` in the
+  default static runtime.
+- Hosted Apify Standby behavior, Apify Store publication, and billing integration are
+  unverified. Local CI success is not hosted readiness. See
   [docs/release/HOSTED-VALIDATION.md](docs/release/HOSTED-VALIDATION.md).
 
 ## Development and verification
@@ -481,6 +503,7 @@ and the [network kernel evidence](openspec/changes/oxibrowser-network-kernel/evi
 With the dependencies installed as in the quickstart, run the root checks:
 
 ```bash
+npm run check:vendor
 npm run lint
 npm run typecheck
 npm test
@@ -520,6 +543,7 @@ runs every suite against the real binary; see [verify.yml](.github/workflows/ver
 
 ## Further documentation
 
+- [AGENTS.md](AGENTS.md): contributor and agent guidelines.
 - [docs/release/STATIC-ACTOR.md](docs/release/STATIC-ACTOR.md) and [apify/ACTOR.md](apify/ACTOR.md): static Actor contract and Store readme.
 - [docs/engineering/INDEX.md](docs/engineering/INDEX.md): engineering evidence index.
 - [docs/release/LICENSING.md](docs/release/LICENSING.md): licensing audit.
@@ -532,6 +556,6 @@ providing the software to third parties as a hosted or managed service. Read
 [LICENSE](LICENSE) for the full text.
 
 Vendored OxiBrowser crates retain the MIT License; see
-`apify/browser/UPSTREAM-LICENSE` for that text. Other third-party dependencies retain
-their own licenses. Versions distributed under the previous MIT license keep the rights
-granted by that license for those versions.
+[apify/browser/UPSTREAM-LICENSE](apify/browser/UPSTREAM-LICENSE) for that text. Other
+third-party dependencies retain their own licenses. Versions distributed under the
+previous MIT license keep the rights granted by that license for those versions.
