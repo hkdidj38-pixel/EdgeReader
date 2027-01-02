@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "edgereader-hybrid",
   "title": "EdgeReader Hybrid",
-  "description": "Static-first extraction with an operator-configured, restricted browser fallback. Strict delegated cgroup v2 is required. Hosted compatibility is unverified. No unrestricted browser access.",
+  "description": "Static-first extraction with an operator-configured, restricted browser fallback. Strict delegated cgroup v2 by default; an experimental hosted-container isolation profile (no delegation, container-level memory protection only, 512 MiB minimum) is available explicitly. Hosted compatibility is unverified. No unrestricted browser access.",
   "version": "0.1",
   "dockerfile": "../Dockerfile.hybrid",
   "dockerContextDir": "..",

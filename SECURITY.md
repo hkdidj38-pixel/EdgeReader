@@ -11,7 +11,14 @@ The server checks the application's API keys, and snapshots are bound to an owne
 Static HTML can contain prompt injection. EdgeReader strips unsafe markup and labels page content as untrusted, but cannot remove every malicious instruction. Consumers must treat all page data and metadata as untrusted. Robots rules are not access authorization or legal permission.
 
 The default static image excludes the browser. The optional hybrid profile
-requires an explicit host allowlist and verified cgroup v2 containment.
+requires an explicit host allowlist and, by default, verified cgroup v2
+containment. The explicit experimental `EDGEREADER_BROWSER_ISOLATION=hosted-container`
+profile needs no cgroup delegation but has no per-attempt memory isolation: the
+Actor container memory limit is the only hard boundary, its RSS monitor is
+best-effort, a browser OOM may terminate the entire Actor, descendants that
+leave the process group (for example through `setsid`) are not confined, and
+it is not equivalent to strict containment. The profile is never selected
+automatically.
 Arbitrary destinations and RSS-only execution remain disabled. The bridge
 checks requests before TLS and the proxy validates addresses when it connects.
 The proxy cannot inspect HTTPS tunnel contents. See [BOUNDARIES.md](BOUNDARIES.md)
@@ -31,4 +38,4 @@ store and has the single-instance limits above.
 | Snapshot disclosure or tampering | Owner checks, expiry and HMAC-signed references | Local state may disappear on container replacement |
 | Rate-limit evasion | Per-key, per-IP, per-host and concurrency controls; client headers are not trusted as IP identity | Process-local enforcement; proxy traffic may share an anonymous bucket |
 | Credential leakage | No forwarding of caller credentials upstream; secret and token redaction | Operators remain responsible for secret management |
-| Selector-engine stack exhaustion (dependency) | Authenticated-only extraction; selector count ≤20 and length ≤1000 enforced before query, per-selector errors caught (`INVALID_SELECTOR`/`SELECTOR_TOO_LONG`); regression fixtures pin deeply-nested selectors at/over the cap | `css-what`/`css-select` chain (via cheerio 1.x) carries moderate npm advisories (raw-delimiter re-emission, nested-selector stack exhaustion in the parser/serializer). Empirically at the 1000-char cap the parser completes; beyond cap it throws a catchable `RangeError` and the boundary pre-blocks it. Fixes currently require major version changes to cheerio/the Apify SDK, which are not applied as downgrades; re-assess on upstream releases. The Apify SDK's bundled crawlee/cheerio chain is not invoked on our selector path (our extractor uses the root cheerio). |
+| Selector-engine stack exhaustion (dependency) | Authenticated-only extraction; selector count \u226420 and length \u22641000 enforced before query, per-selector errors caught (`INVALID_SELECTOR`/`SELECTOR_TOO_LONG`); regression fixtures pin deeply-nested selectors at/over the cap | `css-what`/`css-select` chain (via cheerio 1.x) carries moderate npm advisories (raw-delimiter re-emission, nested-selector stack exhaustion in the parser/serializer). Empirically at the 1000-char cap the parser completes; beyond cap it throws a catchable `RangeError` and the boundary pre-blocks it. Fixes currently require major version changes to cheerio/the Apify SDK, which are not applied as downgrades; re-assess on upstream releases. The Apify SDK's bundled crawlee/cheerio chain is not invoked on our selector path (our extractor uses the root cheerio). |

@@ -22,11 +22,49 @@ service must be able to create and remove child cgroups and migrate the
 launcher from its source cgroup. The launcher enters the cgroup before it
 executes the browser. Existing memory charges do not migrate with a process.
 The adapter verifies limits and waits for teardown. A cleanup failure disables
-further attempts in that process. No RSS-only fallback is available.
+further attempts in that process. No RSS-only fallback is available; the only
+alternative to strict isolation is the explicit experimental profile below.
 
 Hosted Apify delegation and isolation remain unverified. Hybrid startup fails
 when the containment probe fails. Do not enable the hybrid gate in hosted
 production until the owner has reviewed hosted evidence.
+
+### Experimental hosted-container isolation
+
+`EDGEREADER_BROWSER_ISOLATION=hosted-container` selects an experimental
+profile for hosts that grant no writable cgroup v2 delegation, such as Apify
+hosted containers. It is selected only by that exact value. The default stays
+strict `cgroup`, an unknown value disables the gate, and a cgroup configuration
+that cannot be established fails closed. The profile is never downgraded
+automatically, and it is not equivalent to strict containment.
+
+Memory protection in this profile is container-level, not per attempt. There
+is no `memory.max`, `pids.max` or `cgroup.kill`; the outer Actor container
+memory limit is the only hard boundary. The bridge runs in a detached process
+group with the same no-new-privileges, capability and file-descriptor
+hardening as strict mode. It keeps the robots snapshot, the explicit
+destination allowlist, the standard-port rule, the aggregate network, DOM and
+serialization budgets, one attempt at a time and absolute deadlines. Teardown
+is bounded and confirmed before the slot is released; a cleanup that cannot be
+confirmed disables further attempts in that process. Startup requires an outer
+memory limit of at least 512 MiB and passes a launcher rehearsal. It never
+writes a cgroup control file.
+
+The outer limit is detected read-only from the container's cgroup. When
+detection cannot see a limit, the operator declares it with
+`EDGEREADER_BROWSER_HOSTED_MEMORY_LIMIT_MIB`. A declaration is an operator
+assertion, not a kernel-verified limit: startup telemetry reports it as
+`declared`, never as detected, and when both exist the smaller value applies.
+
+The optional RSS/VmHWM monitor (`EDGEREADER_BROWSER_RSS_MONITOR_MIB`) is
+best-effort. It samples the process group every 50 ms, bounds gradual growth to
+a few percent above the threshold and cannot bound a burst allocation. A
+browser that exhausts memory is handled by the container's kernel OOM killer,
+which may terminate the Node service or the entire Actor. A process group does
+not confine descendants that call `setsid`; only strict cgroup containment
+reaches them. Size the Actor memory before use: the measured recommendation is
+512 MiB with the monitor at 128 MiB, and 256 MiB is not recommended for this
+profile (`docs/engineering/HOSTED-CONTAINER-MEMORY.md`).
 
 ## Server state
 
