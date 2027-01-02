@@ -28,6 +28,7 @@ const cases = [
 for (const [name, request, expected] of cases) {
   const command = binary ?? "docker";
   const args = binary ? [] : ["run", "--rm", "-i", "--network", "none", "--memory", "256m",
+    "--cap-drop=ALL", "--security-opt", "no-new-privileges",
     "--entrypoint", "edgereader-browser", image];
   const result = spawnSync(command, args, {
     input: `${JSON.stringify(request)}\n`, encoding: "utf8", timeout: 15000, maxBuffer: 1024 * 1024,

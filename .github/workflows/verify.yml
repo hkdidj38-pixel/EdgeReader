@@ -119,9 +119,35 @@ jobs:
           test -x "$EDGEREADER_BROWSER_BINARY"
           test -f /sys/fs/cgroup/cgroup.controllers
           grep -qw memory /sys/fs/cgroup/cgroup.controllers
+          grep -qw pids /sys/fs/cgroup/cgroup.controllers
           sudo -n true
-          npm --prefix apify test 2>&1 | tee apify-test.log
-          (cd apify && ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json) 2>&1 | tee browser-security-test.log
+          CGROUP_ROOT="/sys/fs/cgroup/edgereader-tests/ci-actor"
+          sudo -n bash scripts/prepare-test-cgroup.sh "$$" ci-actor /sys/fs/cgroup/edgereader-tests
+          SETPRIV="$(command -v setpriv)"
+          NODE_BIN="$(command -v node)"
+          NPM_BIN="$(command -v npm)"
+          RUNNER_UID="$(id -u)"
+          RUNNER_GID="$(id -g)"
+          PATH_VAL="$PATH"
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            grep -qx '0::/edgereader-tests/ci-actor/service' /proc/self/cgroup
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            env PATH="$PATH_VAL" HOME="$HOME" \
+              EDGEREADER_BROWSER_BINARY="$EDGEREADER_BROWSER_BINARY" \
+              EDGEREADER_REQUIRE_BROWSER_SECURITY=1 \
+              EDGEREADER_BROWSER_ENFORCE_CAPS=1 \
+              EDGEREADER_TEST_CGROUP_ROOT="$CGROUP_ROOT" \
+            "$NPM_BIN" --prefix apify test 2>&1 | tee apify-test.log
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            env PATH="$PATH_VAL" HOME="$HOME" \
+              EDGEREADER_BROWSER_BINARY="$EDGEREADER_BROWSER_BINARY" \
+              EDGEREADER_REQUIRE_BROWSER_SECURITY=1 \
+              EDGEREADER_BROWSER_ENFORCE_CAPS=1 \
+              EDGEREADER_TEST_CGROUP_ROOT="$CGROUP_ROOT" \
+            bash -c 'cd apify && "$1" ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json' _ "$NODE_BIN" 2>&1 | tee browser-security-test.log
           node scripts/assert-browser-security-results.mjs browser-security-results.json
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
@@ -208,7 +234,7 @@ jobs:
           docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid:test .
           test "$(docker image inspect edgereader-hybrid:test --format '{{json .Config.Cmd}}')" = '["node","dist/main-hybrid.js"]'
           docker run --rm --entrypoint sh edgereader-hybrid:test -c 'ldd /usr/local/bin/edgereader-browser > /tmp/bridge-ldd 2>&1; cat /tmp/bridge-ldd; ! grep -q "not found" /tmp/bridge-ldd'
-          docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1)"
+          docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1); for (const candidates of [['/usr/bin/setpriv','/bin/setpriv'],['/usr/bin/prlimit','/bin/prlimit'],['/usr/bin/unshare','/bin/unshare']]) { const hit = candidates.find(p => fs.existsSync(p) && fs.realpathSync(p) !== '/bin/busybox'); if (!hit) { console.error('missing util-linux launcher facility', candidates); process.exit(1); } console.log('launcher facility ok:', hit); }"
 
       - name: Default build is the static-only image (F8)
         run: |
@@ -253,7 +279,13 @@ jobs:
       - name: Bridge binary present and allowlist-denying inside image
         run: |
           set -euo pipefail
-          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test)"
+          # Fail closed when bounding set is non-empty (default Docker caps).
+          if printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test > ci-bridge-nocapdrop.log 2>&1; then
+            echo "Bridge unexpectedly succeeded without --cap-drop=ALL"; exit 1
+          fi
+          grep -q 'bridge hardening failed: CapBnd' ci-bridge-nocapdrop.log
+          # Succeed with allowlist denial when all capabilities are dropped and NNP is set.
+          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --cap-drop=ALL --security-opt no-new-privileges --entrypoint edgereader-browser edgereader-hybrid:test)"
           echo "$out"
           grep -q 'POLICY_DENIED' <<<"$out"
       - name: Adversarial hybrid container tests

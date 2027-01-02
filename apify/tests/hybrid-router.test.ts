@@ -93,7 +93,7 @@ function deps(
 const makeGate = (): BrowserGateConfig => ({
   binaryPath: bridgeBin,
   allowedHosts: ["93.184.216.34"],
-  isolation: { mode: "test-process-group" },
+  isolation: { mode: "test-process-group", useNamespaces: false },
 });
 
 describe("hybrid routing", () => {

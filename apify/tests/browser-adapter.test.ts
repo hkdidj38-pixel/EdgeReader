@@ -63,6 +63,9 @@ describe("browserGateFromEnv", () => {
         mode: "cgroup",
         root: "/sys/fs/cgroup/edgereader-browser",
         maxMemoryBytes: 256 * 1024 * 1024,
+        maxPids: 64,
+        maxFds: 256,
+        useNamespaces: false,
       },
     });
   });
@@ -75,7 +78,7 @@ describe("attemptBrowserRender concurrency cap (G6)", () => {
         const req=JSON.parse(d);
         setTimeout(()=>console.log(JSON.stringify({version:1,status:"ok",finalUrl:req.url,html:"<html>hi</html>",elements:1})), 400);
       });`);
-    const gate: BrowserGateConfig = { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } };
+    const gate: BrowserGateConfig = { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } };
     const started = Date.now();
     const results = await Promise.all([
       attemptBrowserRender("http://127.0.0.1:9/a", gate, LIMITS),
@@ -101,7 +104,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1:9/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out).toEqual({ ok: true, finalUrl: "http://127.0.0.1:9/x", html: "<html>hi</html>", elements: 3 });
@@ -111,7 +114,7 @@ describe("attemptBrowserRender", () => {
     const bin = fakeBinary("never.mjs", `console.log("{}")`);
     const out = await attemptBrowserRender(
       "http://93.184.216.34/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -121,7 +124,7 @@ describe("attemptBrowserRender", () => {
   it("refuses an empty allowlist without spawning", async () => {
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: [], isolation: { mode: "test-process-group" } },
+      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: [], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -131,7 +134,7 @@ describe("attemptBrowserRender", () => {
   it("denies an empty allowlist even when pinning is requested", async () => {
     const out = await attemptBrowserRender(
       "http://93.184.216.34/x",
-      { binaryPath: "/nonexistent", allowedHosts: [], pinned: true, isolation: { mode: "test-process-group" } },
+      { binaryPath: "/nonexistent", allowedHosts: [], pinned: true, isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out).toMatchObject({ ok: false, code: "POLICY_DENIED" });
@@ -150,6 +153,7 @@ describe("attemptBrowserRender", () => {
       EDGEREADER_BROWSER_ALLOWED_HOSTS: "example.com" };
     expect(browserGateFromEnv(env)?.isolation).toEqual({
       mode: "cgroup", root: "/sys/fs/cgroup/edgereader-browser", maxMemoryBytes: 256 * 1024 * 1024,
+      maxPids: 64, maxFds: 256, useNamespaces: false,
     });
     expect(browserGateFromEnv({ ...env, EDGEREADER_BROWSER_MEMORY_MAX_MIB: "banana" })).toBeNull();
   });
@@ -161,7 +165,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out).toEqual({
@@ -176,7 +180,7 @@ describe("attemptBrowserRender", () => {
     const started = Date.now();
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       { ...LIMITS, timeoutMs: 200 },
     );
     expect(out.ok).toBe(false);
@@ -191,7 +195,7 @@ describe("attemptBrowserRender", () => {
       });`);
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       { ...LIMITS, maxSerializedBytes: 1024 },
     );
     expect(out.ok).toBe(false);
@@ -201,7 +205,7 @@ describe("attemptBrowserRender", () => {
   it("missing binary is a structured INTERNAL failure", async () => {
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -243,7 +247,7 @@ describe("attemptBrowserRender process lifecycle", () => {
       const started = Date.now();
       const out = await attemptBrowserRender(
         "http://127.0.0.1/x",
-        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
         { ...LIMITS, timeoutMs: 300 },
       );
       expect(out.ok).toBe(false);
@@ -275,7 +279,7 @@ describe("attemptBrowserRender process lifecycle", () => {
       );
       const out = await attemptBrowserRender(
         "http://127.0.0.1/x",
-        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+        { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
         LIMITS,
       );
       expect(out.ok).toBe(false);
@@ -289,7 +293,7 @@ describe("attemptBrowserRender process lifecycle", () => {
     const bin = fakeBinary("instant-exit.cjs", "process.exit(7);");
     const out = await attemptBrowserRender(
       "http://127.0.0.1/x",
-      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group" } },
+      { binaryPath: bin, allowedHosts: ["127.0.0.1"], isolation: { mode: "test-process-group", useNamespaces: false } },
       LIMITS,
     );
     expect(out.ok).toBe(false);
@@ -305,7 +309,7 @@ describe("cancellation before launch", () => {
     controller.abort();
     const out = await attemptBrowserRender("http://127.0.0.1/x", {
       binaryPath: "/nonexistent/edgereader-browser", allowedHosts: ["127.0.0.1"],
-      isolation: { mode: "test-process-group" },
+      isolation: { mode: "test-process-group", useNamespaces: false },
     }, LIMITS, controller.signal);
     expect(out).toMatchObject({ ok: false, code: "TIMEOUT" });
   });

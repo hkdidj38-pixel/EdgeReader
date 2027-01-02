@@ -1525,8 +1525,169 @@ async fn run(req: Request) -> String {
 // backtrace only), so heap isolation is: deadline + RSS monitor +
 // container cgroup. See cycle-5 findings.
 
+// ---------------------------------------------------------------------------
+// Phase B: process hardening (capability verification, no-new-privileges) for
+// the bridge. Inline FFI declarations avoid adding crate dependencies
+// (Cargo.lock is locked; --locked builds fail on new dependencies). These
+// run at the very start of main(), before any request is read or any socket
+// is opened. If any hardening step fails, the bridge exits immediately
+// (fail closed).
+//
+// Seccomp BPF filtering is intentionally NOT implemented here: constructing
+// a correct sock_fprog by hand requires runtime verification that is only
+// possible in CI with a Rust toolchain. The Node launcher already enforces
+// no-new-privileges via setpriv --nnp. Seccomp is tracked as a CI-only
+// requirement in docs/security/CONTAINMENT-MATRIX.md.
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "linux")]
+mod containment {
+    //! Linux process-hardening primitives for the browser bridge.
+
+    use std::fs;
+    use std::io;
+    use std::os::raw::{c_int, c_ulong};
+
+    // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
+    const PR_GET_NO_NEW_PRIVS: c_int = 39; // Linux 4.10+
+    const PR_CAPBSET_READ: c_int = 23;
+
+    const REQUIRED_ZERO_CAP_FIELDS: &[&str] = &["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"];
+
+    unsafe extern "C" {
+        fn prctl(
+            option: c_int,
+            arg2: c_ulong,
+            arg3: c_ulong,
+            arg4: c_ulong,
+            arg5: c_ulong,
+        ) -> c_int;
+    }
+
+    pub(crate) fn parse_hex_cap_mask(raw: &str) -> Result<u64, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hexadecimal capability mask '{trimmed}'"));
+        }
+        u64::from_str_radix(trimmed, 16)
+            .map_err(|e| format!("failed to parse capability mask '{trimmed}': {e}"))
+    }
+
+    fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+        let prefix = format!("{name}:");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::trim))
+    }
+
+    pub(crate) fn verify_proc_status_hardening(status: &str) -> Result<(), String> {
+        let nnp = status_field(status, "NoNewPrivs")
+            .ok_or_else(|| "missing NoNewPrivs in /proc/self/status".to_string())?;
+        if nnp != "1" {
+            return Err(format!("NoNewPrivs is '{nnp}'; expected '1'"));
+        }
+
+        for &field in REQUIRED_ZERO_CAP_FIELDS {
+            let raw = status_field(status, field)
+                .ok_or_else(|| format!("missing {field} in /proc/self/status"))?;
+            let mask = parse_hex_cap_mask(raw)
+                .map_err(|e| format!("{field} in /proc/self/status: {e}"))?;
+            if mask != 0 {
+                return Err(format!(
+                    "{field} is 0x{mask:016x}; bridge must not have capabilities"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_cap_last_cap() -> Result<c_ulong, String> {
+        let raw = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+            .map_err(|e| format!("failed to read /proc/sys/kernel/cap_last_cap: {e}"))?;
+        let last = raw.trim().parse::<c_ulong>().map_err(|e| {
+            format!(
+                "invalid /proc/sys/kernel/cap_last_cap '{}': {e}",
+                raw.trim()
+            )
+        })?;
+        Ok(last)
+    }
+
+    /// Apply process hardening: re-assert no-new-privileges and verify that
+    /// all Linux capability sets (inheritable, permitted, effective, ambient,
+    /// and bounding) are empty.
+    /// Capability restrictions are established at the launcher or container
+    /// runtime boundary via `setpriv --bounding-set=-all --nnp --` (or
+    /// `--cap-drop=ALL`) before execve. This bridge process verifies every
+    /// capability set is empty; if any capability is present, hardening fails
+    /// and the bridge exits (fail closed).
+    pub fn apply_hardening() -> Result<(), String> {
+        // 1. Re-assert no_new_privileges (defense in depth; already set by
+        //    the Node launcher via setpriv --nnp).
+        // PR_GET_NO_NEW_PRIVS returns 1 if NNP is set, 0 if not, -1 on error.
+        let nnp = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        if nnp < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "prctl(PR_GET_NO_NEW_PRIVS) failed: {err} (errno={:?})",
+                err.raw_os_error()
+            ));
+        }
+        if nnp == 0 {
+            let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            if r < 0 {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {err} (errno={:?})",
+                    err.raw_os_error()
+                ));
+            }
+        }
+
+        // 2. Verify NoNewPrivs and all five capability masks via /proc/self/status.
+        let status = fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
+        verify_proc_status_hardening(&status)?;
+
+        // 3. Double-check the bounding set directly via prctl(PR_CAPBSET_READ)
+        //    for every capability defined by the running kernel.
+        let last_cap = read_cap_last_cap()?;
+        for cap in 0..=last_cap {
+            let present = unsafe { prctl(PR_CAPBSET_READ, cap, 0, 0, 0) };
+            if present < 0 {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "prctl(PR_CAPBSET_READ, cap {cap}) failed: {err} (errno={:?})",
+                    err.raw_os_error()
+                ));
+            }
+            if present == 1 {
+                return Err(format!(
+                    "capability {cap} retained in bounding set; bridge must not have capabilities"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod containment {
+    pub fn apply_hardening() -> Result<(), String> {
+        Ok(()) // Non-Linux: no-op
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Phase B: apply process hardening before reading any request.
+    // If hardening fails, exit immediately — fail closed.
+    containment::apply_hardening().unwrap_or_else(|e| {
+        eprintln!("bridge hardening failed: {e}");
+        std::process::exit(1);
+    });
+
     let stdin = io::stdin();
     let mut limited = stdin.lock().take((MAX_REQUEST_LINE + 1) as u64);
     let mut buf = Vec::new();
@@ -2684,5 +2845,48 @@ mod tests {
             0,
             "hits: {hits_map:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_hex_cap_masks_and_rejects_invalid_values() {
+        assert_eq!(containment::parse_hex_cap_mask("0000000000000000"), Ok(0));
+        assert_eq!(containment::parse_hex_cap_mask("0"), Ok(0));
+        assert_eq!(
+            containment::parse_hex_cap_mask("00000000a80425fb"),
+            Ok(0x0000_0000_a804_25fb)
+        );
+        assert!(containment::parse_hex_cap_mask("").is_err());
+        assert!(containment::parse_hex_cap_mask("0x0").is_err());
+        assert!(containment::parse_hex_cap_mask("not-hex").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verifies_all_five_capability_sets_and_no_new_privs() {
+        let hardened = "\
+NoNewPrivs:\t1
+CapInh:\t0000000000000000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+CapAmb:\t0000000000000000
+CapBnd:\t0000000000000000
+";
+        assert_eq!(containment::verify_proc_status_hardening(hardened), Ok(()));
+
+        for field in ["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"] {
+            let dirty = hardened.replace(
+                &format!("{field}:\t0000000000000000"),
+                &format!("{field}:\t0000000000000001"),
+            );
+            let err = containment::verify_proc_status_hardening(&dirty).unwrap_err();
+            assert!(err.contains(field), "expected {field} in error: {err}");
+        }
+
+        let no_nnp = hardened.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0");
+        assert!(containment::verify_proc_status_hardening(&no_nnp).is_err());
+
+        let missing = hardened.replace("CapAmb:\t0000000000000000\n", "");
+        assert!(containment::verify_proc_status_hardening(&missing).is_err());
     }
 }

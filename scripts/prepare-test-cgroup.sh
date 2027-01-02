@@ -39,6 +39,10 @@ if ! grep -qw memory /sys/fs/cgroup/cgroup.controllers; then
   echo "prepare-test-cgroup.sh: memory controller unavailable" >&2
   exit 1
 fi
+if ! grep -qw pids /sys/fs/cgroup/cgroup.controllers; then
+  echo "prepare-test-cgroup.sh: pids controller unavailable" >&2
+  exit 1
+fi
 if [[ ! "$PID" =~ ^[1-9][0-9]*$ || ! "$LABEL" =~ ^[a-zA-Z0-9_-]+$ ||
       ! "$BASE" =~ ^/sys/fs/cgroup/edgereader-tests[a-zA-Z0-9_-]*$ ]]; then
   echo "prepare-test-cgroup.sh: invalid pid, label or base" >&2
@@ -49,10 +53,16 @@ mkdir -p "$BASE"
 if ! grep -qw memory "$BASE/cgroup.subtree_control" 2>/dev/null; then
   echo "+memory" > "$BASE/cgroup.subtree_control"
 fi
+if ! grep -qw pids "$BASE/cgroup.subtree_control" 2>/dev/null; then
+  echo "+pids" > "$BASE/cgroup.subtree_control"
+fi
 
 mkdir -p "$BASE/$LABEL"
 if ! grep -qw memory "$BASE/$LABEL/cgroup.subtree_control" 2>/dev/null; then
   echo "+memory" > "$BASE/$LABEL/cgroup.subtree_control"
+fi
+if ! grep -qw pids "$BASE/$LABEL/cgroup.subtree_control" 2>/dev/null; then
+  echo "+pids" > "$BASE/$LABEL/cgroup.subtree_control"
 fi
 
 mkdir -p "$BASE/$LABEL/service"
