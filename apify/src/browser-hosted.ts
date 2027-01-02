@@ -194,6 +194,65 @@ function readFiniteLimit(path: string): number | null {
   return bytes;
 }
 
+interface CgroupMount {
+  mountPoint: string;
+  root: string;
+}
+
+/** Decode the \040-style escapes that the kernel uses in mountinfo fields. */
+function decodeMountField(value: string): string {
+  return value.replace(/\\([0-7]{3})/g, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+/**
+ * Read /proc/self/mountinfo and return the actual cgroup mount points for
+ * v2 and the v1 memory controller. Returns null fields when mountinfo is
+ * unavailable or the controller is not mounted; callers fall back to the
+ * historical /sys/fs/cgroup locations.
+ */
+function readCgroupMounts(): { v2: CgroupMount | null; v1Memory: CgroupMount | null } {
+  let v2: CgroupMount | null = null;
+  let v1Memory: CgroupMount | null = null;
+  try {
+    for (const rawLine of readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+      const line = rawLine.trim();
+      if (line === "") continue;
+      const sepIndex = line.indexOf(" - ");
+      if (sepIndex < 0) continue;
+      const left = line.slice(0, sepIndex).split(/\s+/);
+      const right = line.slice(sepIndex + 3).split(/\s+/);
+      if (left.length < 5 || right.length < 1) continue;
+      const root = decodeMountField(left[3] ?? "/");
+      const mountPoint = decodeMountField(left[4] ?? "");
+      const fsType = right[0] ?? "";
+      const superOpts = right.length >= 3 ? (right[2] ?? "") : "";
+      const mountOpts = left.length >= 6 ? (left[5] ?? "") : "";
+      if (mountPoint === "") continue;
+      if (fsType === "cgroup2") {
+        if (v2 === null) v2 = { mountPoint, root: root === "" ? "/" : root };
+      } else if (fsType === "cgroup") {
+        const opts = `${superOpts} ${mountOpts}`;
+        if (/\bmemory\b/.test(opts) && v1Memory === null) {
+          v1Memory = { mountPoint, root: root === "" ? "/" : root };
+        }
+      }
+    }
+  } catch {
+    // mountinfo unavailable: fall back to legacy locations below.
+  }
+  return { v2, v1Memory };
+}
+
+/** Strip the mount's root prefix from an own-cgroup relative path. */
+function relativeToMount(ownRel: string, mountRoot: string): string {
+  const root = mountRoot === "/" ? "" : mountRoot.replace(/\/+$/, "");
+  if (root !== "" && (ownRel === root || ownRel.startsWith(`${root}/`))) {
+    const rest = ownRel.slice(root.length);
+    return rest === "" ? "/" : rest;
+  }
+  return ownRel === "" ? "/" : ownRel;
+}
+
 function ownCgroupV2Path(): string | null {
   try {
     const line = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"));
@@ -235,28 +294,34 @@ function ancestorDirs(base: string, rel: string): string[] {
 
 /**
  * Read-only detection of the memory limit of the cgroup this process runs
- * in: cgroup v2 through the own-cgroup path or the mount root (private
- * versus host cgroup namespace), then cgroup v1. No cgroup file is written,
- * created or removed. Returns null when no finite limit can be detected —
- * callers must then require an explicit operator declaration.
+ * in. The actual cgroup mount points are resolved from /proc/self/mountinfo
+ * (falling back to /sys/fs/cgroup when mountinfo is unavailable) so that
+ * private cgroup namespaces and non-standard mount locations are handled.
+ * The hierarchy is walked from the own cgroup up to the mount root and the
+ * smallest finite limit is taken, because memory.max may be enforced by an
+ * ancestor rather than the leaf cgroup. No cgroup file is written, created
+ * or removed. Returns null when no finite limit can be detected.
  */
 export function detectOuterMemoryLimit(): { bytes: number; source: "cgroup-v2" | "cgroup-v1" } | null {
-  // cgroup v2: walk the hierarchy from the own cgroup up to the mount root and
-  // take the smallest finite limit, because memory.max may be enforced by an
-  // ancestor rather than the leaf cgroup.
+  const mounts = readCgroupMounts();
+  // cgroup v2.
+  const v2Mount = mounts.v2 ?? { mountPoint: CGROUP_MOUNT, root: "/" };
   const ownV2 = ownCgroupV2Path();
   if (ownV2 !== null) {
     let best: number | null = null;
-    for (const dir of ancestorDirs(CGROUP_MOUNT, ownV2)) {
+    const rel = relativeToMount(ownV2, v2Mount.root);
+    for (const dir of ancestorDirs(v2Mount.mountPoint, rel)) {
       const bytes = readFiniteLimit(join(dir, "memory.max"));
       if (bytes !== null && (best === null || bytes < best)) best = bytes;
     }
     if (best !== null) return { bytes: best, source: "cgroup-v2" };
   }
   // cgroup v1: same hierarchical walk over the memory controller.
+  const v1Mount = mounts.v1Memory ?? { mountPoint: join(CGROUP_MOUNT, "memory"), root: "/" };
   const ownV1 = ownCgroupV1MemoryPath();
-  const v1Base = join(CGROUP_MOUNT, "memory");
-  const v1Dirs = ownV1 === null ? [v1Base] : ancestorDirs(v1Base, ownV1);
+  const v1Dirs = ownV1 === null
+    ? [v1Mount.mountPoint]
+    : ancestorDirs(v1Mount.mountPoint, relativeToMount(ownV1, v1Mount.root));
   let bestV1: number | null = null;
   for (const dir of v1Dirs) {
     const bytes = readFiniteLimit(join(dir, "memory.limit_in_bytes"));
