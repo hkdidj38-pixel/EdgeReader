@@ -36,12 +36,11 @@ function fakeBinary(dir: string, name: string, body: string): string {
   if (!/^[a-z0-9-]+\.cjs$/.test(name)) throw new Error(`unsafe fixture name: ${name}`);
   const filePath = path.join(dir, name);
   if (path.dirname(filePath) !== dir) throw new Error("fixture path escaped its directory");
-  // nosemgrep -- validated: test fixture, mkdtemp dir and literal basename only.
+  // Validated: test fixture, mkdtemp dir and literal basename only.
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- test fixture in mkdtemp dir
-  fs.writeFileSync(filePath, `#!${process.execPath}\n${body}\n`);
-  // nosemgrep -- validated: test fixture, mkdtemp dir and literal basename only.
+  fs.writeFileSync(filePath, `#!${process.execPath}\n${body}\n`); // nosemgrep
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- test fixture in mkdtemp dir
-  fs.chmodSync(filePath, 0o755);
+  fs.chmodSync(filePath, 0o755); // nosemgrep
   return filePath;
 }
 
