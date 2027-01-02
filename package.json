@@ -22,7 +22,7 @@
     "build": "npm run build --prefix apify"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "cheerio": "file:vendor/cheerio-1.2.0-patched.tgz",
     "hono": "^4.0.0",
     "zod": "^4.5.0"
