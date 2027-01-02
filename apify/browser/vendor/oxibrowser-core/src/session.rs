@@ -550,12 +550,12 @@ fn handle_fetch_requests(
             match fetch_rx.try_recv() {
                 Ok(request) => {
                     // Mark in-flight before spawning — a NetworkIdle observer
-                    // may read the counter at any moment.
-                    in_flight.fetch_add(1, Ordering::Relaxed);
+                    // may read the counter at any moment. The RAII guard owns
+                    // the decrement, including task cancellation and panics.
+                    let in_flight_guard = InFlightGuard::new(in_flight.clone());
 
                     let http_client = http_client.clone();
                     let response_tx = response_tx.clone();
-                    let in_flight = in_flight.clone();
                     let event_tx = event_tx.clone();
                     let offline = offline.clone();
                     let network_log = network_log.clone();
@@ -564,6 +564,7 @@ fn handle_fetch_requests(
                     // Spawn an independent task per request so concurrent
                     // fetches run in parallel (Phase 3), not one-at-a-time.
                     tokio::spawn(async move {
+                        let _in_flight_guard = in_flight_guard;
                         let id = request.id;
                         let method = request.method;
                         let headers = request.headers;
@@ -628,7 +629,6 @@ fn handle_fetch_requests(
                                 body: String::new(),
                                 error: Some("offline".to_string()),
                             });
-                            in_flight.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
 
@@ -643,7 +643,6 @@ fn handle_fetch_requests(
                                 body: String::new(),
                                 error: Some("invalid URL".to_string()),
                             });
-                            in_flight.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
 
@@ -654,7 +653,6 @@ fn handle_fetch_requests(
                             InterceptDecision::Respond(msg) => {
                                 fail_record(&network_log, Some(msg.status));
                                 let _ = response_tx.send(msg);
-                                in_flight.fetch_sub(1, Ordering::Relaxed);
                                 return;
                             }
                             InterceptDecision::Proceed {
@@ -711,7 +709,6 @@ fn handle_fetch_requests(
                                             body: String::new(),
                                             error: Some(format!("failed to read body: {}", e)),
                                         });
-                                        in_flight.fetch_sub(1, Ordering::Relaxed);
                                         return;
                                     }
                                 };
@@ -736,7 +733,6 @@ fn handle_fetch_requests(
                                     body,
                                     error: None,
                                 });
-                                in_flight.fetch_sub(1, Ordering::Relaxed);
                             }
                             Err(e) => {
                                 fail_record(&network_log, None);
@@ -749,7 +745,6 @@ fn handle_fetch_requests(
                                     body: String::new(),
                                     error: Some(e.to_string()),
                                 });
-                                in_flight.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
                     });
@@ -2432,9 +2427,23 @@ impl Session {
             .unwrap_or_default();
         match self.js_runtime.dom_snapshot(&url).await {
             Ok(s) => Ok(Some(s)),
-            Err(CoreError::ScreenshotError(_)) => Ok(None),
+            Err(CoreError::ScreenshotError(_)) => {
+                if self.js_runtime.dom_budget_exceeded() {
+                    Err(CoreError::JsRuntimeLimit(
+                        "DOM construction budget exceeded".to_string(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
             Err(e) => Err(e),
         }
+    }
+
+    /// Drain available JS work and report remaining async operations for the
+    /// main frame (used by the bridge to wait for promise/fetch chains).
+    pub async fn pump_pending(&mut self) -> Result<usize> {
+        self.js_runtime.pump_pending().await
     }
 
     /// Wait for a CSS selector to match an element in the current page.
@@ -4491,5 +4500,38 @@ mod tests {
             "JS request headers forwarded to the log, got: {:?}",
             fetch_record.request_headers
         );
+    }
+
+    #[tokio::test]
+    async fn in_flight_counter_is_released_when_fetch_task_is_cancelled() {
+        let session = make_session().await;
+        let counter = session.in_flight_counter_handle_for_test();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let guard = InFlightGuard::new(counter.clone());
+        let task = tokio::spawn(async move {
+            let _held = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err());
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_counter_is_released_when_fetch_task_panics() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let guard = InFlightGuard::new(counter.clone());
+        let task = tokio::spawn(async move {
+            let _held = guard;
+            panic!("simulated fetch task panic");
+        });
+        assert!(task.await.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }

@@ -102,13 +102,19 @@ jobs:
             apify/browser/vendor/oxibrowser-core/src/session.rs \
             2>&1 | tee rustfmt-vendor.log
           vendor_status=$?
-          if [ "$bridge_status" -ne 0 ] || [ "$vendor_status" -ne 0 ]; then exit 1; fi
+          rustfmt --check --edition 2024 --config skip_children=true \
+            apify/tests/fixtures/rust-hosted-probe/src/main.rs 2>&1 | tee rustfmt-probe.log
+          probe_fmt_status=$?
+          if [ "$bridge_status" -ne 0 ] || [ "$vendor_status" -ne 0 ] || [ "$probe_fmt_status" -ne 0 ]; then exit 1; fi
       - name: Rust Clippy (locked, all bridge targets)
         run: |
           set -o pipefail
           cargo clippy --locked --manifest-path apify/browser/Cargo.toml --all-targets -- -D warnings 2>&1 | tee rust-clippy.log
+          cargo clippy --locked --manifest-path apify/tests/fixtures/rust-hosted-probe/Cargo.toml --all-targets -- -D warnings 2>&1 | tee -a rust-clippy.log
       - name: Build browser bridge (locked)
         run: cargo build --release --locked --manifest-path apify/browser/Cargo.toml
+      - name: Build hosted Rust probe (locked)
+        run: cargo build --release --locked --manifest-path apify/tests/fixtures/rust-hosted-probe/Cargo.toml
       - name: Rust bridge tests (locked, actual binary tests)
         run: |
           set -o pipefail
@@ -119,13 +125,50 @@ jobs:
           test -x "$EDGEREADER_BROWSER_BINARY"
           test -f /sys/fs/cgroup/cgroup.controllers
           grep -qw memory /sys/fs/cgroup/cgroup.controllers
+          grep -qw pids /sys/fs/cgroup/cgroup.controllers
           sudo -n true
-          npm --prefix apify test 2>&1 | tee apify-test.log
-          (cd apify && ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json) 2>&1 | tee browser-security-test.log
+          CGROUP_ROOT="/sys/fs/cgroup/edgereader-tests/ci-actor"
+          sudo -n bash scripts/prepare-test-cgroup.sh "$$" ci-actor /sys/fs/cgroup/edgereader-tests
+          SETPRIV="$(command -v setpriv)"
+          NODE_BIN="$(command -v node)"
+          NPM_BIN="$(command -v npm)"
+          RUNNER_UID="$(id -u)"
+          RUNNER_GID="$(id -g)"
+          PATH_VAL="$PATH"
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            grep -qx '0::/edgereader-tests/ci-actor/service' /proc/self/cgroup
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            env PATH="$PATH_VAL" HOME="$HOME" \
+              EDGEREADER_BROWSER_BINARY="$EDGEREADER_BROWSER_BINARY" \
+              EDGEREADER_HOSTED_PROBE_BINARY="$EDGEREADER_HOSTED_PROBE_BINARY" \
+              EDGEREADER_REQUIRE_HOSTED_PROBE=1 \
+              EDGEREADER_REQUIRE_BROWSER_SECURITY=1 \
+              EDGEREADER_BROWSER_ENFORCE_CAPS=1 \
+              EDGEREADER_TEST_CGROUP_ROOT="$CGROUP_ROOT" \
+            "$NPM_BIN" --prefix apify test 2>&1 | tee apify-test.log
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            env PATH="$PATH_VAL" HOME="$HOME" \
+              EDGEREADER_BROWSER_BINARY="$EDGEREADER_BROWSER_BINARY" \
+              EDGEREADER_REQUIRE_BROWSER_SECURITY=1 \
+              EDGEREADER_BROWSER_ENFORCE_CAPS=1 \
+              EDGEREADER_TEST_CGROUP_ROOT="$CGROUP_ROOT" \
+            bash -c 'cd apify && "$1" ./node_modules/.bin/vitest run tests/browser-security.test.ts --reporter=json --outputFile=../browser-security-results.json' _ "$NODE_BIN" 2>&1 | tee browser-security-test.log
           node scripts/assert-browser-security-results.mjs browser-security-results.json
+          sudo -n "$SETPRIV" --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+            --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups --nnp -- \
+            env PATH="$PATH_VAL" HOME="$HOME" \
+              EDGEREADER_HOSTED_PROBE_BINARY="$EDGEREADER_HOSTED_PROBE_BINARY" \
+              EDGEREADER_REQUIRE_HOSTED_PROBE=1 \
+            bash -c 'cd apify && "$1" ./node_modules/.bin/vitest run tests/browser-hosted-rust.test.ts --reporter=json --outputFile=../hosted-probe-results.json' _ "$NODE_BIN" 2>&1 | tee hosted-probe-test.log
+          node scripts/assert-hosted-probe-results.mjs hosted-probe-results.json
         env:
           EDGEREADER_BROWSER_BINARY: ${{ github.workspace }}/apify/browser/target/release/edgereader-browser
+          EDGEREADER_HOSTED_PROBE_BINARY: ${{ github.workspace }}/apify/tests/fixtures/rust-hosted-probe/target/release/edgereader-hosted-probe
           EDGEREADER_REQUIRE_BROWSER_SECURITY: "1"
+          EDGEREADER_REQUIRE_HOSTED_PROBE: "1"
       - name: Record tested bridge binary digest
         if: always()
         run: |
@@ -138,6 +181,18 @@ jobs:
           sha256sum "$BINARY" | tee bridge-binary-digest.log
           DIGEST="$(sha256sum "$BINARY" | cut -d' ' -f1)"
           echo "::notice title=CI-EVIDENCE bridge binary digest::edgereader-browser sha256:${DIGEST} (commit ${{ github.sha }})"
+      - name: Record tested hosted probe digest
+        if: always()
+        run: |
+          set -o pipefail
+          PROBE="apify/tests/fixtures/rust-hosted-probe/target/release/edgereader-hosted-probe"
+          if [ ! -x "$PROBE" ]; then
+            echo "hosted probe absent; no digest recorded" | tee hosted-probe-digest.log
+            exit 1
+          fi
+          sha256sum "$PROBE" | tee hosted-probe-digest.log
+          DIGEST="$(sha256sum "$PROBE" | cut -d' ' -f1)"
+          echo "::notice title=CI-EVIDENCE hosted probe digest::edgereader-hosted-probe sha256:${DIGEST} (commit ${{ github.sha }})"
       - run: npm --prefix apify run build
       # Test logs as artifacts: raw job logs are not fetchable from every
       # sandbox (blob-storage redirect), but artifacts come via the API.
@@ -150,12 +205,16 @@ jobs:
             vendor-check.log
             rustfmt-bridge.log
             rustfmt-vendor.log
+            rustfmt-probe.log
             rust-clippy.log
             rust-test.log
             apify-test.log
             browser-security-test.log
             browser-security-results.json
+            hosted-probe-test.log
+            hosted-probe-results.json
             bridge-binary-digest.log
+            hosted-probe-digest.log
           if-no-files-found: ignore
       # Annotations survive restricted sandboxes: job logs and artifact
       # downloads both redirect to blob hosts some sandboxes cannot reach,
@@ -191,6 +250,9 @@ jobs:
           if [ -f bridge-binary-digest.log ]; then
             echo "::notice title=CI-EVIDENCE bridge binary digest::$(cat bridge-binary-digest.log)"
           fi
+          if [ -f hosted-probe-digest.log ]; then
+            echo "::notice title=CI-EVIDENCE hosted probe digest::$(cat hosted-probe-digest.log)"
+          fi
 
   actor-image:
     name: Actor container build
@@ -208,7 +270,7 @@ jobs:
           docker build -f apify/Dockerfile.hybrid -t edgereader-hybrid:test .
           test "$(docker image inspect edgereader-hybrid:test --format '{{json .Config.Cmd}}')" = '["node","dist/main-hybrid.js"]'
           docker run --rm --entrypoint sh edgereader-hybrid:test -c 'ldd /usr/local/bin/edgereader-browser > /tmp/bridge-ldd 2>&1; cat /tmp/bridge-ldd; ! grep -q "not found" /tmp/bridge-ldd'
-          docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1)"
+          docker run --rm --entrypoint node edgereader-hybrid:test -e "const fs=require('fs'); for (const p of ['/app/dist/main-hybrid.js','/usr/local/bin/edgereader-browser']) if (!fs.existsSync(p)) process.exit(1); if (fs.existsSync('/usr/local/lib/node_modules/npm')) process.exit(1); for (const candidates of [['/usr/bin/setpriv','/bin/setpriv'],['/usr/bin/prlimit','/bin/prlimit'],['/usr/bin/unshare','/bin/unshare']]) { const hit = candidates.find(p => fs.existsSync(p) && fs.realpathSync(p) !== '/bin/busybox'); if (!hit) { console.error('missing util-linux launcher facility', candidates); process.exit(1); } console.log('launcher facility ok:', hit); }"
 
       - name: Default build is the static-only image (F8)
         run: |
@@ -250,10 +312,32 @@ jobs:
           fi
           grep -q 'hybrid-config-invalid' ci-hybrid-undelegated.log
           test ! -e ci-out/datasets/default/000000001.json
+      - name: Hosted hybrid startup without cgroup delegation (experimental)
+        run: |
+          set -euo pipefail
+          printf '%s' '{"urls":["http://127.0.0.1:9/x"],"mode":"hybrid"}' > ci-INPUT-hosted.json
+          rm -rf ci-hosted-out && mkdir -p ci-hosted-out && chmod 777 ci-hosted-out
+          docker run --rm --memory=512m \
+            -e EDGEREADER_BROWSER_ENABLED=1 \
+            -e EDGEREADER_BROWSER_ALLOWED_HOSTS=example.com \
+            -e EDGEREADER_BROWSER_ISOLATION=hosted-container \
+            -e EDGEREADER_BROWSER_HOSTED_MEMORY_LIMIT_MIB=512 \
+            -v "$PWD/ci-INPUT-hosted.json:/app/INPUT.json:ro" \
+            -v "$PWD/ci-hosted-out:/app/storage" \
+            edgereader-hybrid:test > ci-hosted-start.log 2>&1
+          grep -q 'hybrid-hosted-container' ci-hosted-start.log
+          test -e ci-hosted-out/datasets/default/000000001.json
+          echo "hosted-container image startup OK without delegation"
       - name: Bridge binary present and allowlist-denying inside image
         run: |
           set -euo pipefail
-          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test)"
+          # Fail closed when bounding set is non-empty (default Docker caps).
+          if printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --entrypoint edgereader-browser edgereader-hybrid:test > ci-bridge-nocapdrop.log 2>&1; then
+            echo "Bridge unexpectedly succeeded without --cap-drop=ALL"; exit 1
+          fi
+          grep -q 'bridge hardening failed: CapBnd' ci-bridge-nocapdrop.log
+          # Succeed with allowlist denial when all capabilities are dropped and NNP is set.
+          out="$(printf '%s\n' '{"version":1,"url":"http://93.184.216.34/x","timeoutMs":2000,"maxResponseBytes":1048576,"maxSerializedBytes":1048576,"maxDomNodes":20000,"maxDepth":512,"allowedHosts":["127.0.0.1"]}' | docker run --rm -i --memory=256m --cap-drop=ALL --security-opt no-new-privileges --entrypoint edgereader-browser edgereader-hybrid:test)"
           echo "$out"
           grep -q 'POLICY_DENIED' <<<"$out"
       - name: Adversarial hybrid container tests
@@ -311,3 +395,17 @@ jobs:
           curl -fsS -H 'X-Api-Key: ci-server-key' http://127.0.0.1:4321/v1/capabilities | grep -q '"post_forms":"disabled"'
           curl -fsS http://127.0.0.1:4321/openapi.json | grep -q '"/v1/open"'
           echo "server-mode container OK under 256m"
+      - name: Record tested image digests
+        if: always()
+        run: |
+          set -o pipefail
+          : > image-digests.log
+          for img in edgereader-hybrid:test edgereader-default:test edgereader-static-only:test; do
+            ID="$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null || true)"
+            if [ -z "$ID" ]; then
+              echo "$img digest not available" | tee -a image-digests.log
+              exit 1
+            fi
+            echo "$img $ID" | tee -a image-digests.log
+            echo "::notice title=CI-EVIDENCE image digest::${img} ${ID} (commit ${{ github.sha }})"
+          done

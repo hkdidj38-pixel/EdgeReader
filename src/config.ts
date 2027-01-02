@@ -67,7 +67,7 @@ export interface Env {
   /** Hybrid profile: server-injected browser fallback (see BrowserFallback). */
   browserFallback?: BrowserFallback;
   /** Isolation behind browserFallback, for accurate capability reporting. */
-  hybridIsolation?: "cgroup_v2" | null;
+  hybridIsolation?: "cgroup_v2" | "hosted-container" | null;
   /** False after a containment cleanup failure. */
   hybridReady?: () => boolean;
 }

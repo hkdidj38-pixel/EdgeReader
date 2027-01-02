@@ -62,7 +62,9 @@ async function runServer(): Promise<void> {
   await runServerMode({
     extraEnv: {
       browserFallback: createBrowserFallback({ ...createDefaultRouterDeps(), browserGate: gate }),
-      hybridIsolation: "cgroup_v2",
+      // Report the profile actually in force; never claim strict cgroup
+      // containment for the experimental hosted-container profile.
+      hybridIsolation: gate.isolation.mode === "hosted-container" ? "hosted-container" : "cgroup_v2",
       hybridReady: browserContainmentHealthy,
     },
   });

@@ -51,6 +51,35 @@ impl TokioJobQueue {
             .collect()
     }
 
+    /// Pop at most `limit` due timers. Timers are sorted by deadline, so due
+    /// entries form a prefix. Bounded so a timer storm cannot monopolize the
+    /// JS thread past the caller's settle deadline.
+    pub fn pop_due_timers_bounded(&self, limit: usize) -> Vec<TimerEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut timers = self.timers.borrow_mut();
+        let mut due_count = 0usize;
+        for timer in timers.iter() {
+            if timer.deadline > now || due_count == limit {
+                break;
+            }
+            due_count += 1;
+        }
+        timers.drain(..due_count).collect()
+    }
+
+    /// Put unprocessed due timers back into the deadline-ordered schedule.
+    pub fn requeue_timers(&self, entries: Vec<TimerEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut timers = self.timers.borrow_mut();
+        timers.extend(entries);
+        timers.sort_by_key(|t| t.deadline);
+    }
+
     /// Schedule a new timer. Returns the timer ID.
     pub fn schedule_timer(
         &self,

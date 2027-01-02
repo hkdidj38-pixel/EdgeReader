@@ -35,7 +35,7 @@
 //! listener (loopback proxy only), no daemon: one request, then exit.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -499,13 +499,15 @@ impl AttemptNetworkBudget {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// Reserve `amount` from `counter` without ever wrapping. The check uses
+    /// subtraction, so `current + amount` cannot overflow.
     fn reserve(counter: &AtomicUsize, max: usize, amount: usize) -> bool {
         let mut current = counter.load(Ordering::SeqCst);
         loop {
-            let next = current.saturating_add(amount);
-            if next > max {
+            if amount > max.saturating_sub(current) {
                 return false;
             }
+            let next = current + amount;
             match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
@@ -517,17 +519,11 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
-        let request = self
-            .requests
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        if request > self.max_requests {
+        if !Self::reserve(&self.requests, self.max_requests, 1) {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
-        let active = self.concurrent.fetch_add(1, Ordering::SeqCst);
-        if active >= self.max_concurrent {
-            self.concurrent.fetch_sub(1, Ordering::SeqCst);
+        if !Self::reserve(&self.concurrent, self.max_concurrent, 1) {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
@@ -538,15 +534,9 @@ impl AttemptNetworkBudget {
         if !self.check_deadline() || self.failure.load(Ordering::SeqCst) != FAILURE_NONE {
             return false;
         }
-        let request = self
-            .requests
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        let redirect = self
-            .redirects
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        if request > self.max_requests || redirect > self.max_redirects {
+        if !Self::reserve(&self.requests, self.max_requests, 1)
+            || !Self::reserve(&self.redirects, self.max_redirects, 1)
+        {
             self.fail(FAILURE_RESOURCE_LIMIT);
             return false;
         }
@@ -798,20 +788,53 @@ async fn resolve_proxy_destination_with(
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
-        let port = rest[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(default_port);
+        // Bracketed authorities must be a valid IPv6 literal; no nested
+        // brackets, empty host, or trailing junk.
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let digits = tail.strip_prefix(':')?;
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()?
+        };
         return Some((host.to_string(), port));
     }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
     match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+        Some((host, port)) => {
+            // Reject bare IPv6 (multiple colons), missing host, missing port,
+            // and non-numeric/junk ports instead of treating the whole
+            // authority as a hostname with the default port.
+            if host.is_empty()
+                || host.contains(':')
+                || host.chars().any(|c| c.is_whitespace())
+                || port.is_empty()
+                || !port.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
             Some((host.to_string(), port.parse().ok()?))
         }
-        _ => Some((authority.to_string(), default_port)),
+        None => {
+            if authority.chars().any(|c| c.is_whitespace()) {
+                return None;
+            }
+            Some((authority.to_string(), default_port))
+        }
     }
 }
 
@@ -1183,28 +1206,28 @@ const VOID_ELEMENTS: &[&str] = &[
 ];
 
 fn escaped_text_len(s: &str) -> usize {
-    let mut extra = 0;
+    let mut extra = 0usize;
     for c in s.chars() {
         match c {
-            '&' => extra += 4,
-            '<' | '>' => extra += 3,
+            '&' => extra = extra.saturating_add(4),
+            '<' | '>' => extra = extra.saturating_add(3),
             _ => {}
         }
     }
-    s.len() + extra
+    s.len().saturating_add(extra)
 }
 
 fn escaped_attr_len(s: &str) -> usize {
-    let mut extra = 0;
+    let mut extra = 0usize;
     for c in s.chars() {
         match c {
-            '&' => extra += 4,
-            '"' => extra += 5,
-            '<' | '>' => extra += 3,
+            '&' => extra = extra.saturating_add(4),
+            '"' => extra = extra.saturating_add(5),
+            '<' | '>' => extra = extra.saturating_add(3),
             _ => {}
         }
     }
-    s.len() + extra
+    s.len().saturating_add(extra)
 }
 
 fn escape_into(s: &str, out: &mut String, attr: bool) {
@@ -1229,6 +1252,10 @@ enum Action {
 /// but checking byte/node/depth budgets *before* appending each segment, so
 /// output construction is stopped at the ceiling instead of truncated after
 /// an unbounded serialization.
+fn fits_in_budget(current: usize, need: usize, max: usize) -> bool {
+    current.checked_add(need).is_some_and(|total| total <= max)
+}
+
 fn serialize_bounded(
     snapshot: &DomSnapshot,
     max_bytes: usize,
@@ -1242,7 +1269,7 @@ fn serialize_bounded(
         match action {
             Action::Close(tag) => {
                 let seg = format!("</{}>", tag);
-                if buf.len() + seg.len() > max_bytes {
+                if !fits_in_budget(buf.len(), seg.len(), max_bytes) {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
                 buf.push_str(&seg);
@@ -1251,26 +1278,37 @@ fn serialize_bounded(
                 if depth > max_depth {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
-                elements += 1;
+                elements = elements.checked_add(1).ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                 if elements > max_nodes {
                     return Err("RESOURCE_LIMIT_EXCEEDED");
                 }
+                // A dangling node reference means the snapshot is incomplete.
+                // Never serve a partially serialized DOM as success.
                 let Some(node) = snapshot.nodes.get(&id) else {
-                    continue;
+                    return Err("SERIALIZE_FAILED");
                 };
+                let child_depth = depth.checked_add(1).ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                 match node.node_type {
                     1 => {
                         // Compute the open-tag length before allocating it.
                         let mut attrs: Vec<(&String, &String)> = node.attributes.iter().collect();
                         attrs.sort_by(|a, b| a.0.cmp(b.0));
-                        let mut open_len = 1 + node.tag.len() + 1;
+                        let mut open_len = 1usize
+                            .checked_add(node.tag.len())
+                            .and_then(|n| n.checked_add(1))
+                            .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                         for (name, value) in &attrs {
-                            open_len += 1 + name.len();
+                            open_len = open_len
+                                .checked_add(1 + name.len())
+                                .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                             if !value.is_empty() {
-                                open_len += 3 + escaped_attr_len(value);
+                                open_len = open_len
+                                    .checked_add(3)
+                                    .and_then(|n| n.checked_add(escaped_attr_len(value)))
+                                    .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
                             }
                         }
-                        if buf.len() + open_len > max_bytes {
+                        if !fits_in_budget(buf.len(), open_len, max_bytes) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         buf.push('<');
@@ -1290,19 +1328,25 @@ fn serialize_bounded(
                         } else {
                             stack.push(Action::Close(node.tag.clone()));
                             for &child in node.children.iter().rev() {
-                                stack.push(Action::Enter(child, depth + 1));
+                                stack.push(Action::Enter(child, child_depth));
                             }
                         }
                     }
                     3 => {
-                        if buf.len() + escaped_text_len(&node.text_content) > max_bytes {
+                        if !fits_in_budget(
+                            buf.len(),
+                            escaped_text_len(&node.text_content),
+                            max_bytes,
+                        ) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         escape_into(&node.text_content, &mut buf, false);
                     }
                     8 => {
-                        let need = 7 + node.text_content.len();
-                        if buf.len() + need > max_bytes {
+                        let need = 7usize
+                            .checked_add(node.text_content.len())
+                            .ok_or("RESOURCE_LIMIT_EXCEEDED")?;
+                        if !fits_in_budget(buf.len(), need, max_bytes) {
                             return Err("RESOURCE_LIMIT_EXCEEDED");
                         }
                         buf.push_str("<!--");
@@ -1311,7 +1355,7 @@ fn serialize_bounded(
                     }
                     _ => {
                         for &child in node.children.iter().rev() {
-                            stack.push(Action::Enter(child, depth + 1));
+                            stack.push(Action::Enter(child, child_depth));
                         }
                     }
                 }
@@ -1424,12 +1468,21 @@ async fn run(req: Request) -> String {
                 .navigate(parsed.as_str())
                 .await
                 .map_err(|e| budget.code().unwrap_or_else(|| map_core_error(&e)))?;
-            // Observe asynchronous fetch/XHR tasks started by page scripts before
-            // deciding success. A quiet window prevents pending resource-budget
-            // failures from racing the DOM snapshot/serialization response.
+            // Observe asynchronous JS work before deciding success. Pump the JS
+            // event loop so promise continuations and fetch/XHR responses run;
+            // otherwise a chained fetch stops silently when in-flight reaches 0
+            // (nondeterministic 126-vs-128 completion). Only call it quiet when
+            // the JS queue and the network ledger are both idle.
             let mut quiet_since = None;
             loop {
-                if guard.in_flight_requests() == 0 {
+                let pending = guard
+                    .pump_pending()
+                    .await
+                    .map_err(|e| budget.code().unwrap_or_else(|| map_core_error(&e)))?;
+                if let Some(code) = budget.code() {
+                    return Err(code);
+                }
+                if pending == 0 && guard.in_flight_requests() == 0 {
                     let since = quiet_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= Duration::from_millis(250) {
                         break;
@@ -1525,8 +1578,142 @@ async fn run(req: Request) -> String {
 // backtrace only), so heap isolation is: deadline + RSS monitor +
 // container cgroup. See cycle-5 findings.
 
+// ---------------------------------------------------------------------------
+// Phase B: process hardening (capability verification, no-new-privileges) for
+// the bridge. Inline FFI declarations avoid adding crate dependencies
+// (Cargo.lock is locked; --locked builds fail on new dependencies). These
+// run at the very start of main(), before any request is read or any socket
+// is opened. If any hardening step fails, the bridge exits immediately
+// (fail closed).
+//
+// Seccomp BPF filtering is intentionally NOT implemented here: constructing
+// a correct sock_fprog by hand requires runtime verification that is only
+// possible in CI with a Rust toolchain. The Node launcher already enforces
+// no-new-privileges via setpriv --nnp. Seccomp is tracked as a CI-only
+// requirement in docs/security/CONTAINMENT-MATRIX.md.
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "linux")]
+mod containment {
+    //! Linux process-hardening primitives for the browser bridge.
+
+    use std::fs;
+    use std::io;
+    use std::os::raw::{c_int, c_ulong};
+
+    // --- prctl constants (Linux kernel uapi/linux/prctl.h) ---
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
+
+    const REQUIRED_ZERO_CAP_FIELDS: &[&str] = &["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"];
+
+    unsafe extern "C" {
+        fn prctl(
+            option: c_int,
+            arg2: c_ulong,
+            arg3: c_ulong,
+            arg4: c_ulong,
+            arg5: c_ulong,
+        ) -> c_int;
+    }
+
+    pub(crate) fn parse_hex_cap_mask(raw: &str) -> Result<u64, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hexadecimal capability mask '{trimmed}'"));
+        }
+        u64::from_str_radix(trimmed, 16)
+            .map_err(|e| format!("failed to parse capability mask '{trimmed}': {e}"))
+    }
+
+    fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+        let prefix = format!("{name}:");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::trim))
+    }
+
+    pub(crate) fn verify_proc_status_hardening(status: &str) -> Result<(), String> {
+        let nnp = status_field(status, "NoNewPrivs")
+            .ok_or_else(|| "missing NoNewPrivs in /proc/self/status".to_string())?;
+        if nnp != "1" {
+            return Err(format!("NoNewPrivs is '{nnp}'; expected '1'"));
+        }
+
+        for &field in REQUIRED_ZERO_CAP_FIELDS {
+            let raw = status_field(status, field)
+                .ok_or_else(|| format!("missing {field} in /proc/self/status"))?;
+            let mask = parse_hex_cap_mask(raw)
+                .map_err(|e| format!("{field} in /proc/self/status: {e}"))?;
+            if mask != 0 {
+                return Err(format!(
+                    "{field} is 0x{mask:016x}; bridge must not have capabilities"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply process hardening: re-assert no-new-privileges and verify that
+    /// all Linux capability sets (inheritable, permitted, effective, ambient,
+    /// and bounding) are empty.
+    /// Capability restrictions are established at the launcher or container
+    /// runtime boundary via `setpriv --bounding-set=-all --nnp --` (or
+    /// `--cap-drop=ALL`) before execve. This bridge process verifies every
+    /// capability set is empty; if any capability is present, hardening fails
+    /// and the bridge exits (fail closed).
+    pub fn apply_hardening() -> Result<(), String> {
+        // 1. Re-assert no_new_privileges (defense in depth; already set by
+        //    the Node launcher via setpriv --nnp). Read the state from
+        //    /proc/self/status so the only unsafe FFI call is the setter.
+        let status_before = fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
+        let nnp = status_field(&status_before, "NoNewPrivs")
+            .ok_or_else(|| "missing NoNewPrivs in /proc/self/status".to_string())?;
+        if nnp != "1" {
+            if nnp != "0" {
+                return Err(format!("invalid NoNewPrivs value '{nnp}'"));
+            }
+            // SAFETY: prctl is a variadic Linux syscall wrapper. PR_SET_NO_NEW_PRIVS
+            // takes one unsigned long argument (1) and ignores the remaining three
+            // variadic arguments. The call only sets an irreversible per-process flag
+            // that restricts privilege gains; it reads and writes no memory. The
+            // return value is checked and errno is read immediately on failure.
+            // nosemgrep -- intentional FFI: SAFETY invariants documented above.
+            let r = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            if r < 0 {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {err} (errno={:?})",
+                    err.raw_os_error()
+                ));
+            }
+        }
+
+        // 2. Verify NoNewPrivs and all five capability masks via /proc/self/status.
+        //    CapBnd is the kernel's authoritative bounding-set bitmask, so it
+        //    covers capabilities up to the running kernel's cap_last_cap.
+        let status = fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
+        verify_proc_status_hardening(&status)?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod containment {
+    pub fn apply_hardening() -> Result<(), String> {
+        Ok(()) // Non-Linux: no-op
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Phase B: apply process hardening before reading any request.
+    // If hardening fails, exit immediately — fail closed.
+    containment::apply_hardening().unwrap_or_else(|e| {
+        eprintln!("bridge hardening failed: {e}");
+        std::process::exit(1);
+    });
+
     let stdin = io::stdin();
     let mut limited = stdin.lock().take((MAX_REQUEST_LINE + 1) as u64);
     let mut buf = Vec::new();
@@ -1618,6 +1805,56 @@ mod tests {
         let budget = AttemptNetworkBudget::new(Duration::ZERO, 1024);
         assert!(!budget.begin_request());
         assert_eq!(budget.code(), Some("TIMEOUT"));
+    }
+
+    #[test]
+    fn parse_authority_rejects_malformed_ipv6_and_port_forms() {
+        assert_eq!(
+            parse_authority("[::1]:8443", 443),
+            Some(("::1".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_authority("[::1]", 443),
+            Some(("::1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_authority("[2001:db8::1]:443", 443),
+            Some(("2001:db8::1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_authority("example.com:8080", 443),
+            Some(("example.com".to_string(), 8080))
+        );
+        assert_eq!(
+            parse_authority("example.com", 443),
+            Some(("example.com".to_string(), 443))
+        );
+        for bad in [
+            "",
+            "[]",
+            "[]:443",
+            "[::1",
+            "[::1]junk",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:80x",
+            "[::1]:99999",
+            "[[::1]]",
+            "[not-ipv6]:443",
+            "2001:db8::1",
+            "::1",
+            "example.com:abc",
+            ":443",
+            "example.com:",
+            "[::1]]:443",
+            "[::1]:443:extra",
+        ] {
+            assert_eq!(
+                parse_authority(bad, 443),
+                None,
+                "expected malformed authority rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1733,6 +1970,185 @@ mod tests {
         );
         let (html, _) = serialize_bounded(&snap, 1024, 100, 16).unwrap();
         assert_eq!(html, "<input disabled>");
+    }
+
+    #[test]
+    fn dangling_snapshot_node_is_not_reported_as_success() {
+        let snap = snapshot(vec![elem(1, "div", vec![], vec![2, 999])], 1);
+        assert_eq!(
+            serialize_bounded(&snap, 1024, 100, 16),
+            Err("SERIALIZE_FAILED")
+        );
+    }
+
+    #[test]
+    fn attempt_budget_rejects_counters_at_usize_max_without_wrapping() {
+        let mut budget = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        {
+            let inner = Arc::get_mut(&mut budget).unwrap();
+            inner.max_requests = usize::MAX;
+            inner.requests = AtomicUsize::new(usize::MAX);
+        }
+        assert!(!budget.begin_request());
+        assert_eq!(budget.code(), Some("RESOURCE_LIMIT_EXCEEDED"));
+        assert_eq!(
+            Arc::get_mut(&mut budget)
+                .unwrap()
+                .requests
+                .load(Ordering::SeqCst),
+            usize::MAX
+        );
+
+        let mut concurrent = AttemptNetworkBudget::new(Duration::from_secs(5), 1024);
+        {
+            let inner = Arc::get_mut(&mut concurrent).unwrap();
+            inner.max_requests = usize::MAX;
+            inner.max_concurrent = usize::MAX;
+            inner.concurrent = AtomicUsize::new(usize::MAX);
+        }
+        assert!(!concurrent.begin_request());
+        assert_eq!(
+            Arc::get_mut(&mut concurrent)
+                .unwrap()
+                .concurrent
+                .load(Ordering::SeqCst),
+            usize::MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_fetch_work_completes_deterministically_before_snapshot() {
+        use std::sync::atomic::AtomicUsize as StdAtomicUsize;
+        let hits = Arc::new(StdAtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_c = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = if path.starts_with("/n?") {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        "ok".to_string()
+                    } else {
+                        // 120 sequential fetch retries: more drain passes than
+                        // the old fixed 200-pass settle cap.
+                        "<html><body><main><p>chain</p><script>\
+                         let i=0;const next=()=>{if(i>=120){const p=document.createElement('p');p.id='done';p.textContent='CHAIN-DONE';document.body.appendChild(p);return;}i++;fetch('/n?'+i).then(r=>r.text()).then(next).catch(next);};next();\
+                         </script></main></body></html>".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 15000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "ok", "out: {out}");
+        assert!(parsed["html"].as_str().unwrap().contains("CHAIN-DONE"));
+        assert_eq!(hits.load(Ordering::SeqCst), 120);
+    }
+
+    #[tokio::test]
+    async fn dom_budget_exceeded_is_not_served_as_partial_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = format!("<html><body>{}</body></html>", "<div>x</div>".repeat(60));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 5000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 10,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let out = run(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "error", "out: {out}");
+        assert_eq!(parsed["error"]["code"], "RESOURCE_LIMIT_EXCEEDED");
+    }
+
+    #[tokio::test]
+    async fn deadline_bounded_settling_does_not_serve_partial_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = "<html><body><main><p>PARTIAL-SENTINEL</p><script>setInterval(()=>{}, 5);</script></main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "url": format!("http://127.0.0.1:{port}/page"),
+            "timeoutMs": 1000,
+            "maxResponseBytes": 1048576,
+            "maxSerializedBytes": 1048576,
+            "maxDomNodes": 20000,
+            "maxDepth": 512,
+            "allowedHosts": ["127.0.0.1"]
+        }))
+        .unwrap();
+        let start = Instant::now();
+        let out = run(req).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "settling exceeded the deadline bound: {:?}",
+            start.elapsed()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "error", "out: {out}");
+        assert_eq!(parsed["error"]["code"], "TIMEOUT");
+        assert!(
+            !out.contains("PARTIAL-SENTINEL"),
+            "partial DOM must not be returned: {out}"
+        );
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -2684,5 +3100,48 @@ mod tests {
             0,
             "hits: {hits_map:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_hex_cap_masks_and_rejects_invalid_values() {
+        assert_eq!(containment::parse_hex_cap_mask("0000000000000000"), Ok(0));
+        assert_eq!(containment::parse_hex_cap_mask("0"), Ok(0));
+        assert_eq!(
+            containment::parse_hex_cap_mask("00000000a80425fb"),
+            Ok(0x0000_0000_a804_25fb)
+        );
+        assert!(containment::parse_hex_cap_mask("").is_err());
+        assert!(containment::parse_hex_cap_mask("0x0").is_err());
+        assert!(containment::parse_hex_cap_mask("not-hex").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verifies_all_five_capability_sets_and_no_new_privs() {
+        let hardened = "\
+NoNewPrivs:\t1
+CapInh:\t0000000000000000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+CapAmb:\t0000000000000000
+CapBnd:\t0000000000000000
+";
+        assert_eq!(containment::verify_proc_status_hardening(hardened), Ok(()));
+
+        for field in ["CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd"] {
+            let dirty = hardened.replace(
+                &format!("{field}:\t0000000000000000"),
+                &format!("{field}:\t0000000000000001"),
+            );
+            let err = containment::verify_proc_status_hardening(&dirty).unwrap_err();
+            assert!(err.contains(field), "expected {field} in error: {err}");
+        }
+
+        let no_nnp = hardened.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0");
+        assert!(containment::verify_proc_status_hardening(&no_nnp).is_err());
+
+        let missing = hardened.replace("CapAmb:\t0000000000000000\n", "");
+        assert!(containment::verify_proc_status_hardening(&missing).is_err());
     }
 }
