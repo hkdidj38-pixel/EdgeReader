@@ -36,11 +36,11 @@ function procExeIsProductionBridge(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   const exePath = `/proc/${pid}/exe`;
   try {
-    const link = readlinkSync(exePath);
-    if (link !== realpathSync(BRIDGE)) return false;
     const exeStat = statSync(exePath);
     const bridgeStat = statSync(BRIDGE);
-    return exeStat.dev === bridgeStat.dev && exeStat.ino === bridgeStat.ino;
+    if (exeStat.dev !== bridgeStat.dev || exeStat.ino !== bridgeStat.ino) return false;
+    const link = readlinkSync(exePath).replace(/ \(deleted\)$/, "");
+    return link === BRIDGE || link === realpathSync(BRIDGE);
   } catch {
     return false;
   }
@@ -95,27 +95,26 @@ describe.skipIf(!PRESENT || !CAPS_DROPPED)("production bridge: hosted-container 
       })}\n`);
       const deadline = Date.now() + 4_000;
       let exeVerified = false;
+      // Identify the production Rust bridge through /proc/<pid>/exe before
+      // sampling any inherited restriction. Stop it once identified so the
+      // sample cannot race its navigation exit.
       for (;;) {
-        expect(child.exitCode, report).toBeNull();
         if (!/^[1-9][0-9]*$/.test(String(pid))) throw new Error("invalid pid");
-        // Identify the production Rust bridge through /proc/<pid>/exe before
-        // sampling any inherited restriction.
-        if (!exeVerified) {
-          exeVerified = procExeIsProductionBridge(pid);
-        } else {
-          const status = readFileSync(`/proc/${pid}/status`, "utf8");
-          if (statusField(status, "NoNewPrivs") === "1") {
-            const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
-            report = `${status}\n${limits}`;
-            break;
-          }
+        if (procExeIsProductionBridge(pid)) {
+          exeVerified = true;
+          process.kill(pid, "SIGSTOP");
+          break;
         }
-        if (Date.now() > deadline) {
-          throw new Error(`production bridge did not reach NNP=1 after exe verification (exeVerified=${exeVerified})\n${report}`);
+        if (child.exitCode !== null) {
+          throw new Error(`bridge exited before /proc/${pid}/exe matched the production binary (code ${child.exitCode})`);
         }
-        await new Promise((r) => setTimeout(r, 25));
+        if (Date.now() > deadline) throw new Error("production bridge exe was not identified in time");
+        await new Promise((r) => setTimeout(r, 5));
       }
       expect(exeVerified).toBe(true);
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
+      report = `${status}\n${limits}`;
       const nofile = /^Max open files\s+(\d+)\s+(\d+)/m.exec(report);
       expect(nofile?.slice(1)).toEqual(["256", "256"]);
       expect(statusField(report, "NoNewPrivs")).toBe("1");
