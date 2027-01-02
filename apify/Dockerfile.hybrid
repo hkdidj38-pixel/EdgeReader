@@ -80,7 +80,7 @@ LABEL org.opencontainers.image.licenses="Elastic-2.0"
 # Runtime libraries for the musl bridge. The image tests execute the binary
 # and verify its dynamic dependencies. Build-only tools stay out.
 RUN apk add --no-cache 'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12' \
-      fontconfig freetype libpng brotli-libs libstdc++
+      fontconfig freetype libpng brotli-libs libstdc++ setpriv util-linux-misc
 WORKDIR /app
 COPY apify/package.json apify/package-lock.json ./
 COPY apify/vendor ./vendor

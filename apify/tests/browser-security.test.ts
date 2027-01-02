@@ -349,7 +349,7 @@ const gate = (): BrowserGateConfig => ({
   // Explicit test process-group isolation (fixture tier): hermetic tests
   // never touch cgroupfs; the strict-cgroup real-bridge test below prepares
   // and uses its own containment.
-  isolation: { mode: "test-process-group" },
+  isolation: { mode: "test-process-group", useNamespaces: false },
 });
 const LIMITS = { timeoutMs: 15_000, maxResponseBytes: 1024 * 1024, maxSerializedBytes: 1024 * 1024 };
 const local = (path: string) => `http://127.0.0.1:${port}${path}`;
@@ -377,7 +377,7 @@ describe.skipIf(!BRIDGE_PRESENT)("real bridge: proxy enforcement (pinned tier)",
       binaryPath: BRIDGE,
       allowedHosts: [],
       pinned: true,
-      isolation: { mode: "test-process-group" },
+      isolation: { mode: "test-process-group", useNamespaces: false },
     }, LIMITS);
     expect(out.ok).toBe(false);
     expect(hits).toHaveLength(0);
@@ -622,7 +622,7 @@ describe.skipIf(!BRIDGE_PRESENT || !cgroup2Ready())(
     it("strict mode denies loopback and leaves the service alive", async () => {
       const contained: BrowserGateConfig = {
         binaryPath: BRIDGE, allowedHosts: ["127.0.0.1"],
-        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 128 * 1024 * 1024 },
+        isolation: { mode: "cgroup", root: cgroupRoot, maxMemoryBytes: 128 * 1024 * 1024, maxPids: 64, maxFds: 256, useNamespaces: false },
       };
       const limits = { ...LIMITS, robotsSnapshot: {
         v: 1 as const, origins: [{ origin: "http://127.0.0.1", allow: [], disallow: [] }],
