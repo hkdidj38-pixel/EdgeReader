@@ -9,12 +9,13 @@
  * forbids skipping a missing binary.
  */
 import { createServer, type Socket } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { describe, expect, it } from "vitest";
 import { spawnHardened } from "../src/browser-cgroup";
 
 const BRIDGE = process.env.EDGEREADER_BROWSER_BINARY ?? "";
-const PRESENT = BRIDGE !== "" && existsSync(BRIDGE);
+const PRESENT = BRIDGE !== "" && isAbsolute(BRIDGE) && existsSync(BRIDGE);
 if (process.env.EDGEREADER_REQUIRE_HOSTED_PROBE === "1" && !PRESENT) {
   throw new Error("required hosted-bridge lane has no built production bridge binary");
 }
@@ -26,6 +27,24 @@ function statusField(text: string, name: string): string | null {
 
 const PARENT_CAP_BND = statusField(readFileSync("/proc/self/status", "utf8"), "CapBnd");
 const CAPS_DROPPED = PARENT_CAP_BND === "0000000000000000";
+if (process.env.EDGEREADER_REQUIRE_HOSTED_PROBE === "1" && !CAPS_DROPPED) {
+  throw new Error("required hosted-bridge lane must run on a cap-dropped runner");
+}
+
+/** True when /proc/<pid>/exe is the production bridge file. Trust boundary: numeric pid only. */
+function procExeIsProductionBridge(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  const exePath = `/proc/${pid}/exe`;
+  try {
+    const link = readlinkSync(exePath);
+    if (link !== realpathSync(BRIDGE)) return false;
+    const exeStat = statSync(exePath);
+    const bridgeStat = statSync(BRIDGE);
+    return exeStat.dev === bridgeStat.dev && exeStat.ino === bridgeStat.ino;
+  } catch {
+    return false;
+  }
+}
 
 async function waitForProcessGone(pid: number, timeoutMs = 4_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -75,18 +94,28 @@ describe.skipIf(!PRESENT || !CAPS_DROPPED)("production bridge: hosted-container 
         enforcePinned: true,
       })}\n`);
       const deadline = Date.now() + 4_000;
+      let exeVerified = false;
       for (;;) {
         expect(child.exitCode, report).toBeNull();
         if (!/^[1-9][0-9]*$/.test(String(pid))) throw new Error("invalid pid");
-        const status = readFileSync(`/proc/${pid}/status`, "utf8");
-        if (statusField(status, "NoNewPrivs") === "1") {
-          const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
-          report = `${status}\n${limits}`;
-          break;
+        // Identify the production Rust bridge through /proc/<pid>/exe before
+        // sampling any inherited restriction.
+        if (!exeVerified) {
+          exeVerified = procExeIsProductionBridge(pid);
+        } else {
+          const status = readFileSync(`/proc/${pid}/status`, "utf8");
+          if (statusField(status, "NoNewPrivs") === "1") {
+            const limits = readFileSync(`/proc/${pid}/limits`, "utf8");
+            report = `${status}\n${limits}`;
+            break;
+          }
         }
-        if (Date.now() > deadline) throw new Error(`bridge did not report NNP in time\n${report}`);
+        if (Date.now() > deadline) {
+          throw new Error(`production bridge did not reach NNP=1 after exe verification (exeVerified=${exeVerified})\n${report}`);
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
+      expect(exeVerified).toBe(true);
       const nofile = /^Max open files\s+(\d+)\s+(\d+)/m.exec(report);
       expect(nofile?.slice(1)).toEqual(["256", "256"]);
       expect(statusField(report, "NoNewPrivs")).toBe("1");
