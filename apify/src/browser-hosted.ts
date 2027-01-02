@@ -1,0 +1,327 @@
+/**
+ * SPDX-License-Identifier: Elastic-2.0
+ * Copyright (c) 2026 yuvraj Singh (hkdidj38-pixel). All rights reserved.
+ * Responsibility: Experimental hosted-container isolation profile — the
+ * controls that remain available when the hosting platform grants no writable
+ * cgroup v2 delegation. Memory is bounded only by the outer Actor container
+ * limit (there is no per-attempt memory isolation); teardown relies on the
+ * detached process group with bounded confirmation; RSS/VmHWM observation is
+ * explicitly best-effort. This module never writes a cgroup control file and
+ * never creates, migrates or removes a cgroup.
+ *
+ * SECURITY BOUNDARY: this profile is NOT equivalent to strict cgroup
+ * containment. A process group does not confine descendants that call
+ * setsid() or otherwise leave the group. A browser that exhausts memory is
+ * handled by the kernel OOM killer of the containing cgroup, which may
+ * terminate the Node service or the entire Actor. See BOUNDARIES.md.
+ */
+
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { spawnHardened } from "./browser-cgroup";
+
+/** cgroup v2 mount point; only read for outer-limit detection. */
+const CGROUP_MOUNT = "/sys/fs/cgroup";
+/** Limits at or above this size are treated as "no limit" (v1 reports ~2^63). */
+const UNLIMITED_BYTES = 1024 * 1024 * 1024 * 1024;
+/** Default interval between best-effort RSS samples. */
+export const HOSTED_RSS_SAMPLE_INTERVAL_MS = 50;
+/** Bounded wait for a killed process group to disappear. */
+export const HOSTED_TEARDOWN_GRACE_MS = 2_000;
+
+export interface HostedMemorySample {
+  /** Sum of current RSS over live (non-zombie) members of the group, in bytes. */
+  rssBytes: number;
+  /** VmHWM (peak RSS) of the group leader, in bytes; 0 when unavailable. */
+  leaderHwmBytes: number;
+  members: number;
+}
+
+export interface HostedMemoryObservation {
+  peakRssBytes: number;
+  peakHwmBytes: number;
+  samples: number;
+  breached: boolean;
+}
+
+function statusKiB(status: string, field: string): number {
+  const match = new RegExp(`^${field}:\\s+(\\d+) kB$`, "m").exec(status);
+  return match?.[1] ? Number(match[1]) * 1024 : 0;
+}
+
+/** True when any live (non-zombie) process belongs to process group `pgid`. */
+export function liveGroupMembers(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw err;
+  }
+  // A zombie has terminated and cannot execute or hold resources. Some
+  // container init processes do not reap orphaned zombies promptly.
+  for (const entry of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (fields[0] !== "Z" && Number(fields[2]) === pgid) return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH") throw err;
+    }
+  }
+  return false;
+}
+
+/** Resolve when no live member of the group remains; reject after the bounded grace. */
+export async function confirmGroupGone(pgid: number): Promise<void> {
+  const until = Date.now() + HOSTED_TEARDOWN_GRACE_MS;
+  while (liveGroupMembers(pgid)) {
+    if (Date.now() >= until) throw new Error("Browser process group remains alive.");
+    await new Promise((done) => setTimeout(done, 25));
+  }
+}
+
+/**
+ * Best-effort RSS sample of a process group. Members are discovered through
+ * /proc on every call, so a descendant that leaves the group is no longer
+ * counted and a short spike between samples is only visible through the
+ * leader's VmHWM. Returns null when /proc cannot be read.
+ */
+export function readProcessGroupRss(pgid: number): HostedMemorySample | null {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return null;
+  let rssBytes = 0;
+  let leaderHwmBytes = 0;
+  let members = 0;
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^[0-9]+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (fields[0] === "Z" || Number(fields[2]) !== pgid) continue;
+        const status = readFileSync(`/proc/${entry}/status`, "utf8");
+        rssBytes += statusKiB(status, "VmRSS");
+        if (Number(entry) === pgid) leaderHwmBytes = statusKiB(status, "VmHWM");
+        members++;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ESRCH") throw err;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return { rssBytes, leaderHwmBytes, members };
+}
+
+/**
+ * Optional best-effort memory observation for one hosted attempt. The
+ * callback fires once when the observed peak exceeds `thresholdBytes`; the
+ * caller decides how to terminate the attempt. This is NOT a hard limit: the
+ * kernel enforces nothing here, sampling can miss spikes, and processes that
+ * leave the group are not observed.
+ */
+export function createHostedMemoryMonitor(
+  pgid: number,
+  thresholdBytes: number,
+  intervalMs: number,
+  onBreach: (observation: HostedMemoryObservation) => void,
+): { stop(): void; observation(): HostedMemoryObservation } {
+  let peakRssBytes = 0;
+  let peakHwmBytes = 0;
+  let samples = 0;
+  let breached = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const observation = (): HostedMemoryObservation => ({ peakRssBytes, peakHwmBytes, samples, breached });
+  const stop = (): void => {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    timer = undefined;
+  };
+  const sample = (): void => {
+    if (stopped) return;
+    let current: HostedMemorySample | null;
+    try {
+      current = readProcessGroupRss(pgid);
+    } catch {
+      return;
+    }
+    if (!current) return;
+    samples++;
+    peakRssBytes = Math.max(peakRssBytes, current.rssBytes);
+    peakHwmBytes = Math.max(peakHwmBytes, current.leaderHwmBytes);
+    if (peakRssBytes > thresholdBytes || peakHwmBytes > thresholdBytes) {
+      breached = true;
+      stop();
+      onBreach(observation());
+    }
+  };
+  timer = setInterval(sample, intervalMs);
+  timer.unref();
+  // The first sample runs after the caller has bound the monitor, so a breach
+  // callback never races the construction.
+  setImmediate(sample);
+  return { stop, observation };
+}
+
+export interface OuterMemoryLimit {
+  /** Limit in force: the smaller of a kernel-detected limit and an operator declaration. */
+  bytes: number;
+  /**
+   * Where the value in force comes from. "declared" is an operator assertion
+   * and is never reported as a kernel-detected limit.
+   */
+  source: "declared" | "cgroup-v2" | "cgroup-v1";
+  /** Kernel-detected limit when detection found one; null when nothing was detected. */
+  detectedBytes: number | null;
+  /** Operator declaration when one was provided; null otherwise. */
+  declaredBytes: number | null;
+}
+
+function readFiniteLimit(path: string): number | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (raw === "max" || raw === "") return null;
+  const bytes = Number(raw);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes >= UNLIMITED_BYTES) return null;
+  return bytes;
+}
+
+function ownCgroupV2Path(): string | null {
+  try {
+    const line = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((l) => l.startsWith("0::"));
+    return line ? line.slice(3).trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read-only detection of the memory limit of the cgroup this process runs
+ * in: cgroup v2 through the own-cgroup path or the mount root (private
+ * versus host cgroup namespace), then cgroup v1. No cgroup file is written,
+ * created or removed. Returns null when no finite limit can be detected —
+ * callers must then require an explicit operator declaration.
+ */
+export function detectOuterMemoryLimit(): { bytes: number; source: "cgroup-v2" | "cgroup-v1" } | null {
+  const own = ownCgroupV2Path();
+  if (own !== null) {
+    const candidates = own === "/" ? [CGROUP_MOUNT] : [resolve(`${CGROUP_MOUNT}${own}`), CGROUP_MOUNT];
+    for (const dir of candidates) {
+      const bytes = readFiniteLimit(join(dir, "memory.max"));
+      if (bytes !== null) return { bytes, source: "cgroup-v2" };
+    }
+  }
+  const v1 = readFiniteLimit(join(CGROUP_MOUNT, "memory", "memory.limit_in_bytes"));
+  return v1 === null ? null : { bytes: v1, source: "cgroup-v1" };
+}
+
+/**
+ * Resolve the outer container memory limit for hosted-container mode.
+ *
+ * The kernel-detected cgroup limit and the operator declaration
+ * (`EDGEREADER_BROWSER_HOSTED_MEMORY_LIMIT_MIB`) are kept distinct: the
+ * value in force is the smaller of the two, and its `source` says which
+ * one it came from. A declaration therefore never raises the limit above
+ * what the kernel enforces and is never presented as a detected limit.
+ * Returns null when neither yields a finite limit, or when a declaration is
+ * malformed (startup must fail closed in both cases).
+ */
+export function resolveOuterMemoryLimit(
+  env: NodeJS.ProcessEnv,
+  detect: () => { bytes: number; source: "cgroup-v2" | "cgroup-v1" } | null = detectOuterMemoryLimit,
+): OuterMemoryLimit | null {
+  let declaredBytes: number | null = null;
+  const declared = env.EDGEREADER_BROWSER_HOSTED_MEMORY_LIMIT_MIB;
+  if (declared !== undefined && declared !== "") {
+    const mib = Number(declared);
+    if (!Number.isInteger(mib) || mib < 1 || mib > 65_536) return null;
+    declaredBytes = mib * 1024 * 1024;
+  }
+  const detected = detect();
+  const detectedBytes = detected === null ? null : detected.bytes;
+  if (declaredBytes === null && detected === null) return null;
+  if (detected === null) return { bytes: declaredBytes as number, source: "declared", detectedBytes, declaredBytes };
+  if (declaredBytes !== null && declaredBytes < detected.bytes) {
+    return { bytes: declaredBytes, source: "declared", detectedBytes, declaredBytes };
+  }
+  return { bytes: detected.bytes, source: detected.source, detectedBytes, declaredBytes };
+}
+
+/**
+ * Startup rehearsal for hosted-container mode: start a hardened helper that
+ * reports the restrictions it inherited, verify them, then kill its process
+ * group and confirm it is gone within the bounded grace. No cgroup is used.
+ * Returns false when the launcher facilities are unavailable, the inherited
+ * restrictions are wrong, or teardown cannot be confirmed.
+ */
+export async function probeHostedIsolation(cfg: { maxFds: number; useNamespaces: boolean }): Promise<boolean> {
+  const payload = `
+const fs = require("node:fs");
+const status = fs.readFileSync("/proc/self/status", "utf8");
+const limits = fs.readFileSync("/proc/self/limits", "utf8");
+const stat = fs.readFileSync("/proc/self/stat", "utf8");
+const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+const envKeys = fs.readFileSync("/proc/self/environ", "utf8").split("\\0").filter(Boolean).map((e) => e.slice(0, e.indexOf("=")));
+process.stdout.write(JSON.stringify({
+  nnp: /^NoNewPrivs:\\s+1$/m.test(status),
+  nofile: Number((/^Max open files\\s+(\\d+)\\s+(\\d+)/m.exec(limits) ?? [])[1]),
+  envKeys: envKeys.sort(),
+  leader: Number(fields[2]) === process.pid,
+}) + "\\n");
+setInterval(() => {}, 1000);
+`;
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const spawned = spawnHardened(process.execPath, ["-e", payload], { maxFds: cfg.maxFds, useNamespaces: cfg.useNamespaces });
+    if (!spawned) return false;
+    child = spawned;
+    const pid = child.pid;
+    if (pid === undefined) return false;
+    const report = await new Promise<Record<string, unknown> | null>((done) => {
+      let output = "";
+      const settle = (value: Record<string, unknown> | null): void => {
+        done(value);
+      };
+      timer = setTimeout(() => settle(null), HOSTED_TEARDOWN_GRACE_MS);
+      child?.once("error", () => settle(null));
+      child?.stdout?.once("error", () => settle(null));
+      child?.stdin?.once("error", () => settle(null));
+      child?.once("close", () => settle(null));
+      child?.stdout?.on("data", (chunk: Buffer) => {
+        output += chunk.toString("utf8");
+        const line = output.split("\n").find((l) => l.trim().startsWith("{"));
+        if (!line) return;
+        try {
+          settle(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          settle(null);
+        }
+      });
+    });
+    if (timer) clearTimeout(timer);
+    if (!report || report.nnp !== true || report.nofile !== cfg.maxFds) return false;
+    if (JSON.stringify(report.envKeys) !== JSON.stringify(["PATH"])) return false;
+    if (!cfg.useNamespaces && report.leader !== true) return false;
+    try { process.kill(-pid, "SIGKILL"); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+    }
+    await confirmGroupGone(pid);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (child?.pid !== undefined) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  }
+}

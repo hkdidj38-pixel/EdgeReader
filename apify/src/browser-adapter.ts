@@ -5,9 +5,15 @@
  * (apify/browser). Server-controlled gate only: the binary path and allowed
  * hosts come from server environment (EDGEREADER_BROWSER_*), never Actor
  * input. Each attempt is a fresh subprocess with a minimal environment (PATH
- * only, with no inherited secrets). A trusted launcher enters the verified
- * cgroup before it executes the bridge. Teardown is confirmed before the
- * slot is released. Output and execution time are bounded.
+ * only, with no inherited secrets). Two operator-controlled isolation
+ * profiles exist: strict "cgroup" (default; a verified per-attempt cgroup v2
+ * entered by a trusted launcher before it executes the bridge) and the
+ * experimental "hosted-container" (no cgroup delegation; outer container
+ * memory limit, detached process-group teardown and best-effort RSS
+ * observation — see browser-hosted.ts). "test-process-group" is a fixture
+ * mode for hermetic tests only. The profile is never changed silently: an
+ * unknown or invalid value disables the gate. Teardown is confirmed before
+ * the slot is released. Output and execution time are bounded.
  *
  * SECURITY BOUNDARY: the bridge mediates requests and pins validated IPs at
  * connection time. The gate requires explicit hosts and strict containment.
@@ -15,7 +21,7 @@
  */
 
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import {
   createAttemptCgroup,
@@ -27,16 +33,39 @@ import {
   DEFAULT_MAX_FDS,
   type AttemptCgroup,
 } from "./browser-cgroup";
+import {
+  confirmGroupGone,
+  createHostedMemoryMonitor,
+  HOSTED_RSS_SAMPLE_INTERVAL_MS,
+  type HostedMemoryObservation,
+} from "./browser-hosted";
+
+/** Operator-selectable isolation profiles (EDGEREADER_BROWSER_ISOLATION). */
+export const BROWSER_ISOLATION_MODES = ["cgroup", "hosted-container"] as const;
 
 /**
- * Memory containment for each browser attempt. "cgroup" is the supported
- * mode: a per-attempt cgroup v2 directory with memory.max as a hard
- * boundary. "test-process-group" is explicit fixture/test mode without
- * memory containment and must never be selected silently. See
- * browserGateFromEnv.
+ * Memory containment for each browser attempt.
+ *
+ * - "cgroup" (default, strict): a per-attempt cgroup v2 directory with
+ *   memory.max as a hard boundary and cgroup.kill for descendants.
+ * - "hosted-container" (experimental): no cgroup delegation. Memory is
+ *   bounded only by the outer Actor container limit; teardown uses the
+ *   detached process group; the RSS/VmHWM monitor is best-effort and
+ *   optional. Not equivalent to strict containment.
+ * - "test-process-group": explicit fixture/test mode without memory
+ *   containment; must never be selected from the environment.
  */
 export type BrowserIsolation =
   | { mode: "cgroup"; root: string; maxMemoryBytes: number; maxPids: number; maxFds: number; useNamespaces: boolean }
+  | {
+      mode: "hosted-container";
+      maxFds: number;
+      useNamespaces: boolean;
+      /** Soft threshold in bytes; null disables the best-effort monitor. */
+      rssMonitorBytes: number | null;
+      /** Overrides the default sample interval (tests/benchmarks). */
+      sampleIntervalMs?: number;
+    }
   | { mode: "test-process-group"; useNamespaces: boolean };
 
 export interface BrowserGateConfig {
@@ -46,7 +75,7 @@ export interface BrowserGateConfig {
   pinned?: boolean;
   /**
    * Required: every attempt declares its isolation mode. Production
-   * gates resolve "cgroup"; fixture tests opt into
+   * gates resolve "cgroup" or "hosted-container"; fixture tests opt into
    * "test-process-group" explicitly. No field = no spawn.
    */
   isolation: BrowserIsolation;
@@ -64,6 +93,12 @@ export interface BrowserRenderLimits {
    * mediation inactive (direct adapter callers/tests only).
    */
   robotsSnapshot?: RobotsSnapshot;
+  /**
+   * Hosted-container mode only: receives the final best-effort memory
+   * observation of the attempt (peak sampled group RSS, leader VmHWM).
+   * Never invoked for other isolation modes or when monitoring is off.
+   */
+  onMemoryObservation?: (observation: HostedMemoryObservation) => void;
 }
 
 export interface RobotsOriginSnapshot {
@@ -107,24 +142,77 @@ function fail(code: string): BrowserRenderOutcome {
   return { ok: false, code, message: FIXED_MESSAGES[code] ?? (FIXED_MESSAGES["INTERNAL"] as string) };
 }
 
-/** Supported environment configuration always requires cgroup v2. */
-function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | null {
-  if (env.EDGEREADER_BROWSER_ISOLATION && env.EDGEREADER_BROWSER_ISOLATION !== "cgroup") return null;
-  const mib = Number(env.EDGEREADER_BROWSER_MEMORY_MAX_MIB ?? DEFAULT_BROWSER_MEMORY_MAX_MIB);
-  if (!Number.isInteger(mib) || mib < 16 || mib > 16_384) return null;
-  const maxPids = Number(env.EDGEREADER_BROWSER_MAX_PIDS ?? DEFAULT_MAX_PIDS);
-  if (!Number.isInteger(maxPids) || maxPids < 1 || maxPids > 4096) return null;
-  const maxFds = Number(env.EDGEREADER_BROWSER_MAX_FDS ?? DEFAULT_MAX_FDS);
-  if (!Number.isInteger(maxFds) || maxFds < 1 || maxFds > 65536) return null;
-  const useNamespaces = env.EDGEREADER_BROWSER_USE_NAMESPACES === "1";
+/** Knobs that configure the per-attempt cgroup boundary; meaningless without one. */
+const CGROUP_ONLY_KNOBS = [
+  "EDGEREADER_CGROUP_ROOT",
+  "EDGEREADER_BROWSER_MEMORY_MAX_MIB",
+  "EDGEREADER_BROWSER_MAX_PIDS",
+] as const;
+
+function boundedInteger(raw: string | undefined, fallback: number, min: number, max: number): number | null {
+  const value = Number(raw ?? fallback);
+  return Number.isInteger(value) && value >= min && value <= max ? value : null;
+}
+
+function resolveMaxFds(env: NodeJS.ProcessEnv): number | null {
+  return boundedInteger(env.EDGEREADER_BROWSER_MAX_FDS, DEFAULT_MAX_FDS, 1, 65_536);
+}
+
+/** Strict profile: a per-attempt cgroup v2 with a hard memory boundary. */
+function resolveCgroupIsolation(env: NodeJS.ProcessEnv): BrowserIsolation | null {
+  const mib = boundedInteger(env.EDGEREADER_BROWSER_MEMORY_MAX_MIB, DEFAULT_BROWSER_MEMORY_MAX_MIB, 16, 16_384);
+  if (mib === null) return null;
+  const maxPids = boundedInteger(env.EDGEREADER_BROWSER_MAX_PIDS, DEFAULT_MAX_PIDS, 1, 4096);
+  if (maxPids === null) return null;
+  const maxFds = resolveMaxFds(env);
+  if (maxFds === null) return null;
   return {
     mode: "cgroup",
     root: env.EDGEREADER_CGROUP_ROOT ?? DEFAULT_CGROUP_ROOT,
     maxMemoryBytes: mib * 1024 * 1024,
     maxPids,
     maxFds,
-    useNamespaces,
+    useNamespaces: env.EDGEREADER_BROWSER_USE_NAMESPACES === "1",
   };
+}
+
+/**
+ * Experimental profile: no cgroup access at all. Knobs that would imply a
+ * per-attempt kernel boundary are rejected rather than ignored, so an
+ * operator cannot believe memory.max, pids.max or a cgroup root is in force.
+ */
+function resolveHostedContainerIsolation(env: NodeJS.ProcessEnv): BrowserIsolation | null {
+  for (const knob of CGROUP_ONLY_KNOBS) {
+    if (env[knob] !== undefined && env[knob] !== "") return null;
+  }
+  const maxFds = resolveMaxFds(env);
+  if (maxFds === null) return null;
+  let rssMonitorBytes: number | null = null;
+  if (env.EDGEREADER_BROWSER_RSS_MONITOR_MIB !== undefined && env.EDGEREADER_BROWSER_RSS_MONITOR_MIB !== "") {
+    const mib = boundedInteger(env.EDGEREADER_BROWSER_RSS_MONITOR_MIB, Number.NaN, 16, 16_384);
+    if (mib === null) return null;
+    rssMonitorBytes = mib * 1024 * 1024;
+  }
+  return {
+    mode: "hosted-container",
+    maxFds,
+    useNamespaces: env.EDGEREADER_BROWSER_USE_NAMESPACES === "1",
+    rssMonitorBytes,
+  };
+}
+
+/**
+ * The operator selects the profile explicitly. Unset means strict cgroup
+ * isolation; any other value must name a supported profile exactly. The
+ * profile is never downgraded: a cgroup configuration that cannot be
+ * established fails closed instead of becoming hosted-container.
+ */
+function resolveIsolationFromEnv(env: NodeJS.ProcessEnv): BrowserIsolation | null {
+  const requested = env.EDGEREADER_BROWSER_ISOLATION;
+  if (requested === undefined || requested === "") return resolveCgroupIsolation(env);
+  if (requested === "cgroup") return resolveCgroupIsolation(env);
+  if (requested === "hosted-container") return resolveHostedContainerIsolation(env);
+  return null;
 }
 
 /** Check the operator-supplied executable before starting the hybrid service. */
@@ -169,36 +257,9 @@ export function browserContainmentHealthy(): boolean {
   return containmentHealthy;
 }
 
-// Fixture mode uses a process group only. Supported mode always uses cgroup.kill,
-// which also covers descendants that leave the process group.
-function liveGroupMembers(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw err;
-  }
-  // A zombie has terminated and cannot execute or hold resources. Some
-  // container init processes do not reap orphaned zombies promptly.
-  for (const entry of readdirSync("/proc")) {
-    if (!/^[0-9]+$/.test(entry)) continue;
-    try {
-      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (fields[0] !== "Z" && Number(fields[2]) === pgid) return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-    }
-  }
-  return false;
-}
-
-async function confirmGroupGone(pgid: number): Promise<void> {
-  const until = Date.now() + 2_000;
-  while (liveGroupMembers(pgid)) {
-    if (Date.now() >= until) throw new Error("Browser process group remains alive.");
-    await new Promise((done) => setTimeout(done, 25));
-  }
+/** Strict network policy applies to both operator profiles; only the fixture mode relaxes it. */
+function hasStrictNetworkPolicy(isolation: BrowserIsolation): boolean {
+  return isolation.mode === "cgroup" || isolation.mode === "hosted-container";
 }
 
 /** One bounded browser attempt via a fresh subprocess. Never throws. */
@@ -218,10 +279,11 @@ export async function attemptBrowserRender(
     return fail("INVALID_URL");
   }
   const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password ||
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
       !gate.allowedHosts.includes(host)) return fail("POLICY_DENIED");
-  if (gate.isolation.mode === "cgroup" && !limits.robotsSnapshot) return fail("POLICY_DENIED");
-  if (gate.isolation.mode === "cgroup" && (target.port !== "" && !["80", "443"].includes(target.port))) {
+  const strict = hasStrictNetworkPolicy(gate.isolation);
+  if (strict && !limits.robotsSnapshot) return fail("POLICY_DENIED");
+  if (strict && target.port !== "" && !["80", "443"].includes(target.port)) {
     return fail("POLICY_DENIED");
   }
   if (browserAttemptsInFlight >= MAX_CONCURRENT_BROWSER_ATTEMPTS) return fail("RESOURCE_LIMIT_EXCEEDED");
@@ -248,10 +310,11 @@ export async function attemptBrowserRender(
     maxResponseBytes: limits.maxResponseBytes, maxSerializedBytes: limits.maxSerializedBytes,
     maxDomNodes: 20_000, maxDepth: 512, allowedHosts: gate.allowedHosts,
     // Strict runs validate every connection, including allowlisted hosts.
-    enforcePinned: gate.isolation.mode === "cgroup" || gate.pinned === true,
+    enforcePinned: strict || gate.pinned === true,
     ...(limits.robotsSnapshot ? { robotsSnapshot: limits.robotsSnapshot } : {}),
   };
   const stdoutCap = limits.maxSerializedBytes + 256 * 1024;
+  const hosted = gate.isolation.mode === "hosted-container" ? gate.isolation : null;
 
   return await new Promise<BrowserRenderOutcome>((resolve) => {
     let settled = false;
@@ -260,6 +323,7 @@ export async function attemptBrowserRender(
     let child: ChildProcessWithoutNullStreams | undefined;
     let notifyClose: (() => void) | undefined;
     let onAbort: (() => void) | undefined;
+    let monitor: ReturnType<typeof createHostedMemoryMonitor> | undefined;
     const chunks: Buffer[] = [];
     let stdoutBytes = 0;
 
@@ -270,6 +334,7 @@ export async function attemptBrowserRender(
         if (!closed && child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         return;
       }
+      // Hosted-container and fixture attempts own a detached process group.
       const pid = child?.pid;
       if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return;
       try { process.kill(-pid, "SIGKILL"); } catch (err) {
@@ -287,6 +352,8 @@ export async function attemptBrowserRender(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      monitor?.stop();
+      try { if (monitor) limits.onMemoryObservation?.(monitor.observation()); } catch { /* diagnostic only */ }
       if (onAbort) signal?.removeEventListener("abort", onAbort);
       void (async () => {
         let result = outcome;
@@ -322,6 +389,13 @@ export async function attemptBrowserRender(
           maxFds: cfg.maxFds,
           useNamespaces: cfg.useNamespaces,
         });
+      } else if (hosted) {
+        // Hosted-container mode: no cgroup. Same NNP + capability + FD
+        // hardening as strict mode, in a detached process group.
+        spawnResult = spawnHardened(gate.binaryPath, [], {
+          maxFds: hosted.maxFds,
+          useNamespaces: hosted.useNamespaces,
+        });
       } else {
         // test-process-group mode: still apply NNP + capability + FD hardening
         spawnResult = spawnHardened(gate.binaryPath, [], {
@@ -341,6 +415,25 @@ export async function attemptBrowserRender(
     } catch {
       finish(fail("INTERNAL"));
       return;
+    }
+    const thresholdBytes = hosted?.rssMonitorBytes ?? null;
+    if (hosted && thresholdBytes !== null && child.pid !== undefined) {
+      // Best-effort only: sampled RSS/VmHWM of the process group. A spike
+      // between samples or a descendant outside the group is not observed.
+      monitor = createHostedMemoryMonitor(
+        child.pid,
+        thresholdBytes,
+        hosted.sampleIntervalMs ?? HOSTED_RSS_SAMPLE_INTERVAL_MS,
+        (observation) => {
+          console.error(JSON.stringify({
+            event: "browser-memory-threshold",
+            classification: "best-effort",
+            observedBytes: Math.max(observation.peakRssBytes, observation.peakHwmBytes),
+            thresholdBytes,
+          }));
+          finish(fail("RESOURCE_LIMIT_EXCEEDED"));
+        },
+      );
     }
     const spawned = child;
     const onProcessError = (error: NodeJS.ErrnoException): void => {

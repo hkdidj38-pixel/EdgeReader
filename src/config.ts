@@ -67,7 +67,7 @@ export interface Env {
   /** Hybrid profile: server-injected browser fallback (see BrowserFallback). */
   browserFallback?: BrowserFallback;
   /** Isolation behind browserFallback, for accurate capability reporting. */
-  hybridIsolation?: "cgroup_v2" | null;
+  hybridIsolation?: "cgroup_v2" | "hosted-container" | null;
   /** False after a containment cleanup failure. */
   hybridReady?: () => boolean;
 }
@@ -75,7 +75,7 @@ export interface Env {
 /** Resolve the injected snapshot store, failing closed if absent. */
 export function resolveSnapshotStore(env: Env): SnapshotStore {
   if (env.STORE) return env.STORE;
-  throw new Error("Missing snapshot store: set STORE.");
+  throw new Error("Missing env var: set STORE.");
 }
 
 export function loadConfig(env: Env): Config {
@@ -117,6 +117,6 @@ export function parseConfig(env: Record<string, string | undefined>): Config {
     robotsPolicy: robotsPolicy as RobotsPolicy,
     egressMode: egressMode as EgressMode,
     allowSingleLabelHosts: single === "true",
-    snapshotTtlSeconds: ttl,
+n    snapshotTtlSeconds: ttl,
   };
 }
